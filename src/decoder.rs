@@ -1812,12 +1812,9 @@ impl OpusDecoder {
         if !rd.has_error() {
             let rise = 0.001 * f64::from(1u32 << lm);
             let mono = channels == 1;
-            for c in 0..2 {
+            for (c, row) in self.celt_background.iter_mut().enumerate() {
                 let src = if mono { 0 } else { c };
-                for (bg, &e) in self.celt_background[c]
-                    .iter_mut()
-                    .zip(energy.old_band_e[src].iter())
-                {
+                for (bg, &e) in row.iter_mut().zip(energy.old_band_e[src].iter()) {
                     if !out.transient {
                         *bg = (*bg + rise).min(e);
                     }
@@ -2449,12 +2446,9 @@ impl OpusDecoder {
         if !rd.has_error() {
             let rise = 0.001 * f64::from(1u32 << lm);
             let mono = channels == 1;
-            for c in 0..2 {
+            for (c, row) in self.celt_background.iter_mut().enumerate() {
                 let src = if mono { 0 } else { c };
-                for (bg, &e) in self.celt_background[c]
-                    .iter_mut()
-                    .zip(energy.old_band_e[src].iter())
-                {
+                for (bg, &e) in row.iter_mut().zip(energy.old_band_e[src].iter()) {
                     if !out.transient {
                         *bg = (*bg + rise).min(e);
                     }
@@ -2611,12 +2605,9 @@ impl OpusDecoder {
         if !rd.has_error() {
             let rise = 0.001 * f64::from(1u32 << lm);
             let mono = channels == 1;
-            for c in 0..2 {
+            for (c, row) in self.celt_background.iter_mut().enumerate() {
                 let src = if mono { 0 } else { c };
-                for (bg, &e) in self.celt_background[c]
-                    .iter_mut()
-                    .zip(energy.old_band_e[src].iter())
-                {
+                for (bg, &e) in row.iter_mut().zip(energy.old_band_e[src].iter()) {
                     if !out.transient {
                         *bg = (*bg + rise).min(e);
                     }
