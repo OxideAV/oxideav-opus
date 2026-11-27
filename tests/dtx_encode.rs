@@ -143,7 +143,7 @@ fn dtx_on_active_content_is_bit_identical() {
 }
 
 /// The DTX stream decodes end-to-end: exact sample counts, per-frame
-/// statuses, §4.4 silence decay inside the run, and clean voice on
+/// statuses, the run settling at the comfort-noise floor, and clean voice on
 /// re-entry (the frozen-mirror guarantee, measured black-box).
 #[test]
 fn dtx_stream_decodes_with_exact_counts_and_clean_reentry() {
@@ -165,15 +165,20 @@ fn dtx_stream_decodes_with_exact_counts_and_clean_reentry() {
         pcm48.extend_from_slice(&out.pcm);
     }
 
-    // Deep inside the DTX run the output has decayed to (near) the
-    // silence floor.
+    // Deep inside the DTX run the concealment has decayed and what
+    // remains is the comfort noise at the level of the inactive
+    // frames that preceded the run (RFC 6716 Appendix A `silk_CNG`) —
+    // for a digitally silent run, a few LSB.
     let deep = (silent.start + 60) * 960..(silent.start + 62) * 960;
     let deep_peak = pcm48[deep]
         .iter()
         .map(|&s| i32::from(s).abs())
         .max()
         .unwrap();
-    assert!(deep_peak <= 8, "DTX region did not decay: peak {deep_peak}");
+    assert!(
+        deep_peak <= 32,
+        "DTX region did not settle near the floor: peak {deep_peak}"
+    );
 
     // Voice re-entry: the decoded post-silence voice carries energy
     // comparable to the decoded pre-silence voice (no blown gains, no

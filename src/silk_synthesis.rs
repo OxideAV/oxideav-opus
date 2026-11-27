@@ -93,6 +93,17 @@ impl SilkSynthState {
     pub fn reset_prediction_memory(&mut self) {
         self.core.reset_prediction_memory();
     }
+
+    /// Whether this channel's previous frame was concealed.
+    pub fn after_loss(&self) -> bool {
+        self.core.after_loss()
+    }
+
+    /// Conceal one lost SILK frame at the internal rate (see
+    /// [`crate::silk_decode_core::conceal_core`]).
+    pub fn conceal_frame_i16(&mut self, frame_size: SilkFrameSize) -> Vec<i16> {
+        crate::silk_decode_core::conceal_core(&mut self.core, frame_size)
+    }
 }
 
 /// Synthesize one fully decoded regular SILK frame into time-domain

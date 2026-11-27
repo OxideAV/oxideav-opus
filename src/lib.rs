@@ -838,6 +838,7 @@ pub mod silk_header;
 pub mod silk_lcg_seed;
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
 pub mod silk_log2lin;
+mod silk_loss;
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
 pub mod silk_lpc_analysis;
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API

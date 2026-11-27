@@ -161,7 +161,7 @@ pub(crate) fn div32_varq(a32: i32, b32: i32, qres: i32) -> i32 {
 /// §4.2.7.5.8-form whitening filter over the output history (the
 /// listing's `silk_LPC_analysis_filter`): `out[i] = SAT16(round(in[i] −
 /// Σ a_Q12[j]·in[i−1−j] scaled Q12))`, first `order` outputs zeroed.
-fn lpc_analysis_filter(out: &mut [i16], input: &[i16], a_q12: &[i16], order: usize) {
+pub(crate) fn lpc_analysis_filter(out: &mut [i16], input: &[i16], a_q12: &[i16], order: usize) {
     let len = out.len();
     debug_assert_eq!(input.len(), len);
     debug_assert!(order >= 6 && order.is_multiple_of(2) && order <= len);
@@ -202,6 +202,17 @@ pub struct SilkCoreState {
     lag_prev: i32,
     /// Previous frame's signal type (Inactive after reset).
     prev_signal_type: SignalType,
+    /// The last decoded frame's excitation, Q14 (the concealment's
+    /// noise source and the comfort-noise estimator's input).
+    exc_q14: [i32; MAX_FRAME_LENGTH],
+    /// Consecutive concealed frames since the last decoded one.
+    loss_cnt: i32,
+    /// No frame decoded since the state was (re)initialised.
+    first_frame_after_reset: bool,
+    /// Concealment state.
+    plc: crate::silk_loss::PlcState,
+    /// Comfort-noise state.
+    cng: crate::silk_loss::CngState,
 }
 
 impl SilkCoreState {
@@ -222,6 +233,11 @@ impl SilkCoreState {
             prev_gain_q16: 65536,
             lag_prev: 100,
             prev_signal_type: SignalType::Inactive,
+            exc_q14: [0; MAX_FRAME_LENGTH],
+            loss_cnt: 0,
+            first_frame_after_reset: true,
+            plc: crate::silk_loss::PlcState::new(),
+            cng: crate::silk_loss::CngState::new(lpc_order),
         })
     }
 
@@ -234,6 +250,10 @@ impl SilkCoreState {
     pub fn reset(&mut self) {
         self.reset_prediction_memory();
         self.prev_gain_q16 = 65536;
+        self.exc_q14 = [0; MAX_FRAME_LENGTH];
+        self.loss_cnt = 0;
+        self.plc = crate::silk_loss::PlcState::new();
+        self.cng = crate::silk_loss::CngState::new(self.lpc_order);
     }
 
     /// Clear the prediction memories only — the output history, the
@@ -247,6 +267,12 @@ impl SilkCoreState {
         self.s_lpc_q14 = [0; MAX_LPC_ORDER];
         self.lag_prev = 100;
         self.prev_signal_type = SignalType::Inactive;
+        self.first_frame_after_reset = true;
+    }
+
+    /// Whether the previous frame of this channel was concealed.
+    pub fn after_loss(&self) -> bool {
+        self.loss_cnt > 0
     }
 
     /// 20 ms of output history in samples (`ltp_mem_length`).
@@ -319,6 +345,18 @@ pub fn decode_core(
         }
         None => a_q12[0] = a_q12[1],
     }
+    // The first decoded frame after a gap runs with slightly
+    // bandwidth-expanded filters (the normative decoder's
+    // `silk_decode_parameters`: "After a packet loss do BWE of LPC
+    // coefs").
+    if state.loss_cnt > 0 {
+        for half in &mut a_q12 {
+            crate::silk_loss::bwexpander(
+                &mut half[..lpc_order],
+                crate::silk_loss::BWE_AFTER_LOSS_Q16,
+            );
+        }
+    }
 
     // §4.2.7.5.5: the interpolation split is armed when w_Q2 < 4.
     let nlsf_interp_flag = decoded.lsf_interp_q2.is_some_and(|w| w < 4);
@@ -332,6 +370,29 @@ pub fn decode_core(
 
     let mut s_ltp_buf_idx = ltp_mem_length;
     let mut lag = 0i32;
+
+    // Per-subframe pitch lags and predictor taps as the frame leaves
+    // them for the loss machinery (zeros when unvoiced).
+    let mut pitch_l = [0i32; 4];
+    let mut ltp_coef_q14 = [[0i32; LTP_ORDER]; 4];
+    if is_voiced {
+        for k in 0..nb_subfr {
+            pitch_l[k] = pitch_lags[k];
+            for (dst, &src) in ltp_coef_q14[k].iter_mut().zip(taps_q7[k].iter()) {
+                *dst = i32::from(src) << 7;
+            }
+        }
+    } else if state.loss_cnt > 0 && state.prev_signal_type == SignalType::Voiced {
+        // "Avoid abrupt transition from voiced PLC to unvoiced normal
+        // decoding": the normative decoder runs the first half of the
+        // frame through the long-term predictor at the concealment's
+        // lag. With the unvoiced frame's zero state scaling the
+        // prediction itself is zero; what remains is that those
+        // subframes report the concealment lag.
+        for l in pitch_l.iter_mut().take(2) {
+            *l = state.lag_prev;
+        }
+    }
 
     for k in 0..nb_subfr {
         let a = &a_q12[k >> 1][..lpc_order];
@@ -469,14 +530,81 @@ pub fn decode_core(
         .copy_within(frame_length..frame_length + mv_len, 0);
     state.out_buf[mv_len..ltp_mem_length].copy_from_slice(&xq);
 
-    state.lag_prev = if is_voiced {
-        pitch_lags[nb_subfr - 1]
-    } else {
-        0
-    };
+    // The listing's `silk_decode_frame` tail: remember the frame for a
+    // later gap, fade in after an earlier one, follow inactive frames
+    // for the comfort noise.
+    state.exc_q14[..frame_length].copy_from_slice(&exc_q14);
+    let gains_i32: Vec<i32> = gains_q16[..nb_subfr].iter().map(|&g| g as i32).collect();
+    state.plc.update(
+        &crate::silk_loss::DecodedFrameFacts {
+            signal_type: decoded.signal_type,
+            gains_q16: &gains_i32,
+            pitch_l: &pitch_l[..nb_subfr],
+            ltp_coef_q14: &ltp_coef_q14[..nb_subfr],
+            a_q12: &a_q12[1][..lpc_order],
+            ltp_scale_q14: if is_voiced {
+                i32::from(decoded.ltp.ltp_scaling_q14())
+            } else {
+                0
+            },
+            subfr_length,
+        },
+        state.fs_khz,
+    );
+    state.loss_cnt = 0;
     state.prev_signal_type = decoded.signal_type;
+    state.first_frame_after_reset = false;
+    state.plc.glue(&mut xq, false);
+    if decoded.signal_type == SignalType::Inactive {
+        state.cng.track(
+            &decoded.nlsf_q15[..lpc_order],
+            &gains_i32,
+            &state.exc_q14,
+            subfr_length,
+        );
+    }
+    state.cng.clear_synth(lpc_order);
+    state.lag_prev = pitch_l[nb_subfr - 1];
 
     Ok(xq)
+}
+
+/// Conceal one lost SILK frame of `frame_size` at the internal rate —
+/// the normative decoder's `silk_decode_frame` on its loss branch:
+/// extrapolate, enter the result into the output history, measure it
+/// for the later fade-in, add comfort noise.
+pub fn conceal_core(state: &mut SilkCoreState, frame_size: SilkFrameSize) -> Vec<i16> {
+    let nb_subfr = match frame_size {
+        SilkFrameSize::TenMs => 2usize,
+        SilkFrameSize::TwentyMs => 4usize,
+    };
+    let subfr_length = state.subfr_length();
+    let frame_length = nb_subfr * subfr_length;
+    let ltp_mem_length = state.ltp_mem_length();
+    let (mut frame, lag) = state.plc.conceal(
+        nb_subfr,
+        subfr_length,
+        state.fs_khz,
+        state.lpc_order,
+        state.loss_cnt,
+        state.prev_signal_type,
+        state.first_frame_after_reset,
+        &state.exc_q14,
+        &state.out_buf[..ltp_mem_length],
+        &mut state.s_lpc_q14,
+    );
+    state.loss_cnt += 1;
+    let mv_len = ltp_mem_length - frame_length;
+    state
+        .out_buf
+        .copy_within(frame_length..frame_length + mv_len, 0);
+    state.out_buf[mv_len..ltp_mem_length].copy_from_slice(&frame);
+    state.plc.glue(&mut frame, true);
+    state
+        .cng
+        .add_noise(&mut frame, state.bandwidth, state.lpc_order);
+    state.lag_prev = lag;
+    frame
 }
 
 #[cfg(test)]

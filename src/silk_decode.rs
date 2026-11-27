@@ -513,7 +513,7 @@ pub fn encode_silk_frame(
 /// normalized-LSF vector: NLSF→LPC (`silk_NLSF2A`), the §4.2.7.5.7
 /// range-limiting bandwidth expansion, and the §4.2.7.5.8
 /// prediction-gain limiting.
-fn nlsf_to_stable_lpc(bandwidth: Bandwidth, nlsf_q15: &[i16]) -> Result<LpcQ12, Error> {
+pub(crate) fn nlsf_to_stable_lpc(bandwidth: Bandwidth, nlsf_q15: &[i16]) -> Result<LpcQ12, Error> {
     let lpc_q17 = crate::silk_lsf_to_lpc::LpcQ17::from_nlsf(bandwidth, nlsf_q15)?;
     let range_limited = lpc_q17.range_limited();
     Ok(range_limited.prediction_gain_limited())

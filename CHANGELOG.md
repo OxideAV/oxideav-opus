@@ -6,6 +6,8 @@ All notable changes to `oxideav-opus` are recorded here.
 
 ### Added
 
+- `MultistreamDecoder::final_range()` — the per-stream RFC 6716 §6 values combined by exclusive-or.
+- `examples/oggopus_tool.rs` — the measurement tool behind the README's black-box matrix (Ogg Opus ⇄ raw PCM through this crate, and the RFC 6716 §6.1 quality comparison of two decodes); `tests/support/quality_measure.rs` holds the comparison shared with `tests/conformance_vectors.rs`.
 - Registry encoder input in every common sample layout: `F32` / `F32P`, `F64` / `F64P`, `S32` / `S32P`, `S24`, `S16P`, `U8` / `U8P` / `S8` next to interleaved `S16` (`registry::ENCODER_INPUT_FORMATS`, advertised through the codec capabilities). Floating-point and wider-than-16-bit input reaches the coder in floating point with no rounding to 16 bits; non-finite float samples read as silence and amplitudes beyond full scale are limited.
 - `OpusEncoder::encode_frame_f32` — the direct API's floating-point entry (±1.0 nominal). Floats holding exact 16-bit values produce the same packets as `encode_frame`.
 - Registry decoder output in `S16` (default), `S16P`, `S32` / `S32P`, `F32` / `F32P`, `F64` / `F64P`, selected by `CodecParameters::sample_format` (`registry::DECODER_OUTPUT_FORMATS`); the decoder states its output shape through `Decoder::output_params`.
@@ -21,6 +23,8 @@ All notable changes to `oxideav-opus` are recorded here.
 
 ### Fixed
 
+- Decoder: a frame of exactly one byte is concealed instead of decoded (the normative decoder treats every frame of at most one byte as a DTX slot; encoders write DTX slots inside 40 / 60 / 80–120 ms packets that way). Such frames used to be decoded as SILK / Hybrid / CELT from one byte of entropy and came out as a burst of loud garbage — 4–10 dB SNR against a black-box decode on 60 ms FEC streams.
+- Decoder: concealment of SILK-only and Hybrid frames (lost packets, DTX frames) now runs the RFC 6716 Appendix A procedure at the internal SILK rate — excitation-driven extrapolation, comfort noise tracked from inactive frames, fade-in of the first decoded frame, bandwidth-expanded filters after a gap — through the same stereo unmix, delay and resampler state as decoded audio; the Hybrid CELT layer is filled with band noise at decaying band energies, and that decay stays in the energy memory. The first frame after a DTX gap no longer overshoots (it predicted from a stale history), and SILK output across DTX is bit-identical to the listing's decoder at every output rate (`tests/dtx_reference_stream.rs`, whole-stream digests at 48 / 16 / 8 kHz).
 - Registry encoder packets are flagged as random-access points (`flags.keyframe`) — every one of them, DTX markers and the flush packet included. No packet was flagged before, so a muxer copying the flag wrote a track without a single key frame.
 - Registry encoder end of stream: the packets now cover pre-skip + source length (a source ending on a packet boundary lost its last pre-skip samples — 2.5 ms at 48 kHz, more at reduced input rates), and the last packet's `duration` is shortened to the samples it presents so the durations add up to exactly pre-skip + source length (RFC 7845 §4.4 end trimming). A stream that received no input emits no packet.
 - Registry encoder timestamps start at the first input frame's `pts` (rescaled from the input rate to 48 kHz units) instead of always at 0.

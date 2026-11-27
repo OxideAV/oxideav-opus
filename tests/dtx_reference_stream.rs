@@ -149,3 +149,43 @@ fn reference_dtx_stream_at_16k_is_bit_exact_before_suppression() {
         "16 kHz DTX region not at the silence floor: {peak}"
     );
 }
+
+/// FNV-1a (64-bit) of a PCM buffer's little-endian bytes.
+fn fnv1a(pcm: &[i16]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for v in pcm {
+        for b in v.to_le_bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+/// The WHOLE stream — voice, every suppressed frame, every refresh
+/// and both resumes — decodes bit-identically to the RFC 6716
+/// Appendix A listing's decoder at 48, 16 and 8 kHz. Concealment in
+/// the SILK modes is the listing's own procedure run at the internal
+/// rate (`silk_loss`), so nothing in a DTX stream is left to a
+/// different extrapolator. The digests are of that decoder's output
+/// for this capture (its demo program, `-d <rate> 1`).
+#[test]
+fn reference_dtx_stream_is_bit_exact_through_every_suppression() {
+    let packets = capture_packets();
+    for (rate, samples, digest) in [
+        (48_000u32, 384_960usize, 0xba1a_7f3b_17c6_b786u64),
+        (16_000, 128_320, 0xf895_e3c2_6365_e363),
+        (8_000, 64_160, 0x0eea_4a3e_4602_2a3f),
+    ] {
+        let mut dec = OpusDecoder::with_output_rate(rate).expect("rate");
+        let mut pcm: Vec<i16> = Vec::new();
+        let mut concealed = 0usize;
+        for p in &packets {
+            let out = dec.decode_packet(p).expect("decode");
+            concealed += usize::from(out.frame_outcomes[0].status == FrameDecodeStatus::DtxOrLost);
+            pcm.extend_from_slice(&out.pcm);
+        }
+        assert!(concealed > 200, "the capture is mostly suppressed frames");
+        assert_eq!(pcm.len(), samples, "{rate} Hz");
+        assert_eq!(fnv1a(&pcm), digest, "{rate} Hz decode differs");
+    }
+}

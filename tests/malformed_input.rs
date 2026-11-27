@@ -626,6 +626,18 @@ fn celt_only_decode_truncation_never_panics() {
         assert_eq!(out.pcm.len(), 960, "len {trunc}");
         assert_eq!(out.samples_per_channel(), 960, "len {trunc}");
 
+        // A one-byte frame is a DTX slot (the normative decoder
+        // conceals every frame of at most one byte); nothing is
+        // decoded from it.
+        if trunc == 1 {
+            assert_eq!(
+                out.frame_outcomes[0].status,
+                FrameDecodeStatus::DtxOrLost,
+                "len {trunc}"
+            );
+            continue;
+        }
+
         // The status must be a real CELT outcome reflecting an
         // actually-consumed (or cleanly-truncated) bitstream — never a
         // SILK status, never the not-wired placeholder.

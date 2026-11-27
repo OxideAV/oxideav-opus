@@ -397,6 +397,19 @@ pub struct OpusDecoder {
     /// or Hybrid); drives the mono ↔ stereo state hand-over in
     /// [`Self::silk_adopt_channel_count`].
     silk_internal_channels: Option<u8>,
+    /// The last stereo SILK interval coded no side channel (the
+    /// normative decoder's `prev_decode_only_middle`): a concealed
+    /// interval then extrapolates the mid channel only.
+    silk_prev_mid_only: bool,
+    /// Consecutive concealed CELT-layer frames (the energy decay of
+    /// the noise fill is larger on the first one).
+    celt_loss_count: u32,
+    /// Slow-rising minimum of the CELT band energies over the
+    /// non-transient frames (the normative decoder's background
+    /// estimate): the level a long concealment run settles on.
+    celt_background: [[f64; crate::celt_band_layout::CELT_NUM_BANDS]; 2],
+    /// One past the last band the most recent CELT layer coded.
+    celt_last_end: usize,
     /// §4.2.9 mono upsampler state (SILK internal rate → 48 kHz),
     /// carried across Opus frames so consecutive frames are seamless
     /// through the resampling filter. Shared by the SILK-only and
@@ -652,6 +665,7 @@ impl OpusDecoder {
                         // the new-mode frame starts from the reset
                         // state.
                         self.celt_energy = None;
+                        self.celt_background = Default::default();
                         self.celt_synth = None;
                     }
                 }
@@ -749,11 +763,9 @@ impl OpusDecoder {
         let tenths = self.last_frame_tenths_ms.unwrap_or(200);
         let per_channel = self.out_samples(tenths);
         let channels = self.last_channels.unwrap_or(1);
-        let flavor = match self.prev_mode {
-            Some(OperatingMode::CeltOnly) => crate::plc::PlcFlavor::Celt,
-            _ => crate::plc::PlcFlavor::Silk,
-        };
-        let pcm = self.plc.conceal(per_channel, channels as usize, flavor);
+        let _ = per_channel;
+        let mode = self.prev_mode.unwrap_or(OperatingMode::SilkOnly);
+        let pcm = self.conceal_frame(mode, tenths, channels);
         DecodedAudio {
             pcm,
             channels,
@@ -788,20 +800,26 @@ impl OpusDecoder {
         // a SILK-bearing predecessor, pitch-periodic repetition after
         // CELT-only) with the energy decay of a concealment run, which
         // after a silent tail simply holds the silence floor.
+        //
+        // A one-byte frame is treated the same way: the normative
+        // decoder (the RFC 6716 Appendix A listing) concealment-fills
+        // every frame whose payload is at most one byte, and encoders
+        // rely on it — a DTX slot inside a multi-frame packet is
+        // coded as a one-byte frame.
         self.frame_rng = 0;
         self.redundant_rng = 0;
-        if frame.is_empty() {
+        if frame.len() <= 1 {
             self.final_range = 0;
             // A hold at the packet's head consumes the §4.5 seam
             // bookkeeping: the concealment already bridges the
             // boundary.
             self.hybrid_to_silk_flush = None;
             self.transition_fill = None;
-            let flavor = match routing.operating_mode {
-                OperatingMode::CeltOnly => crate::plc::PlcFlavor::Celt,
-                _ => crate::plc::PlcFlavor::Silk,
-            };
-            let chunk = self.plc.conceal(per_channel, channels as usize, flavor);
+            let chunk = self.conceal_frame(
+                routing.operating_mode,
+                routing.frame_size_tenths_ms,
+                channels,
+            );
             pcm.extend_from_slice(&chunk);
             return FrameOutcome {
                 samples_per_channel: per_channel,
@@ -853,6 +871,7 @@ impl OpusDecoder {
         // re-arm the loss counter.
         self.plc.apply_tail(&mut pcm[start..], channels as usize);
         self.plc.feed_decoded(&pcm[start..], channels as usize);
+        self.celt_loss_count = 0;
         outcome
     }
 
@@ -1490,6 +1509,7 @@ impl OpusDecoder {
 
         let mut left: Vec<i16> = Vec::new();
         let mut right: Vec<i16> = Vec::new();
+        let mut mid_only = self.silk_prev_mid_only;
         for (idx, mid_frame) in mid_frames.iter().enumerate() {
             let mid_out = synthesize_silk_frame_i16(bandwidth, frame_size, mid_frame, mid_synth)?;
             let n = mid_out.len();
@@ -1511,12 +1531,205 @@ impl OpusDecoder {
                     stereo_ms_to_lr_i16(fs_khz, &mid_out, None, weights, unmix)?
                 }
             };
+            mid_only = side_frames[idx].is_none();
             debug_assert_eq!(stereo.left.len(), n);
             left.extend_from_slice(&stereo.left);
             right.extend_from_slice(&stereo.right);
         }
+        self.silk_prev_mid_only = mid_only;
 
         Ok((left, right, bandwidth))
+    }
+
+    /// Conceal the SILK layer of one lost Opus frame of
+    /// `frame_tenths_ms` at the internal SILK rate and write it,
+    /// resampled, over `out` (`channels` interleaved, output rate).
+    ///
+    /// This is the normative decoder's loss path (Appendix A,
+    /// `silk_Decode` with the lost flag): every channel that was
+    /// being decoded extrapolates through [`crate::silk_loss`], the
+    /// stereo pair is unmixed with the previous prediction weights,
+    /// and the result takes the same one-sample delay and the same
+    /// carried resampler as decoded audio — so the histories the next
+    /// decoded frame predicts from are the ones an encoder expects,
+    /// and SILK output across a gap is the listing's, bit for bit.
+    ///
+    /// Returns `false` (nothing written) when there is no SILK state
+    /// of this channel layout to extrapolate from.
+    fn conceal_silk_layer(&mut self, frame_tenths_ms: u16, channels: u8, out: &mut [i16]) -> bool {
+        use crate::silk_excitation::SilkFrameSize;
+        let (frame_size, count) = match frame_tenths_ms {
+            100 => (SilkFrameSize::TenMs, 1),
+            200 => (SilkFrameSize::TwentyMs, 1),
+            400 => (SilkFrameSize::TwentyMs, 2),
+            600 => (SilkFrameSize::TwentyMs, 3),
+            _ => return false,
+        };
+        if self.silk_internal_channels != Some(channels) {
+            return false;
+        }
+        if channels == 2 {
+            let mid_only = self.silk_prev_mid_only;
+            let (Some((mid_synth, side_synth)), Some(unmix)) = (
+                self.silk_synth_stereo.as_mut(),
+                self.silk_stereo_unmix.as_mut(),
+            ) else {
+                return false;
+            };
+            let bandwidth = mid_synth.bandwidth();
+            let fs_khz = match bandwidth {
+                crate::toc::Bandwidth::Nb => 8usize,
+                crate::toc::Bandwidth::Mb => 12,
+                _ => 16,
+            };
+            let mut left: Vec<i16> = Vec::new();
+            let mut right: Vec<i16> = Vec::new();
+            for _ in 0..count {
+                let mid = mid_synth.conceal_frame_i16(frame_size);
+                let side = (!mid_only).then(|| side_synth.conceal_frame_i16(frame_size));
+                let weights = unmix.prev_weights();
+                let Ok(stereo) = crate::silk_stereo::stereo_ms_to_lr_i16(
+                    fs_khz,
+                    &mid,
+                    side.as_deref(),
+                    weights,
+                    unmix,
+                ) else {
+                    return false;
+                };
+                left.extend_from_slice(&stereo.left);
+                right.extend_from_slice(&stereo.right);
+            }
+            self.resample_silk_stereo_into(&left, &right, bandwidth, out);
+        } else {
+            let Some(state) = self.silk_synth_mono.as_mut() else {
+                return false;
+            };
+            let bandwidth = state.bandwidth();
+            let mut internal: Vec<i16> = Vec::new();
+            for _ in 0..count {
+                internal.extend_from_slice(&state.conceal_frame_i16(frame_size));
+            }
+            // The §4.2.8 one-sample delay, as for decoded frames.
+            if let Some(&last) = internal.last() {
+                internal.rotate_right(1);
+                internal[0] = self.silk_mono_delay;
+                self.silk_mono_delay = last;
+                self.silk_mono_prev2 = internal[internal.len() - 1];
+            }
+            self.resample_silk_mono_into(&internal, bandwidth, out);
+        }
+        true
+    }
+
+    /// Conceal the CELT layer of one lost Hybrid frame and add it to
+    /// `out`: band-shaped noise at the carried band energies, which
+    /// decay with every concealed frame (1.5 on the first, 0.5 on the
+    /// following ones, in the log2 energy domain) — the noise branch
+    /// of the normative decoder's `celt_decode_lost`, which is the
+    /// one a Hybrid stream always takes. The decay is part of the
+    /// energy memory the next decoded frame predicts from.
+    fn conceal_hybrid_celt_layer(
+        &mut self,
+        frame_tenths_ms: u16,
+        channels: usize,
+        out: &mut [i16],
+    ) {
+        let (Some(energy), Some(synth)) = (self.celt_energy.as_mut(), self.celt_synth.as_mut())
+        else {
+            return;
+        };
+        let n = output_samples_per_channel(frame_tenths_ms);
+        let m = n / 120;
+        if !matches!(m, 4 | 8) {
+            return;
+        }
+        synth.set_geometry(channels, n);
+        let start = crate::celt_band_layout::HYBRID_FIRST_CODED_BAND;
+        let all = crate::celt_band_layout::CELT_NUM_BANDS;
+        let end = self.celt_last_end.clamp(start, all);
+        // From the fifth concealed frame on the level is the
+        // background estimate and the energy memory stands still.
+        let settled = self.celt_loss_count >= 5;
+        let decay = if self.celt_loss_count == 0 { 1.5 } else { 0.5 };
+        let mut freq = vec![0.0f64; channels * n];
+        let mut seed = energy.rng;
+        for c in 0..channels {
+            // The noise generator runs over every band up to the top
+            // of the layout; only the coded ones sound.
+            for band in start..all {
+                let gain = if band >= end {
+                    0.0
+                } else {
+                    let level = if settled {
+                        self.celt_background[c][band]
+                    } else {
+                        energy.old_band_e[c][band] -= decay;
+                        energy.old_band_e[c][band]
+                    };
+                    (level + crate::celt_coarse_energy::e_mean(band).unwrap_or(0.0))
+                        .min(32.0)
+                        .exp2()
+                };
+                let off = m * crate::celt_rate_alloc::band_edge(band) as usize;
+                let len = m * crate::celt_rate_alloc::band_width(band) as usize;
+                let slot = &mut freq[c * n + off..c * n + off + len];
+                let mut norm = 0.0f64;
+                for v in slot.iter_mut() {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    *v = f64::from((seed as i32) >> 20);
+                    norm += *v * *v;
+                }
+                let scale = if norm > 0.0 { gain / norm.sqrt() } else { 0.0 };
+                for v in slot.iter_mut() {
+                    *v *= scale;
+                }
+            }
+        }
+        energy.rng = seed;
+        self.celt_loss_count += 1;
+        let mut celt_pcm = vec![0i16; channels * n];
+        synth.synthesize_frame(&freq, 1, None, &mut celt_pcm);
+        let ds = self.downsample();
+        let per_channel = out.len() / channels.max(1);
+        for i in 0..per_channel {
+            for c in 0..channels {
+                let dst = &mut out[i * channels + c];
+                *dst = dst.saturating_add(celt_pcm[i * ds * channels + c]);
+            }
+        }
+    }
+
+    /// One concealed frame of `frame_tenths_ms` in the given mode:
+    /// the SILK-bearing modes extrapolate at the internal SILK rate
+    /// (plus the Hybrid CELT layer's decaying noise); CELT-only — and
+    /// any case without SILK state to continue — repeats the output
+    /// history's pitch period on the output-rate timeline.
+    fn conceal_frame(
+        &mut self,
+        mode: OperatingMode,
+        frame_tenths_ms: u16,
+        channels: u8,
+    ) -> Vec<i16> {
+        let per_channel = self.out_samples(frame_tenths_ms);
+        let ch = channels as usize;
+        if mode != OperatingMode::CeltOnly {
+            let mut out = vec![0i16; per_channel * ch];
+            if self.conceal_silk_layer(frame_tenths_ms, channels, &mut out) {
+                if mode == OperatingMode::Hybrid {
+                    self.conceal_hybrid_celt_layer(frame_tenths_ms, ch, &mut out);
+                }
+                // Keep the output-rate history continuous for a later
+                // CELT-flavour concealment or transition fill.
+                self.plc.feed_decoded(&out, ch);
+                return out;
+            }
+        }
+        let flavor = match mode {
+            OperatingMode::CeltOnly => crate::plc::PlcFlavor::Celt,
+            _ => crate::plc::PlcFlavor::Silk,
+        };
+        self.plc.conceal(per_channel, ch, flavor)
     }
 
     /// Decode one CELT-only Opus frame (§4.3) end-to-end.
@@ -1596,6 +1809,22 @@ impl OpusDecoder {
             channels,
             energy,
         );
+        if !rd.has_error() {
+            let rise = 0.001 * f64::from(1u32 << lm);
+            let mono = channels == 1;
+            for c in 0..2 {
+                let src = if mono { 0 } else { c };
+                for (bg, &e) in self.celt_background[c]
+                    .iter_mut()
+                    .zip(energy.old_band_e[src].iter())
+                {
+                    if !out.transient {
+                        *bg = (*bg + rise).min(e);
+                    }
+                }
+            }
+            self.celt_last_end = end;
+        }
         self.frame_rng = rd.range_size();
         if rd.has_error() || u64::from(rd.tell()) > 8 * frame.len() as u64 {
             return err;
@@ -1708,7 +1937,7 @@ impl OpusDecoder {
                 status: FecDecodeStatus::DecodeError,
             });
         };
-        if frame.is_empty() {
+        if frame.len() <= 1 {
             return Ok(FecRecovered {
                 pcm,
                 channels,
@@ -2124,6 +2353,7 @@ impl OpusDecoder {
             // decode the redundant frame the deferral was waiting on).
             if std::mem::take(&mut self.celt_reset_before_main) {
                 self.celt_energy = None;
+                self.celt_background = Default::default();
                 self.celt_synth = None;
             }
             pcm[pcm_start..].fill(0);
@@ -2179,6 +2409,7 @@ impl OpusDecoder {
         // Figure 18 `|H`), placed after the redundant frame's decode.
         if std::mem::take(&mut self.celt_reset_before_main) {
             self.celt_energy = None;
+            self.celt_background = Default::default();
             self.celt_synth = None;
         }
 
@@ -2215,6 +2446,22 @@ impl OpusDecoder {
             channels,
             energy,
         );
+        if !rd.has_error() {
+            let rise = 0.001 * f64::from(1u32 << lm);
+            let mono = channels == 1;
+            for c in 0..2 {
+                let src = if mono { 0 } else { c };
+                for (bg, &e) in self.celt_background[c]
+                    .iter_mut()
+                    .zip(energy.old_band_e[src].iter())
+                {
+                    if !out.transient {
+                        *bg = (*bg + rise).min(e);
+                    }
+                }
+            }
+            self.celt_last_end = end;
+        }
         self.frame_rng = rd.range_size();
         if rd.has_error() {
             // The CELT layer failed: apply the §4.6 whole-frame floor
@@ -2361,6 +2608,22 @@ impl OpusDecoder {
             channels,
             energy,
         );
+        if !rd.has_error() {
+            let rise = 0.001 * f64::from(1u32 << lm);
+            let mono = channels == 1;
+            for c in 0..2 {
+                let src = if mono { 0 } else { c };
+                for (bg, &e) in self.celt_background[c]
+                    .iter_mut()
+                    .zip(energy.old_band_e[src].iter())
+                {
+                    if !out.transient {
+                        *bg = (*bg + rise).min(e);
+                    }
+                }
+            }
+            self.celt_last_end = end;
+        }
         self.redundant_rng = rd.range_size();
         if rd.has_error() || u64::from(rd.tell()) > 8 * red.len() as u64 {
             return None;
