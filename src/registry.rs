@@ -20,7 +20,10 @@
 //!   output-rate timeline). A zero-length packet payload is treated
 //!   as a lost packet and concealed per RFC 6716 §4.4
 //!   ([`crate::decoder::OpusDecoder::conceal_loss`]).
-//! * **Encode** ([`OpusStreamEncoder`]): interleaved S16 input at any
+//! * **Encode** ([`OpusStreamEncoder`]): input in any layout of
+//!   [`ENCODER_INPUT_FORMATS`] (16-bit, 32-bit and floating point,
+//!   interleaved or planar — the wider ones reach the coder without a
+//!   16-bit rounding step) at any
 //!   RFC 6716 §2 rate (8 / 12 / 16 / 24 / 48 kHz; reduced rates are
 //!   interpolated to 48 kHz, the bandwidth decision capped at the
 //!   source's band limit, and the rate recorded as the `OpusHead`
@@ -30,7 +33,10 @@
 //!   at the requested `bit_rate` (RFC 6716 §2.1.8), one packet per
 //!   frame. `output_params` carries a composed `OpusHead` in
 //!   `extradata` so container layers can encapsulate the stream per
-//!   RFC 7845.
+//!   RFC 7845. Packet timing is in 48 kHz samples whatever the input
+//!   rate; every packet is flagged as a random-access point; the
+//!   packet durations add up to pre-skip + source length (the last
+//!   packet's duration is shortened by the RFC 7845 §4.4 end trim).
 //!
 //! Both `make_decoder` and `make_encoder` keep the historical direct
 //! factory signatures (`fn(&CodecParameters) -> Result<Box<dyn …>>`)
@@ -90,6 +96,67 @@ pub struct OpusStreamDecoder {
     queue: VecDeque<AudioFrame>,
     /// Set by `flush`: once the queue drains, `receive_frame` reports Eof.
     eof: bool,
+    /// Output sample rate (Hz).
+    rate: u32,
+    /// Output sample layout (interleaved S16 unless the stream
+    /// parameters asked for another one).
+    format: SampleFormat,
+}
+
+/// Sample layouts the decoder adapter can deliver. The decode
+/// pipeline produces 16-bit PCM (the SILK synthesis and the §4.5
+/// stitching are integer); the other layouts are exact conversions of
+/// that output, so no extra resolution appears in them.
+pub const DECODER_OUTPUT_FORMATS: &[SampleFormat] = &[
+    SampleFormat::S16,
+    SampleFormat::S16P,
+    SampleFormat::S32,
+    SampleFormat::S32P,
+    SampleFormat::F32,
+    SampleFormat::F32P,
+    SampleFormat::F64,
+    SampleFormat::F64P,
+];
+
+/// Append one 16-bit sample to `dst` in `format`'s sample encoding
+/// (full scale maps to full scale: ±1.0 for the float layouts, a
+/// 16-bit left shift for S32).
+fn push_sample(dst: &mut Vec<u8>, format: SampleFormat, v: i16) {
+    match format {
+        SampleFormat::S32 | SampleFormat::S32P => {
+            dst.extend_from_slice(&(i32::from(v) << 16).to_le_bytes());
+        }
+        SampleFormat::F32 | SampleFormat::F32P => {
+            dst.extend_from_slice(&(f32::from(v) / 32768.0).to_le_bytes());
+        }
+        SampleFormat::F64 | SampleFormat::F64P => {
+            dst.extend_from_slice(&(f64::from(v) / 32768.0).to_le_bytes());
+        }
+        _ => dst.extend_from_slice(&v.to_le_bytes()),
+    }
+}
+
+/// Lay interleaved 16-bit PCM out as the planes of `format`.
+fn planes_from_s16(pcm: &[i16], channels: usize, format: SampleFormat) -> Vec<Vec<u8>> {
+    let width = format.bytes_per_sample();
+    if format.is_planar() {
+        let per = pcm.len() / channels.max(1);
+        (0..channels)
+            .map(|c| {
+                let mut plane = Vec::with_capacity(per * width);
+                for &v in pcm.iter().skip(c).step_by(channels) {
+                    push_sample(&mut plane, format, v);
+                }
+                plane
+            })
+            .collect()
+    } else {
+        let mut plane = Vec::with_capacity(pcm.len() * width);
+        for &v in pcm {
+            push_sample(&mut plane, format, v);
+        }
+        vec![plane]
+    }
 }
 
 impl OpusStreamDecoder {
@@ -100,13 +167,12 @@ impl OpusStreamDecoder {
                 "opus: unsupported output sample rate {rate} Hz                  (8000 / 12000 / 16000 / 24000 / 48000)"
             )));
         }
-        match params.sample_format {
-            None | Some(SampleFormat::S16) => {}
-            Some(f) => {
-                return Err(oxideav_core::Error::unsupported(format!(
-                    "opus: unsupported sample format {f:?} (S16 interleaved only)"
-                )));
-            }
+        let format = params.sample_format.unwrap_or(SampleFormat::S16);
+        if !DECODER_OUTPUT_FORMATS.contains(&format) {
+            return Err(oxideav_core::Error::unsupported(format!(
+                "opus: unsupported output sample format {format:?} \
+                 (S16 / S32 / F32 / F64, interleaved or planar)"
+            )));
         }
 
         let (engine, channels, pre_skip, gain_q7_8);
@@ -169,6 +235,8 @@ impl OpusStreamDecoder {
             gain_q7_8,
             queue: VecDeque::new(),
             eof: false,
+            rate,
+            format,
         })
     }
 
@@ -227,17 +295,13 @@ impl OpusStreamDecoder {
         if kept == 0 {
             return;
         }
-        let mut bytes = Vec::with_capacity(pcm.len() * 2);
-        for s in &pcm {
-            bytes.extend_from_slice(&s.to_le_bytes());
-        }
         self.queue.push_back(AudioFrame {
             samples: kept as u32,
             // The pre-skip region is start-of-stream leading audio the
             // container timeline does not count; the surviving samples
             // keep the packet's timestamp.
             pts,
-            data: vec![bytes],
+            data: planes_from_s16(&pcm, ch, self.format),
         });
     }
 }
@@ -285,6 +349,18 @@ impl oxideav_core::Decoder for OpusStreamDecoder {
     fn flush(&mut self) -> oxideav_core::Result<()> {
         self.eof = true;
         Ok(())
+    }
+
+    fn output_params(&self) -> Option<CodecParameters> {
+        // What the frames carry: fixed for the stream's lifetime (the
+        // adapter remixes every packet onto one channel count and
+        // resamples onto one rate), with the RFC 7845 §5.1 pre-skip
+        // already removed.
+        let mut p = CodecParameters::audio(self.id.clone());
+        p.sample_rate = Some(self.rate);
+        p.channels = Some(u16::from(self.channels));
+        p.sample_format = Some(self.format);
+        Some(p)
     }
 
     fn reset(&mut self) -> oxideav_core::Result<()> {
@@ -579,6 +655,26 @@ impl oxideav_core::CodecOptionsStruct for OpusEncoderOptions {
     }
 }
 
+/// The option keys that are this encoder's own.
+///
+/// A pipeline forwards the source track's container records to the
+/// encoder as namespaced keys (`mkv.…`, `mp4.…`, `avi.…`); those are
+/// not addressed to this codec and are skipped, exactly as the
+/// decoder adapter disregards them. A bare key, or one under the
+/// codec's own `opus.` namespace, is the encoder's and is validated
+/// strictly (an unknown one is an error).
+fn own_options(all: &oxideav_core::CodecOptions) -> oxideav_core::CodecOptions {
+    let mut own = oxideav_core::CodecOptions::new();
+    for (k, v) in all.iter() {
+        match k.split_once('.') {
+            None => own.insert(k, v),
+            Some((ns, rest)) if ns.eq_ignore_ascii_case(CODEC_ID) => own.insert(rest, v),
+            Some(_) => {}
+        }
+    }
+    own
+}
+
 /// Encoder input sample rates (RFC 6716 §2: 8, 12, 16, 24 and 48 kHz).
 /// Reduced-rate input is interpolated to the 48 kHz coding timeline by
 /// [`crate::input_upsampler::InputUpsampler`] and the automatic
@@ -603,9 +699,72 @@ fn bandwidth_for_input_rate(rate: u32) -> crate::toc::Bandwidth {
 /// 7845 §5.1 pre-skip in the composed `OpusHead`.
 const ENCODE_PRE_SKIP: u16 = 120;
 
+/// The decoder pre-roll RFC 7845 §4.6 recommends after a seek, in
+/// 48 kHz samples (80 ms): a player that lands on an arbitrary packet
+/// decodes this much audio before the target and discards it, so the
+/// predictors have converged by the time output starts. Container
+/// muxers that record a seek pre-roll for the track (a Matroska
+/// `SeekPreRoll`, an ISO base media roll-distance sample group)
+/// derive it from this value; it does not depend on the encoder
+/// settings.
+pub const SEEK_PRE_ROLL_SAMPLES: u32 = 3_840;
+
+/// Sample layouts the encoder adapter accepts. The 16-bit layouts
+/// reach the coder unchanged; the wider integer and the floating-point
+/// layouts are handed over in floating point with no rounding to
+/// 16 bits on the way (floats: nominal range ±1.0, non-finite values
+/// read as silence, amplitudes beyond full scale limited).
+pub const ENCODER_INPUT_FORMATS: &[SampleFormat] = &[
+    SampleFormat::S16,
+    SampleFormat::S16P,
+    SampleFormat::F32,
+    SampleFormat::F32P,
+    SampleFormat::S32,
+    SampleFormat::S32P,
+    SampleFormat::F64,
+    SampleFormat::F64P,
+    SampleFormat::S24,
+    SampleFormat::U8,
+    SampleFormat::U8P,
+    SampleFormat::S8,
+];
+
+/// Decode sample `i` of a plane in `format` onto the 16-bit amplitude
+/// scale (see [`crate::pcm_sample`]).
+#[inline]
+fn read_scaled(plane: &[u8], i: usize, format: SampleFormat) -> f32 {
+    match format {
+        SampleFormat::U8 | SampleFormat::U8P => (f32::from(plane[i]) - 128.0) * 256.0,
+        SampleFormat::S8 => f32::from(plane[i] as i8) * 256.0,
+        SampleFormat::S16 | SampleFormat::S16P => {
+            f32::from(i16::from_le_bytes([plane[2 * i], plane[2 * i + 1]]))
+        }
+        SampleFormat::S24 => {
+            let b = &plane[3 * i..3 * i + 3];
+            // Sign-extend the 24-bit value; 24 bits are exact in f32.
+            let v = i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8;
+            v as f32 / 256.0
+        }
+        SampleFormat::S32 | SampleFormat::S32P => {
+            let b = &plane[4 * i..4 * i + 4];
+            (f64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]])) / 65_536.0) as f32
+        }
+        SampleFormat::F32 | SampleFormat::F32P => {
+            let b = &plane[4 * i..4 * i + 4];
+            crate::pcm_sample::sanitize_unit_float(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        }
+        SampleFormat::F64 | SampleFormat::F64P => {
+            let b: [u8; 8] = plane[8 * i..8 * i + 8].try_into().expect("8 bytes");
+            crate::pcm_sample::sanitize_unit_float(f64::from_le_bytes(b) as f32)
+        }
+        // Unreachable: the constructor admits only the layouts above.
+        _ => 0.0,
+    }
+}
+
 /// [`oxideav_core::Encoder`] adapter over the unified
-/// [`crate::opus_encoder::OpusEncoder`]: interleaved S16 frames at
-/// 8 / 12 / 16 / 24 / 48 kHz in, one Opus packet per frame out, with the §2.1.1
+/// [`crate::opus_encoder::OpusEncoder`]: audio frames (any layout of
+/// [`ENCODER_INPUT_FORMATS`]) at 8 / 12 / 16 / 24 / 48 kHz in, one Opus packet per frame out, with the §2.1.1
 /// bitrate-driven mode/bandwidth ladder and the §4.5 transition
 /// machinery behind the `mode`/`bandwidth`/`application` options.
 /// Build via [`make_encoder`].
@@ -622,12 +781,23 @@ pub struct OpusStreamEncoder {
     upsampler: Option<crate::input_upsampler::InputUpsampler>,
     /// Input sample rate in Hz.
     input_rate: u32,
-    /// Interleaved 48 kHz samples awaiting a full frame.
-    pending: Vec<i16>,
+    /// Input sample layout.
+    format: SampleFormat,
+    /// Interleaved 48 kHz samples (16-bit amplitude scale) awaiting a
+    /// full frame.
+    pending: Vec<f32>,
     /// Encoded packets not yet pulled by `receive_packet`.
     queue: VecDeque<Packet>,
-    /// Running output timestamp in 1/48000 units.
-    next_pts: i64,
+    /// Timestamp of the first packet (1/48000 units): the first input
+    /// frame's timestamp rescaled from the input rate, 0 without one.
+    base_pts: Option<i64>,
+    /// 48 kHz samples coded so far (whole packets).
+    coded_samples: u64,
+    /// Source samples received so far on the 48 kHz timeline
+    /// (input samples × interpolation factor).
+    source_samples: u64,
+    /// RFC 7845 §5.1 pre-skip declared in the `OpusHead`.
+    pre_skip: u16,
     flushed: bool,
 }
 
@@ -640,13 +810,11 @@ impl OpusStreamEncoder {
                  (8000 / 12000 / 16000 / 24000 / 48000; resample other rates first)"
             )));
         }
-        match params.sample_format {
-            None | Some(SampleFormat::S16) => {}
-            Some(f) => {
-                return Err(oxideav_core::Error::unsupported(format!(
-                    "opus encode: unsupported sample format {f:?} (S16 interleaved only)"
-                )));
-            }
+        let format = params.sample_format.unwrap_or(SampleFormat::S16);
+        if !ENCODER_INPUT_FORMATS.contains(&format) {
+            return Err(oxideav_core::Error::unsupported(format!(
+                "opus encode: unsupported sample format {format:?}"
+            )));
         }
         let channels = params.channels.unwrap_or(2);
         if channels == 0 || channels > 2 {
@@ -655,7 +823,7 @@ impl OpusStreamEncoder {
             )));
         }
         let stereo = channels == 2;
-        let opts: OpusEncoderOptions = oxideav_core::parse_options(&params.options)?;
+        let opts: OpusEncoderOptions = oxideav_core::parse_options(&own_options(&params.options))?;
         let application = match opts.application.as_str() {
             "voip" => crate::opus_encoder::Application::Voip,
             "audio" => crate::opus_encoder::Application::Audio,
@@ -774,11 +942,47 @@ impl OpusStreamEncoder {
             frame_samples,
             upsampler,
             input_rate,
+            format,
             pending: Vec::new(),
             queue: VecDeque::new(),
-            next_pts: 0,
+            base_pts: None,
+            coded_samples: 0,
+            source_samples: 0,
+            pre_skip,
             flushed: false,
         })
+    }
+
+    /// The RFC 7845 §5.1 pre-skip (48 kHz samples) the stream's
+    /// `OpusHead` declares: the encoder's start-up delay, which a
+    /// decoder discards from the front of its output.
+    pub fn pre_skip(&self) -> u16 {
+        self.pre_skip
+    }
+
+    /// 48 kHz samples the packets emitted so far must present
+    /// (pre-skip included): everything coded while the stream is
+    /// open, and exactly pre-skip + source length once it is flushed
+    /// — the RFC 7845 §4 granule position of the last packet.
+    pub fn presented_samples(&self) -> u64 {
+        if self.flushed {
+            self.coded_samples
+                .min(u64::from(self.pre_skip) + self.source_samples)
+        } else {
+            self.coded_samples
+        }
+    }
+
+    /// Whether `format` carries at most 16 bits per sample.
+    fn is_16_bit(format: SampleFormat) -> bool {
+        matches!(
+            format,
+            SampleFormat::U8
+                | SampleFormat::U8P
+                | SampleFormat::S8
+                | SampleFormat::S16
+                | SampleFormat::S16P
+        )
     }
 
     /// The input sample rate this encoder was built for (Hz).
@@ -788,20 +992,31 @@ impl OpusStreamEncoder {
 
     fn encode_ready_frames(&mut self) -> oxideav_core::Result<()> {
         let frame_len = self.frame_samples * self.channels;
-        while self.pending.len() >= frame_len {
-            let frame: Vec<i16> = self.pending.drain(..frame_len).collect();
-            let bytes = self.enc.encode_frame(&frame).map_err(map_err)?;
+        let mut start = 0;
+        while self.pending.len() - start >= frame_len {
+            let frame = &self.pending[start..start + frame_len];
+            let bytes = self.enc.encode_frame_scaled_f32(frame).map_err(map_err)?;
+            start += frame_len;
             let mut packet = Packet::new(
                 0,
                 TimeBase(Rational::new(1, OUTPUT_SAMPLE_RATE_HZ as i64)),
                 bytes,
             );
-            packet.pts = Some(self.next_pts);
-            packet.dts = Some(self.next_pts);
+            let pts = self.base_pts.unwrap_or(0) + self.coded_samples as i64;
+            packet.pts = Some(pts);
+            packet.dts = Some(pts);
             packet.duration = Some(self.frame_samples as i64);
-            self.next_pts += self.frame_samples as i64;
+            // Every Opus packet is a point a container can seek to:
+            // nothing in a packet refers to a specific earlier packet,
+            // and the decoder's adaptive state converges over the
+            // RFC 7845 §4.6 pre-roll. Containers that mark random
+            // access per packet (Matroska SimpleBlock key flag, ISO
+            // base media sync samples) expect all of them marked.
+            packet.flags.keyframe = true;
+            self.coded_samples += self.frame_samples as u64;
             self.queue.push_back(packet);
         }
+        self.pending.drain(..start);
         Ok(())
     }
 }
@@ -829,36 +1044,52 @@ impl oxideav_core::Encoder for OpusStreamEncoder {
                 ));
             }
         };
-        let plane = audio
-            .data
-            .first()
-            .ok_or_else(|| oxideav_core::Error::invalid("opus encode: empty audio frame"))?;
-        if audio.data.len() != 1 || plane.len() % 2 != 0 {
-            return Err(oxideav_core::Error::invalid(
-                "opus encode: expected one interleaved S16 plane",
-            ));
-        }
-        let expected = audio.samples as usize * self.channels * 2;
-        if plane.len() != expected {
+        let format = self.format;
+        let ch = self.channels;
+        let n = audio.samples as usize;
+        let width = format.bytes_per_sample();
+        let planes = format.plane_count(ch as u16);
+        let per_plane = if format.is_planar() { n } else { n * ch } * width;
+        if audio.data.len() != planes || audio.data.iter().any(|p| p.len() != per_plane) {
             return Err(oxideav_core::Error::invalid(format!(
-                "opus encode: plane holds {} bytes, expected {expected} \
-                 ({} samples × {} channels × 2)",
-                plane.len(),
-                audio.samples,
-                self.channels
+                "opus encode: {format:?} frame of {n} samples × {ch} channels needs \
+                 {planes} plane(s) of {per_plane} bytes, got {:?}",
+                audio.data.iter().map(Vec::len).collect::<Vec<_>>()
             )));
         }
-        let pcm = plane
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|b| i16::from_le_bytes([b[0], b[1]]));
-        match self.upsampler.as_mut() {
-            Some(up) => {
-                let input: Vec<i16> = pcm.collect();
-                up.process(&input, &mut self.pending);
+        if self.base_pts.is_none() {
+            // The stream's timeline starts where the first input
+            // frame says it does (input timestamps count input-rate
+            // samples; packets count 48 kHz samples).
+            self.base_pts = Some(audio.pts.map_or(0, |p| {
+                (i128::from(p) * i128::from(OUTPUT_SAMPLE_RATE_HZ) / i128::from(self.input_rate))
+                    as i64
+            }));
+        }
+        let factor = (OUTPUT_SAMPLE_RATE_HZ / self.input_rate) as u64;
+        self.source_samples += n as u64 * factor;
+        // Bring the frame onto the coder's interleaved float layout.
+        let mut scaled = Vec::new();
+        let dst: &mut Vec<f32> = if self.upsampler.is_some() {
+            &mut scaled
+        } else {
+            &mut self.pending
+        };
+        dst.reserve(n * ch);
+        if format.is_planar() {
+            for i in 0..n {
+                for plane in &audio.data {
+                    dst.push(read_scaled(plane, i, format));
+                }
             }
-            None => self.pending.extend(pcm),
+        } else {
+            let plane = &audio.data[0];
+            dst.extend((0..n * ch).map(|i| read_scaled(plane, i, format)));
+        }
+        if let Some(up) = self.upsampler.as_mut() {
+            // Input that is 16-bit to begin with keeps the integer
+            // interpolation result; anything wider stays unrounded.
+            up.process_f32(&scaled, &mut self.pending, Self::is_16_bit(format));
         }
         self.encode_ready_frames()
     }
@@ -874,19 +1105,43 @@ impl oxideav_core::Encoder for OpusStreamEncoder {
     fn flush(&mut self) -> oxideav_core::Result<()> {
         if !self.flushed {
             self.flushed = true;
+            if self.source_samples == 0 {
+                return Ok(());
+            }
             if let Some(up) = self.upsampler.as_mut() {
                 // Push the interpolator's tail (the last real input
                 // still inside the filter) out with silence.
-                let tail = vec![0i16; up.tail_input_samples() * self.channels];
-                up.process(&tail, &mut self.pending);
+                let tail = vec![0f32; up.tail_input_samples() * self.channels];
+                let round = Self::is_16_bit(self.format);
+                up.process_f32(&tail, &mut self.pending, round);
             }
-            if !self.pending.is_empty() {
-                // Zero-pad the final partial frame to a whole 20 ms
-                // packet; the container's end-trimming (RFC 7845 §4.4
-                // granule arithmetic) drops the padding on playback.
-                let frame_len = self.frame_samples * self.channels;
-                self.pending.resize(frame_len, 0);
-                self.encode_ready_frames()?;
+            // The decoder returns the source delayed by the pre-skip,
+            // so the packets must cover pre-skip + source samples:
+            // pad with silence up to the first packet boundary at or
+            // past that point (a source that ends exactly on a packet
+            // boundary still needs one more packet for its last
+            // pre-skip samples).
+            let needed = u64::from(self.pre_skip) + self.source_samples;
+            let frame = self.frame_samples as u64;
+            let packets = needed.div_ceil(frame);
+            let total = (packets * frame - self.coded_samples) as usize * self.channels;
+            if total > self.pending.len() {
+                self.pending.resize(total, 0.0);
+            }
+            self.encode_ready_frames()?;
+            self.pending.clear();
+            // RFC 7845 §4.4 end trimming: the last packet presents
+            // only the samples up to the end of the source, so its
+            // duration is shortened to that (the packet itself still
+            // decodes to a whole frame; a muxer turns the difference
+            // into its end-trim record — the final Ogg granule
+            // position, a Matroska DiscardPadding, a shortened last
+            // sample).
+            let trim = self.coded_samples.saturating_sub(needed);
+            if trim > 0
+                && let Some(last) = self.queue.back_mut()
+            {
+                last.duration = Some((frame - trim) as i64);
             }
         }
         Ok(())
@@ -921,7 +1176,7 @@ mod tests {
         p.sample_rate = Some(44_100);
         assert!(make_decoder(&p).is_err());
         let mut p = audio_params(1);
-        p.sample_format = Some(SampleFormat::F32);
+        p.sample_format = Some(SampleFormat::U8);
         assert!(make_decoder(&p).is_err());
     }
 
@@ -970,6 +1225,7 @@ mod tests {
         dec_params.extradata = enc.output_params().extradata.clone();
         let mut dec = OpusStreamDecoder::from_params(&dec_params).expect("decoder");
         let mut decoded = 0usize;
+        let mut presented = 0i64;
         let mut energy = 0f64;
         loop {
             let packet = match enc.receive_packet() {
@@ -977,7 +1233,8 @@ mod tests {
                 Err(oxideav_core::Error::Eof) => break,
                 Err(e) => panic!("receive_packet: {e}"),
             };
-            assert_eq!(packet.duration, Some(960));
+            assert!(packet.flags.keyframe);
+            presented += packet.duration.expect("duration");
             dec.send_packet(&packet).expect("decode");
             while let Ok(Frame::Audio(f)) = dec.receive_frame() {
                 decoded += f.samples as usize;
@@ -987,9 +1244,10 @@ mod tests {
                 }
             }
         }
-        // 5 packets × 960 samples, minus the 120-sample pre-skip the
-        // composed OpusHead declares.
-        assert_eq!(decoded, 5 * 960 - usize::from(ENCODE_PRE_SKIP));
+        // The packets present pre-skip + source samples: six 20 ms
+        // packets, the last one trimmed to its first 120 samples.
+        assert_eq!(presented, 4_800 + i64::from(ENCODE_PRE_SKIP));
+        assert_eq!(decoded, 6 * 960 - usize::from(ENCODE_PRE_SKIP));
         assert!(energy > 0.0, "decoded audio must carry signal");
     }
 

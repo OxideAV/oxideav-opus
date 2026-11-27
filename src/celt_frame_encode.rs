@@ -33,6 +33,7 @@ use crate::celt_tf_adjust::{
     TF_ADJ_NONTRANSIENT_SELECT0, TF_ADJ_NONTRANSIENT_SELECT1, TF_ADJ_TRANSIENT_SELECT0,
     TF_ADJ_TRANSIENT_SELECT1,
 };
+use crate::pcm_sample::PcmSample;
 use crate::range_encoder::RangeEncoder;
 
 /// The `-28 dB` energy floor (mirrors the decoder's).
@@ -209,10 +210,10 @@ impl CeltEncoderState {
 /// * `start..end` — the coded band range (0 for CELT-only; 17 for
 ///   Hybrid), `end` per the audio bandwidth (13/17/19/21).
 /// * `lm` — the frame-size shift (0–3).
-pub fn encode_celt_frame(
+pub fn encode_celt_frame<S: PcmSample>(
     state: &mut CeltEncoderState,
     enc: &mut RangeEncoder,
-    pcm: &[i16],
+    pcm: &[S],
     frame_bytes: usize,
     start: usize,
     end: usize,

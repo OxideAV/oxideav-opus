@@ -33,6 +33,7 @@ use crate::celt_redundancy::{
     REDUNDANCY_FLAG_ICDF, REDUNDANCY_FLAG_ICDF_FTB, REDUNDANCY_POSITION_ICDF,
     REDUNDANCY_POSITION_ICDF_FTB,
 };
+use crate::pcm_sample::PcmSample;
 use crate::range_encoder::RangeEncoder;
 use crate::silk_decode::{SilkFrameConfig, StereoHeaderContext, encode_silk_frame};
 use crate::silk_encoder::{
@@ -228,9 +229,9 @@ impl RedundancyPlan {
 /// in the buffer must be done using this new, reduced size"), then
 /// the redundant frame's bytes appended.
 #[allow(clippy::too_many_arguments)]
-fn finish_hybrid_celt(
+fn finish_hybrid_celt<S: PcmSample>(
     celt: &mut CeltEncoderState,
-    pcm: &[i16],
+    pcm: &[S],
     toc: u8,
     mut re: RangeEncoder,
     payload_bytes: usize,
@@ -459,7 +460,11 @@ impl HybridEncoderMono {
 
     /// Encode one packet: `pcm` holds `frame_samples()` mono 48 kHz
     /// samples; the packet is `1 + payload_bytes` bytes (code 0).
-    pub fn encode_packet(&mut self, pcm: &[i16], payload_bytes: usize) -> Result<Vec<u8>, Error> {
+    pub fn encode_packet<S: PcmSample>(
+        &mut self,
+        pcm: &[S],
+        payload_bytes: usize,
+    ) -> Result<Vec<u8>, Error> {
         if pcm.len() != self.n {
             return Err(Error::MalformedPacket);
         }
@@ -493,9 +498,9 @@ impl HybridEncoderMono {
     /// the §3.2.1 1275-byte frame limit — a SILK frame that busts even
     /// that is rejected). Returns the finished packet; its length is
     /// `1 + actual_payload` where `actual_payload >= 2`.
-    pub fn encode_packet_elected(
+    pub fn encode_packet_elected<S: PcmSample>(
         &mut self,
-        pcm: &[i16],
+        pcm: &[S],
         elected_payload_bytes: usize,
     ) -> Result<Vec<u8>, Error> {
         self.encode_packet_elected_with(pcm, elected_payload_bytes, RedundancyPlan::None)
@@ -506,9 +511,9 @@ impl HybridEncoderMono {
     /// of the elected payload; the SILK floor is raised to fit them).
     /// A §2.1.9 DTX-suppressed packet carries no redundancy (the
     /// 1-byte marker is returned as is).
-    pub fn encode_packet_elected_with(
+    pub fn encode_packet_elected_with<S: PcmSample>(
         &mut self,
-        pcm: &[i16],
+        pcm: &[S],
         elected_payload_bytes: usize,
         plan: RedundancyPlan,
     ) -> Result<Vec<u8>, Error> {
@@ -583,8 +588,8 @@ impl HybridEncoderMono {
 
     /// 48 kHz → WB internal rate (advances the decimator history —
     /// input-side state, rolled for suppressed packets too).
-    fn decimate(&mut self, pcm: &[i16]) -> Vec<f32> {
-        let pcm48: Vec<f64> = pcm.iter().map(|&v| f64::from(v)).collect();
+    fn decimate<S: PcmSample>(&mut self, pcm: &[S]) -> Vec<f32> {
+        let pcm48: Vec<f64> = pcm.iter().map(|&v| v.to_f64()).collect();
         self.decim.process(&pcm48)
     }
 
@@ -723,9 +728,9 @@ impl HybridEncoderMono {
     /// Phase 2: the §4.5.1.1 redundancy side information and the §4.3
     /// CELT layer (bands 17..) on the same coder, finalized to exactly
     /// `payload_bytes` bytes (see [`finish_hybrid_celt`]).
-    fn finish_with_celt(
+    fn finish_with_celt<S: PcmSample>(
         &mut self,
-        pcm: &[i16],
+        pcm: &[S],
         toc: u8,
         re: RangeEncoder,
         payload_bytes: usize,
@@ -921,7 +926,11 @@ impl HybridEncoderStereo {
     /// (code 0). As with the mono encoder, a payload the SILK layer
     /// alone overflows is rejected (the analysis state has already
     /// advanced).
-    pub fn encode_packet(&mut self, pcm: &[i16], payload_bytes: usize) -> Result<Vec<u8>, Error> {
+    pub fn encode_packet<S: PcmSample>(
+        &mut self,
+        pcm: &[S],
+        payload_bytes: usize,
+    ) -> Result<Vec<u8>, Error> {
         if pcm.len() != 2 * self.n {
             return Err(Error::MalformedPacket);
         }
@@ -941,9 +950,9 @@ impl HybridEncoderStereo {
 
     /// Encode one packet with a VBR-elected payload size (see
     /// [`HybridEncoderMono::encode_packet_elected`]).
-    pub fn encode_packet_elected(
+    pub fn encode_packet_elected<S: PcmSample>(
         &mut self,
-        pcm: &[i16],
+        pcm: &[S],
         elected_payload_bytes: usize,
     ) -> Result<Vec<u8>, Error> {
         self.encode_packet_elected_with(pcm, elected_payload_bytes, RedundancyPlan::None)
@@ -951,9 +960,9 @@ impl HybridEncoderStereo {
 
     /// [`Self::encode_packet_elected`] carrying §4.5.1 transition side
     /// information (see [`HybridEncoderMono::encode_packet_elected_with`]).
-    pub fn encode_packet_elected_with(
+    pub fn encode_packet_elected_with<S: PcmSample>(
         &mut self,
-        pcm: &[i16],
+        pcm: &[S],
         elected_payload_bytes: usize,
         plan: RedundancyPlan,
     ) -> Result<Vec<u8>, Error> {
@@ -1040,12 +1049,12 @@ impl HybridEncoderStereo {
     /// 48 kHz interleaved L/R → WB internal-rate pair (advances the
     /// decimator histories — input-side state, rolled for suppressed
     /// packets too).
-    fn decimate(&mut self, pcm: &[i16]) -> (Vec<f32>, Vec<f32>) {
+    fn decimate<S: PcmSample>(&mut self, pcm: &[S]) -> (Vec<f32>, Vec<f32>) {
         let mut l48 = Vec::with_capacity(self.n);
         let mut r48 = Vec::with_capacity(self.n);
         for pair in pcm.as_chunks::<2>().0 {
-            l48.push(f64::from(pair[0]));
-            r48.push(f64::from(pair[1]));
+            l48.push(pair[0].to_f64());
+            r48.push(pair[1].to_f64());
         }
         (self.decim_l.process(&l48), self.decim_r.process(&r48))
     }
@@ -1324,9 +1333,9 @@ impl HybridEncoderStereo {
 
     /// Phase 2: identical to the mono encoder's (see
     /// [`finish_hybrid_celt`]).
-    fn finish_with_celt(
+    fn finish_with_celt<S: PcmSample>(
         &mut self,
-        pcm: &[i16],
+        pcm: &[S],
         toc: u8,
         re: RangeEncoder,
         payload_bytes: usize,

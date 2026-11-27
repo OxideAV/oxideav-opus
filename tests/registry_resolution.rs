@@ -343,8 +343,9 @@ fn registry_resolved_encoder_roundtrips_through_resolved_decoder() {
             }
         }
     }
-    // 10 packets × 960 samples minus the declared 120-sample pre-skip.
-    assert_eq!(decoded, samples - 120);
+    // 11 packets × 960 samples (pre-skip + source needs one packet
+    // past the tenth) minus the declared 120-sample pre-skip.
+    assert_eq!(decoded, 11 * 960 - 120);
     assert!(energy > 0.0);
 }
 

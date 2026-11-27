@@ -59,6 +59,7 @@ use crate::Error;
 use crate::celt_frame_encode::CeltFrameEncodeInfo;
 use crate::celt_packet_encode::CeltEncoder;
 use crate::hybrid_packet_encode::{HybridEncoderMono, HybridEncoderStereo};
+use crate::pcm_sample::PcmSample;
 use crate::silk_encoder::{SilkEncoderMono, SilkEncoderStereo};
 use crate::toc::Bandwidth;
 
@@ -252,14 +253,14 @@ impl TransientPredetect {
     /// Returns `true` when `pcm` (interleaved) looks transient
     /// against the carried history, and folds this frame's blocks
     /// into the history.
-    fn is_transient(&mut self, pcm: &[i16]) -> bool {
+    fn is_transient<S: PcmSample>(&mut self, pcm: &[S]) -> bool {
         let ch = self.channels;
         let block = PREDETECT_BLOCK * ch;
         let mut transient = false;
         for chunk in pcm.chunks(block) {
             let mut e = 0.0f64;
             for &v in chunk {
-                let x = f64::from(v);
+                let x = v.to_f64();
                 e += x * x;
             }
             e /= chunk.len() as f64; // mean square per sample
@@ -374,11 +375,14 @@ impl CeltVbrEncoder {
     /// Encode one frame of interleaved 48 kHz PCM at a VBR-elected
     /// size. Returns the packet (its length is the election) and the
     /// CELT frame info.
-    pub fn encode_frame(&mut self, pcm: &[i16]) -> Result<(Vec<u8>, CeltFrameEncodeInfo), Error> {
+    pub fn encode_frame<S: PcmSample>(
+        &mut self,
+        pcm: &[S],
+    ) -> Result<(Vec<u8>, CeltFrameEncodeInfo), Error> {
         if pcm.len() != self.channels() * self.frame_samples() {
             return Err(Error::MalformedPacket);
         }
-        let digital_silence = pcm.iter().all(|&v| v == 0);
+        let digital_silence = pcm.iter().all(|&v| v.is_zero());
         // §2.1.9 DTX gate (see the SILK arms): suppression freezes
         // the CELT carries — the decoder decodes nothing for a
         // zero-length frame — and emits the marker; the packet after
@@ -504,7 +508,7 @@ impl HybridVbrEncoderMono {
     /// The SILK layer may raise the election to its floor; the
     /// returned packet's length is the actual size, and the raise is
     /// charged to the drift so later frames repay it.
-    pub fn encode_frame(&mut self, pcm: &[i16]) -> Result<Vec<u8>, Error> {
+    pub fn encode_frame<S: PcmSample>(&mut self, pcm: &[S]) -> Result<Vec<u8>, Error> {
         let elected = self.rc.elect_packet_bytes(0.0);
         let packet = self.enc.encode_packet_elected(pcm, elected - 1)?;
         self.rc.commit(packet.len());
@@ -589,7 +593,7 @@ impl HybridVbrEncoderStereo {
     /// Encode one packet of interleaved L/R 48 kHz PCM at a
     /// VBR-elected size; a SILK-layer floor raise is charged to the
     /// drift so later frames repay it.
-    pub fn encode_frame(&mut self, pcm: &[i16]) -> Result<Vec<u8>, Error> {
+    pub fn encode_frame<S: PcmSample>(&mut self, pcm: &[S]) -> Result<Vec<u8>, Error> {
         let elected = self.rc.elect_packet_bytes(0.0);
         let packet = self.enc.encode_packet_elected(pcm, elected - 1)?;
         self.rc.commit(packet.len());

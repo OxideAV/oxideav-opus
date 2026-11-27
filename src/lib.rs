@@ -806,6 +806,8 @@ pub mod opus_encoder;
 pub mod opus_head;
 pub mod packet_compose;
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
+pub mod pcm_sample;
+#[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
 pub mod plc;
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
 pub mod range_decoder;
@@ -1167,15 +1169,17 @@ pub fn register(ctx: &mut RuntimeContext) {
     );
     // The encoder is a separate implementation entry because its input
     // shape is narrower than the decoder's output: RFC 6716 §2 input
-    // rates (8 / 12 / 16 / 24 / 48 kHz), interleaved S16, mono or
-    // stereo. Pipelines resample / convert / downmix other shapes.
+    // rates (8 / 12 / 16 / 24 / 48 kHz), mono or stereo, in any of
+    // the sample layouts of `registry::ENCODER_INPUT_FORMATS` (the
+    // first entry, interleaved S16, is the preferred one). Pipelines
+    // resample / downmix other shapes.
     let enc_caps = oxideav_core::CodecCapabilities::audio("opus_sw")
         .with_encode()
         .with_lossy(true)
         .with_max_sample_rate(48_000)
         .with_max_channels(2)
         .with_sample_rates(registry::ENCODER_INPUT_RATES_HZ.to_vec())
-        .with_sample_formats(vec![oxideav_core::SampleFormat::S16]);
+        .with_sample_formats(registry::ENCODER_INPUT_FORMATS.to_vec());
     ctx.codecs.register(
         oxideav_core::CodecInfo::new(oxideav_core::CodecId::new("opus"))
             .capabilities(enc_caps)

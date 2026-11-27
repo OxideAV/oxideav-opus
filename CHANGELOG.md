@@ -6,6 +6,11 @@ All notable changes to `oxideav-opus` are recorded here.
 
 ### Added
 
+- Registry encoder input in every common sample layout: `F32` / `F32P`, `F64` / `F64P`, `S32` / `S32P`, `S24`, `S16P`, `U8` / `U8P` / `S8` next to interleaved `S16` (`registry::ENCODER_INPUT_FORMATS`, advertised through the codec capabilities). Floating-point and wider-than-16-bit input reaches the coder in floating point with no rounding to 16 bits; non-finite float samples read as silence and amplitudes beyond full scale are limited.
+- `OpusEncoder::encode_frame_f32` — the direct API's floating-point entry (±1.0 nominal). Floats holding exact 16-bit values produce the same packets as `encode_frame`.
+- Registry decoder output in `S16` (default), `S16P`, `S32` / `S32P`, `F32` / `F32P`, `F64` / `F64P`, selected by `CodecParameters::sample_format` (`registry::DECODER_OUTPUT_FORMATS`); the decoder states its output shape through `Decoder::output_params`.
+- `registry::SEEK_PRE_ROLL_SAMPLES` (RFC 7845 §4.6: 3 840 samples), `OpusStreamEncoder::pre_skip()` and `presented_samples()` for container muxers.
+- `tests/registry_stream_contract.rs`: random-access flags, 48 kHz timing at every input rate / packet duration / source length, sample-exact presented length, every input and output layout, hostile float input, option namespaces.
 - `OpusDecoder::final_range()` — the RFC 6716 §6 final range decoder state of the last decoded Opus frame (redundant CELT frame XORed in; zero for DTX / lost / one-byte frames).
 - `OpusEncoder::final_range()` — the encoder-side §6 final range coder state of the last packet written, verified packet-by-packet against the decoder in `tests/encoder_final_range.rs` (every mode × bandwidth × duration × channel count, VBR / constrained VBR / CBR, FEC, DTX, and the §4.5 switches with their redundant frames).
 - `tests/quality_vs_blackbox.rs` (objective quality versus bitrate against the black-box `opusenc` encoder at equal rate, speech-like / music-like × mono / stereo, with a steady-state gap bound), `tests/packet_features.rs` (every frame-count code, padding length and self-delimited form decodes sample- and range-identically; zero-length frames; family-1 mappings at 1–8 channels), and the `unified_encode_roundtrip` fuzz target (every encoder knob re-drawn mid-stream, final-range check per packet).
@@ -16,6 +21,10 @@ All notable changes to `oxideav-opus` are recorded here.
 
 ### Fixed
 
+- Registry encoder packets are flagged as random-access points (`flags.keyframe`) — every one of them, DTX markers and the flush packet included. No packet was flagged before, so a muxer copying the flag wrote a track without a single key frame.
+- Registry encoder end of stream: the packets now cover pre-skip + source length (a source ending on a packet boundary lost its last pre-skip samples — 2.5 ms at 48 kHz, more at reduced input rates), and the last packet's `duration` is shortened to the samples it presents so the durations add up to exactly pre-skip + source length (RFC 7845 §4.4 end trimming). A stream that received no input emits no packet.
+- Registry encoder timestamps start at the first input frame's `pts` (rescaled from the input rate to 48 kHz units) instead of always at 0.
+- Registry encoder no longer fails on option keys addressed to another namespace (`mkv.*`, `mp4.*`, `avi.*`, … as forwarded by a pipeline); `opus.<key>` is accepted as the encoder's own key. Unknown bare or `opus.` keys remain an error.
 - `OpusEncoder::set_frame_tenths_ms` after the first packet: the running arm stayed framed for the old packet duration and every later `encode_frame` returned `MalformedPacket`. The arm is now re-framed around its carried CELT / SILK state on a duration change, and a change to 2.5 / 5 ms from a SILK-only or Hybrid configuration switches to CELT-only at once (found by the `unified_encode_roundtrip` fuzz target; `tests/unified_encoder_knob_regressions.rs`).
 - A mono → stereo (or stereo → mono) switch between SILK-only / Hybrid packets now hands the SILK state over the way the normative decoder does — the mono channel continues as the mid channel (synthesis histories, gain / NLSF carries, the §4.2.8 delay line, the resampler), the side channel starts fresh with the §4.2.7.1 weights zeroed — instead of restarting the mid channel from cleared state (4–50 dB off the reference decode for the first packets after the switch; now bit-exact).
 

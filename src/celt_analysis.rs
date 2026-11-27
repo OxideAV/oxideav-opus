@@ -30,6 +30,7 @@ use crate::celt_band_layout::CELT_NUM_BANDS;
 use crate::celt_coarse_energy::e_mean;
 use crate::celt_mdct_window::{CELT_OVERLAP_48K, celt_overlap_window};
 use crate::celt_rate_alloc::{band_edge, band_width};
+use crate::pcm_sample::PcmSample;
 
 /// §5.3 / §4.3.7.2 emphasis coefficient (`27853/32768`).
 pub const PREEMPH_COEF: f64 = 27853.0 / 32768.0;
@@ -183,7 +184,7 @@ impl CeltAnalysis {
     /// samples) into the per-channel `[COMBFILTER_MAXPERIOD | N]`
     /// pre-filter layout, advancing only the §5.3 emphasis memory
     /// (the frame is committed by [`Self::finish_frame`]).
-    pub fn pre_emphasize(&mut self, pcm: &[i16]) -> PreFrame {
+    pub fn pre_emphasize<S: PcmSample>(&mut self, pcm: &[S]) -> PreFrame {
         assert_eq!(pcm.len(), self.channels * self.n);
         let maxp = crate::celt_prefilter::COMBFILTER_MAXPERIOD;
         let mut pre = vec![0.0f64; self.channels * (maxp + self.n)];
@@ -193,7 +194,7 @@ impl CeltAnalysis {
             dst[..maxp].copy_from_slice(&self.prefilter_mem[c * maxp..(c + 1) * maxp]);
             let mut mem = self.preemph_mem[c];
             for j in 0..self.n {
-                let x = f64::from(pcm[j * self.channels + c]);
+                let x = pcm[j * self.channels + c].to_f64();
                 let v = x + mem;
                 mem = -PREEMPH_COEF * x;
                 dst[maxp + j] = v;
@@ -250,7 +251,7 @@ impl CeltAnalysis {
     /// Pre-emphasize + commit with the pre-filter off (the historical
     /// single-call analysis path; bit-identical to the pre-split
     /// behaviour).
-    pub fn process_frame(&mut self, pcm: &[i16]) -> AnalysisFrame {
+    pub fn process_frame<S: PcmSample>(&mut self, pcm: &[S]) -> AnalysisFrame {
         let pf = self.pre_emphasize(pcm);
         self.finish_frame(&pf, CombTransition::passthrough())
     }

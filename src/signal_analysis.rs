@@ -48,6 +48,7 @@
 //! RFC anticipates). Silence and inactive blocks freeze every
 //! estimate.
 
+use crate::pcm_sample::PcmSample;
 use crate::toc::Bandwidth;
 
 /// Analysis block: 10 ms at 48 kHz.
@@ -209,7 +210,7 @@ impl Default for SignalVerdict {
 pub struct SignalAnalyser {
     channels: usize,
     /// Interleaved samples not yet forming a whole block.
-    pending: Vec<i16>,
+    pending: Vec<f32>,
     /// Last [`FFT_LEN`] mono-downmix samples (oldest first).
     mono_hist: Vec<f32>,
     /// 8 kHz decimated history (oldest first).
@@ -317,7 +318,7 @@ impl SignalAnalyser {
     /// Feed interleaved S16 input (any length that is a multiple of
     /// the channel count); every completed 10 ms block updates the
     /// verdict, which is returned.
-    pub fn analyse(&mut self, pcm: &[i16]) -> SignalVerdict {
+    pub fn analyse<S: PcmSample>(&mut self, pcm: &[S]) -> SignalVerdict {
         let block_len = BLOCK_SAMPLES * self.channels;
         self.last_call_active = 0;
         self.last_call_blocks = 0;
@@ -325,7 +326,8 @@ impl SignalAnalyser {
         if !self.pending.is_empty() {
             let need = block_len - self.pending.len();
             let take = need.min(input.len());
-            self.pending.extend_from_slice(&input[..take]);
+            self.pending
+                .extend(input[..take].iter().map(|&v| v.to_f32()));
             input = &input[take..];
             if self.pending.len() == block_len {
                 let block = std::mem::take(&mut self.pending);
@@ -339,7 +341,7 @@ impl SignalAnalyser {
             self.process_block(block);
             input = rest;
         }
-        self.pending.extend_from_slice(input);
+        self.pending.extend(input.iter().map(|&v| v.to_f32()));
         self.verdict
     }
 
@@ -355,7 +357,7 @@ impl SignalAnalyser {
     }
 
     /// One 10 ms block of interleaved input.
-    fn process_block(&mut self, block: &[i16]) {
+    fn process_block<S: PcmSample>(&mut self, block: &[S]) {
         let ch = self.channels;
         // ---- Mono downmix, level, stereo correlation, sub-block energies.
         let mut mono = [0.0f32; BLOCK_SAMPLES];
@@ -363,9 +365,9 @@ impl SignalAnalyser {
         let mut energy = 0.0f64;
         let mut sub_e = [0.0f64; 4];
         for (i, m) in mono.iter_mut().enumerate() {
-            let l = f32::from(block[i * ch]);
+            let l = block[i * ch].to_f32();
             let r = if ch == 2 {
-                f32::from(block[i * ch + 1])
+                block[i * ch + 1].to_f32()
             } else {
                 l
             };

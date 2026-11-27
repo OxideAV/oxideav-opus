@@ -1,0 +1,655 @@
+//! What a container muxer relies on from the registry encoder, and
+//! what a pipeline relies on from both adapters:
+//!
+//! * every packet is flagged as a random-access point (an Opus packet
+//!   refers to no specific earlier packet; convergence after a seek is
+//!   the RFC 7845 §4.6 pre-roll's job);
+//! * timestamps and durations count 48 kHz samples whatever the input
+//!   rate, start where the first input frame starts, and add up to
+//!   exactly pre-skip + source length (RFC 7845 §4.4 end trimming);
+//! * `output_params` carries the RFC 7845 §5.1 identification header;
+//! * every advertised input sample layout encodes, the 16-bit ones
+//!   bit-identically to each other and the wider ones without a
+//!   16-bit rounding step;
+//! * hostile float input (NaN, infinities, far out of range) is safe;
+//! * option keys of other namespaces are not this encoder's business.
+
+use oxideav_core::{
+    AudioFrame, CodecId, CodecOptions, CodecParameters, Encoder, Frame, Packet, RuntimeContext,
+    SampleFormat,
+};
+use oxideav_opus::opus_head::OpusHead;
+use oxideav_opus::registry::{
+    DECODER_OUTPUT_FORMATS, ENCODER_INPUT_FORMATS, SEEK_PRE_ROLL_SAMPLES, make_decoder,
+    make_encoder,
+};
+
+fn params(channels: u16, rate: u32, format: SampleFormat) -> CodecParameters {
+    let mut p = CodecParameters::audio(CodecId::new("opus"));
+    p.channels = Some(channels);
+    p.sample_rate = Some(rate);
+    p.sample_format = Some(format);
+    p
+}
+
+/// A deterministic music-like test signal in floating point
+/// (harmonic partials with slow amplitude movement plus a little
+/// noise), `channels` interleaved, peak about 0.5.
+fn signal(rate: u32, channels: usize, n: usize) -> Vec<f64> {
+    let mut seed = 0x2545_F491u32;
+    let mut out = Vec::with_capacity(n * channels);
+    for i in 0..n {
+        let t = i as f64 / f64::from(rate);
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let noise = (f64::from(seed >> 8) / 8_388_608.0 - 1.0) * 0.01;
+        for c in 0..channels {
+            let f0 = 196.0 * (1.0 + 0.5 * c as f64);
+            let env = 0.6 + 0.4 * (std::f64::consts::TAU * 1.5 * t).sin();
+            let mut v = 0.0;
+            for (h, a) in [(1.0, 0.25), (2.0, 0.12), (3.0, 0.08), (5.0, 0.04)] {
+                if f0 * h < f64::from(rate) * 0.45 {
+                    v += a * (std::f64::consts::TAU * f0 * h * t).sin();
+                }
+            }
+            out.push(env * v + noise);
+        }
+    }
+    out
+}
+
+/// Lay interleaved floating-point samples (±1.0) out as the planes of
+/// `format`. 16-bit and narrower layouts round to the layout's grid.
+fn planes(x: &[f64], channels: usize, format: SampleFormat) -> Vec<Vec<u8>> {
+    let enc = |v: f64, dst: &mut Vec<u8>| match format {
+        SampleFormat::U8 | SampleFormat::U8P => {
+            dst.push(((v * 128.0).round().clamp(-128.0, 127.0) + 128.0) as u8);
+        }
+        SampleFormat::S8 => dst.push((v * 128.0).round().clamp(-128.0, 127.0) as i8 as u8),
+        SampleFormat::S16 | SampleFormat::S16P => {
+            dst.extend_from_slice(&((v * 32_768.0).round() as i16).to_le_bytes());
+        }
+        SampleFormat::S24 => {
+            let q = (v * 8_388_608.0).round() as i32;
+            dst.extend_from_slice(&q.to_le_bytes()[..3]);
+        }
+        SampleFormat::S32 | SampleFormat::S32P => {
+            dst.extend_from_slice(&((v * 2_147_483_648.0).round() as i32).to_le_bytes());
+        }
+        SampleFormat::F32 | SampleFormat::F32P => dst.extend_from_slice(&(v as f32).to_le_bytes()),
+        SampleFormat::F64 | SampleFormat::F64P => dst.extend_from_slice(&v.to_le_bytes()),
+        other => panic!("layout {other:?} not covered by this test"),
+    };
+    if format.is_planar() {
+        (0..channels)
+            .map(|c| {
+                let mut p = Vec::new();
+                for v in x.iter().skip(c).step_by(channels) {
+                    enc(*v, &mut p);
+                }
+                p
+            })
+            .collect()
+    } else {
+        let mut p = Vec::new();
+        for v in x {
+            enc(*v, &mut p);
+        }
+        vec![p]
+    }
+}
+
+fn drain(enc: &mut dyn Encoder) -> Vec<Packet> {
+    let mut out = Vec::new();
+    while let Ok(p) = enc.receive_packet() {
+        out.push(p);
+    }
+    out
+}
+
+/// Encode `x` (interleaved, ±1.0) in `format`, fed in uneven chunks.
+fn encode(
+    p: &CodecParameters,
+    x: &[f64],
+    first_pts: Option<i64>,
+) -> (Vec<Packet>, CodecParameters) {
+    let channels = usize::from(p.channels.unwrap());
+    let format = p.sample_format.unwrap();
+    let mut enc = make_encoder(p).expect("encoder");
+    let mut packets = Vec::new();
+    let total = x.len() / channels;
+    let mut at = 0usize;
+    let mut step = 0usize;
+    while at < total {
+        let n = [441usize, 1, 960, 37, 2_048][step % 5].min(total - at);
+        step += 1;
+        enc.send_frame(&Frame::Audio(AudioFrame {
+            samples: n as u32,
+            pts: first_pts.map(|b| b + at as i64),
+            data: planes(&x[at * channels..(at + n) * channels], channels, format),
+        }))
+        .expect("send_frame");
+        packets.extend(drain(enc.as_mut()));
+        at += n;
+    }
+    enc.flush().expect("flush");
+    packets.extend(drain(enc.as_mut()));
+    assert!(matches!(
+        enc.receive_packet(),
+        Err(oxideav_core::Error::Eof)
+    ));
+    (packets, enc.output_params().clone())
+}
+
+/// Decode `packets` with the stream's identification header, in
+/// `format`; returns the planes of all frames concatenated.
+fn decode(
+    packets: &[Packet],
+    extradata: &[u8],
+    format: SampleFormat,
+) -> (Vec<Vec<u8>>, CodecParameters) {
+    let mut p = CodecParameters::audio(CodecId::new("opus"));
+    p.extradata = extradata.to_vec();
+    p.sample_format = Some(format);
+    let mut dec = make_decoder(&p).expect("decoder");
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for pk in packets {
+        dec.send_packet(pk).expect("decode");
+        while let Ok(Frame::Audio(f)) = dec.receive_frame() {
+            if out.is_empty() {
+                out = vec![Vec::new(); f.data.len()];
+            }
+            for (dst, src) in out.iter_mut().zip(&f.data) {
+                dst.extend_from_slice(src);
+            }
+        }
+    }
+    let shape = dec.output_params().expect("decoder states its output");
+    (out, shape)
+}
+
+fn s16(plane: &[u8]) -> Vec<i16> {
+    plane
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| i16::from_le_bytes(*b))
+        .collect()
+}
+
+/// SNR (dB) of the decoded 48 kHz stream against the source, after
+/// the stream's own trim (the decoder adapter already dropped the
+/// pre-skip), over a window clear of the start-up.
+fn snr_vs_source(x: &[f64], decoded: &[i16]) -> f64 {
+    let (mut sig, mut err) = (0f64, 0f64);
+    for i in 4_800..x.len().min(decoded.len()) {
+        let want = x[i] * 32_768.0;
+        let e = f64::from(decoded[i]) - want;
+        sig += want * want;
+        err += e * e;
+    }
+    10.0 * (sig / err.max(1e-9)).log10()
+}
+
+#[test]
+fn every_packet_is_a_random_access_point() {
+    for (opts, label) in [
+        (CodecOptions::new(), "default"),
+        (CodecOptions::new().set("mode", "silk"), "silk"),
+        (CodecOptions::new().set("mode", "hybrid"), "hybrid"),
+        (CodecOptions::new().set("mode", "celt"), "celt"),
+        (CodecOptions::new().set("dtx", "true"), "dtx"),
+        (CodecOptions::new().set("cbr", "true"), "cbr"),
+        (
+            CodecOptions::new()
+                .set("fec", "true")
+                .set("packet-loss", "20"),
+            "fec",
+        ),
+        (CodecOptions::new().set("frame-ms", "2.5"), "2.5 ms"),
+        (CodecOptions::new().set("frame-ms", "60"), "60 ms"),
+    ] {
+        for channels in [1u16, 2] {
+            let mut p = params(channels, 48_000, SampleFormat::S16);
+            p.options = opts.clone();
+            p.bit_rate = Some(32_000);
+            // Signal, then silence (DTX markers and the flush packet
+            // are packets like any other).
+            let mut x = signal(48_000, usize::from(channels), 24_000);
+            x.extend(std::iter::repeat_n(0.0, 48_000 * usize::from(channels)));
+            let (packets, _) = encode(&p, &x, None);
+            assert!(packets.len() >= 25, "{label}: {} packets", packets.len());
+            let flagged = packets.iter().filter(|p| p.flags.keyframe).count();
+            assert_eq!(flagged, packets.len(), "{label} ch{channels}");
+            assert!(
+                packets
+                    .iter()
+                    .all(|p| !p.flags.header && !p.flags.discard && !p.flags.corrupt),
+                "{label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn timing_counts_48k_samples_and_presents_exactly_the_source() {
+    for rate in [8_000u32, 12_000, 16_000, 24_000, 48_000] {
+        let factor = u64::from(48_000 / rate);
+        for (frame_ms, frame) in [("2.5", 120i64), ("10", 480), ("20", 960), ("60", 2_880)] {
+            // Lengths around packet boundaries, including a source
+            // that ends exactly on one and a one-sample source.
+            for n in [1usize, 479, 960, 1_000, 9_600, 12_345] {
+                let mut p = params(1, rate, SampleFormat::S16);
+                p.options = CodecOptions::new().set("frame-ms", frame_ms);
+                let x = signal(rate, 1, n);
+                let first_pts = 1_000i64;
+                let (packets, out) = encode(&p, &x, Some(first_pts));
+                let label = format!("{rate} Hz, {frame_ms} ms, {n} samples");
+
+                let head = OpusHead::parse(&out.extradata).expect("OpusHead in extradata");
+                assert_eq!(head.input_sample_rate, rate, "{label}");
+                assert_eq!(head.channel_count, 1);
+                assert_eq!(out.sample_rate, Some(48_000), "{label}");
+                let pre_skip = u64::from(head.pre_skip);
+                assert!(pre_skip >= 120, "{label}: pre-skip {pre_skip}");
+
+                // Time base and monotonic, gap-free timestamps from
+                // the first input frame's time on the 48 kHz scale.
+                let mut expect_pts = first_pts * factor as i64;
+                for (i, pk) in packets.iter().enumerate() {
+                    assert_eq!(pk.time_base.0.num, 1, "{label}");
+                    assert_eq!(pk.time_base.0.den, 48_000, "{label}");
+                    assert_eq!(pk.pts, Some(expect_pts), "{label} packet {i}");
+                    assert_eq!(pk.dts, pk.pts, "{label}");
+                    let d = pk.duration.expect("duration");
+                    if i + 1 < packets.len() {
+                        assert_eq!(d, frame, "{label} packet {i}");
+                    } else {
+                        assert!(d > 0 && d <= frame, "{label} last duration {d}");
+                    }
+                    expect_pts += frame;
+                }
+                // Durations present exactly pre-skip + source.
+                let presented: i64 = packets.iter().map(|p| p.duration.unwrap()).sum();
+                let source48 = n as u64 * factor;
+                assert_eq!(presented as u64, pre_skip + source48, "{label}");
+
+                // The packets decode to at least that much audio.
+                let (pcm, shape) = decode(&packets, &out.extradata, SampleFormat::S16);
+                let decoded = pcm[0].len() as u64 / 2;
+                assert_eq!(
+                    decoded,
+                    packets.len() as u64 * frame as u64 - pre_skip,
+                    "{label}"
+                );
+                assert!(decoded >= source48, "{label}: {decoded} < {source48}");
+                assert!(decoded - source48 < frame as u64, "{label}");
+                assert_eq!(shape.sample_rate, Some(48_000));
+                assert_eq!(shape.channels, Some(1));
+                assert_eq!(shape.sample_format, Some(SampleFormat::S16));
+            }
+        }
+    }
+}
+
+#[test]
+fn decoded_stream_is_aligned_to_the_source_after_pre_skip() {
+    // With the declared pre-skip removed, the decoded audio lines up
+    // with the source sample for sample (a wrong pre-skip shows as a
+    // collapse of the waveform SNR).
+    for rate in [8_000u32, 16_000, 48_000] {
+        let n = rate as usize;
+        let x = signal(rate, 1, n);
+        let mut p = params(1, rate, SampleFormat::S16);
+        p.bit_rate = Some(96_000);
+        p.options = CodecOptions::new().set("mode", "celt");
+        let (packets, out) = encode(&p, &x, None);
+        let (pcm, _) = decode(&packets, &out.extradata, SampleFormat::S16);
+        let decoded = s16(&pcm[0]);
+        // The source on the 48 kHz timeline (the same generator).
+        let x48 = signal_resampled(rate, n);
+        let snr = snr_vs_source(&x48, &decoded);
+        assert!(snr > 15.0, "{rate} Hz: aligned SNR {snr:.1} dB");
+        let shifted = snr_vs_source(&x48[40..], &decoded);
+        assert!(snr > shifted + 6.0, "{rate} Hz: {snr:.1} vs {shifted:.1}");
+    }
+}
+
+/// The deterministic part of [`signal`] evaluated on the 48 kHz grid
+/// (the noise term is omitted — it does not survive resampling
+/// sample-for-sample and sits 30 dB down).
+fn signal_resampled(rate: u32, n: usize) -> Vec<f64> {
+    let m = (48_000 / rate) as usize;
+    (0..n * m)
+        .map(|i| {
+            let t = i as f64 / 48_000.0;
+            let env = 0.6 + 0.4 * (std::f64::consts::TAU * 1.5 * t).sin();
+            let mut v = 0.0;
+            for (h, a) in [(1.0, 0.25), (2.0, 0.12), (3.0, 0.08), (5.0, 0.04)] {
+                if 196.0 * h < f64::from(rate) * 0.45 {
+                    v += a * (std::f64::consts::TAU * 196.0 * h * t).sin();
+                }
+            }
+            env * v
+        })
+        .collect()
+}
+
+#[test]
+fn an_empty_stream_emits_no_packet() {
+    let mut enc = make_encoder(&params(2, 48_000, SampleFormat::F32)).unwrap();
+    enc.flush().unwrap();
+    assert!(matches!(
+        enc.receive_packet(),
+        Err(oxideav_core::Error::Eof)
+    ));
+}
+
+#[test]
+fn seek_pre_roll_is_80_ms() {
+    // RFC 7845 §4.6: "a decoder … SHOULD decode at least 3,840 samples
+    // (80 ms) prior to the seek target".
+    assert_eq!(SEEK_PRE_ROLL_SAMPLES, 3_840);
+}
+
+#[test]
+fn every_advertised_input_layout_encodes_to_equivalent_quality() {
+    let mut ctx = RuntimeContext::new();
+    oxideav_opus::register(&mut ctx);
+    for channels in [1usize, 2] {
+        for rate in [48_000u32, 16_000] {
+            let n = rate as usize;
+            let x = signal(rate, channels, n);
+            let x48: Vec<f64> = if rate == 48_000 {
+                x.clone()
+            } else {
+                Vec::new()
+            };
+            let mut reference: Option<(Vec<Vec<u8>>, f64)> = None;
+            for &format in ENCODER_INPUT_FORMATS {
+                let mut p = params(channels as u16, rate, format);
+                p.bit_rate = Some(64_000 * channels as u64);
+                // The registry resolves an encoder for every layout
+                // it advertises.
+                assert!(ctx.codecs.first_encoder(&p).is_ok(), "{format:?}");
+                let (packets, out) = encode(&p, &x, None);
+                let label = format!("{format:?} ch{channels} {rate} Hz");
+                let (pcm, _) = decode(&packets, &out.extradata, SampleFormat::S16);
+                let decoded = s16(&pcm[0]);
+                assert_eq!(decoded.len() % channels, 0);
+                let bytes: Vec<Vec<u8>> = packets.iter().map(|p| p.data.to_vec()).collect();
+                let snr = if rate == 48_000 {
+                    snr_vs_source(&x48, &decoded)
+                } else {
+                    0.0
+                };
+                match format {
+                    SampleFormat::S16 => reference = Some((bytes, snr)),
+                    // Planar 16-bit is the same samples: same packets.
+                    SampleFormat::S16P => {
+                        assert_eq!(bytes, reference.as_ref().unwrap().0, "{label}");
+                    }
+                    // 8-bit layouts are much coarser input; they must
+                    // encode and decode, nothing more is comparable.
+                    SampleFormat::U8 | SampleFormat::U8P | SampleFormat::S8 => {
+                        assert_eq!(bytes.len(), reference.as_ref().unwrap().0.len(), "{label}");
+                    }
+                    _ => {
+                        let (ref_bytes, ref_snr) = reference.as_ref().unwrap();
+                        assert_eq!(bytes.len(), ref_bytes.len(), "{label}");
+                        if rate == 48_000 {
+                            assert!(snr > 12.0, "{label}: {snr:.2} dB");
+                            assert!(
+                                (snr - ref_snr).abs() < 0.75,
+                                "{label}: {snr:.2} dB vs S16 {ref_snr:.2} dB"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn float_input_of_16_bit_values_matches_the_integer_path_exactly() {
+    // Floats that hold exactly the 16-bit values (v / 32768) must
+    // produce the very packets the S16 path produces: the float entry
+    // is the same coder, not an approximation of it.
+    for rate in [48_000u32, 24_000] {
+        let x: Vec<f64> = signal(rate, 2, rate as usize / 2)
+            .iter()
+            .map(|v| (v * 32_768.0).round() / 32_768.0)
+            .collect();
+        let (want, _) = encode(&params(2, rate, SampleFormat::S16), &x, None);
+        for format in [
+            SampleFormat::F32,
+            SampleFormat::F32P,
+            SampleFormat::F64,
+            SampleFormat::F64P,
+            SampleFormat::S32,
+            SampleFormat::S32P,
+            SampleFormat::S24,
+        ] {
+            let (got, _) = encode(&params(2, rate, format), &x, None);
+            assert_eq!(got.len(), want.len());
+            if rate == 48_000 {
+                for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                    assert_eq!(a.data, b.data, "{format:?} packet {i}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn float_input_is_not_rounded_to_16_bits() {
+    // A tone 0.3 of a 16-bit step in amplitude: every sample rounds
+    // to zero as S16 (digital silence), but it is a real signal in
+    // floating point and must reach the coder as one.
+    let n = 48_000usize;
+    let x: Vec<f64> = (0..n)
+        .map(|i| 0.3 / 32_768.0 * (std::f64::consts::TAU * 1_000.0 * i as f64 / 48_000.0).sin())
+        .collect();
+    let mut p16 = params(1, 48_000, SampleFormat::S16);
+    p16.options = CodecOptions::new()
+        .set("mode", "celt")
+        .set("signal-adaptive", "false");
+    let mut pf = p16.clone();
+    pf.sample_format = Some(SampleFormat::F32);
+    let (silent, _) = encode(&p16, &x, None);
+    let (float, _) = encode(&pf, &x, None);
+    let bytes = |v: &[Packet]| v.iter().map(|p| p.data.len()).sum::<usize>();
+    assert!(
+        bytes(&float) > 4 * bytes(&silent),
+        "float {} bytes vs silent {} bytes",
+        bytes(&float),
+        bytes(&silent)
+    );
+}
+
+#[test]
+fn hostile_float_input_is_safe() {
+    for format in [
+        SampleFormat::F32,
+        SampleFormat::F32P,
+        SampleFormat::F64,
+        SampleFormat::F64P,
+    ] {
+        for channels in [1usize, 2] {
+            for mode in ["auto", "silk", "hybrid", "celt"] {
+                let n = 9_600usize;
+                let mut x = signal(48_000, channels, n);
+                for (i, v) in x.iter_mut().enumerate() {
+                    match i % 97 {
+                        0 => *v = f64::NAN,
+                        13 => *v = f64::INFINITY,
+                        29 => *v = f64::NEG_INFINITY,
+                        41 => *v = 1.0e30,
+                        59 => *v = -7.5,
+                        73 => *v = f64::MIN_POSITIVE / 4.0, // subnormal
+                        _ => {}
+                    }
+                }
+                let mut p = params(channels as u16, 48_000, format);
+                p.options = CodecOptions::new().set("mode", mode);
+                p.bit_rate = Some(32_000);
+                let (packets, out) = encode(&p, &x, None);
+                assert!(!packets.is_empty());
+                let (pcm, _) = decode(&packets, &out.extradata, SampleFormat::F32);
+                for b in pcm[0].as_chunks::<4>().0 {
+                    let v = f32::from_le_bytes(*b);
+                    assert!(v.is_finite() && (-1.0..=1.0).contains(&v));
+                }
+            }
+        }
+        // All-NaN input is silence: the same packets as zeros.
+        let nan = vec![f64::NAN; 4_800];
+        let zero = vec![0.0f64; 4_800];
+        let p = params(1, 48_000, format);
+        let (a, _) = encode(&p, &nan, None);
+        let (b, _) = encode(&p, &zero, None);
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(&b) {
+            assert_eq!(x.data, y.data, "{format:?}");
+        }
+    }
+}
+
+#[test]
+fn direct_api_float_entry_matches_the_integer_entry() {
+    use oxideav_opus::{Application, OpusDecoder, OpusEncoder};
+    let x = signal(48_000, 2, 9_600);
+    let ints: Vec<i16> = x.iter().map(|v| (v * 32_768.0).round() as i16).collect();
+    let exact: Vec<f32> = ints.iter().map(|&v| f32::from(v) / 32_768.0).collect();
+    let mut a = OpusEncoder::new(2, Application::Audio, 96_000).unwrap();
+    let mut b = OpusEncoder::new(2, Application::Audio, 96_000).unwrap();
+    let mut dec = OpusDecoder::new();
+    for (fi, ff) in ints.chunks(1_920).zip(exact.chunks(1_920)) {
+        let pa = a.encode_frame(fi).unwrap();
+        let pb = b.encode_frame_f32(ff).unwrap();
+        assert_eq!(pa, pb);
+        assert_eq!(a.final_range(), b.final_range());
+        dec.decode_packet(&pb).unwrap();
+        assert_eq!(dec.final_range(), b.final_range());
+    }
+    // Wrong length and hostile values.
+    assert!(b.encode_frame_f32(&[0.0; 7]).is_err());
+    let bad = vec![f32::NAN; 1_920];
+    let p = b.encode_frame_f32(&bad).unwrap();
+    dec.decode_packet(&p).unwrap();
+}
+
+#[test]
+fn decoder_delivers_every_advertised_output_layout() {
+    let x = signal(48_000, 2, 9_600);
+    let mut p = params(2, 48_000, SampleFormat::F32);
+    p.bit_rate = Some(96_000);
+    let (packets, out) = encode(&p, &x, None);
+    let (want, _) = decode(&packets, &out.extradata, SampleFormat::S16);
+    let want = s16(&want[0]);
+    assert!(want.iter().any(|&v| v != 0));
+    for &format in DECODER_OUTPUT_FORMATS {
+        let (got, shape) = decode(&packets, &out.extradata, format);
+        assert_eq!(shape.sample_format, Some(format));
+        assert_eq!(got.len(), format.plane_count(2), "{format:?}");
+        let width = format.bytes_per_sample();
+        let per_plane = if format.is_planar() { 1 } else { 2 };
+        for (c, plane) in got.iter().enumerate() {
+            assert_eq!(plane.len(), want.len() / 2 * per_plane * width);
+            for (i, b) in plane.chunks_exact(width).enumerate() {
+                let w = if format.is_planar() {
+                    want[i * 2 + c]
+                } else {
+                    want[i]
+                };
+                let v = match format {
+                    SampleFormat::S16 | SampleFormat::S16P => {
+                        f64::from(i16::from_le_bytes([b[0], b[1]]))
+                    }
+                    SampleFormat::S32 | SampleFormat::S32P => {
+                        f64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]])) / 65_536.0
+                    }
+                    SampleFormat::F32 | SampleFormat::F32P => {
+                        f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]])) * 32_768.0
+                    }
+                    _ => f64::from_le_bytes(b.try_into().unwrap()) * 32_768.0,
+                };
+                assert_eq!(v, f64::from(w), "{format:?} plane {c} sample {i}");
+            }
+        }
+    }
+    // Default stays interleaved S16; layouts outside the list refuse.
+    let mut d = CodecParameters::audio(CodecId::new("opus"));
+    d.extradata = out.extradata.clone();
+    let dec = make_decoder(&d).unwrap();
+    assert_eq!(
+        dec.output_params().unwrap().sample_format,
+        Some(SampleFormat::S16)
+    );
+    d.sample_format = Some(SampleFormat::U8);
+    assert!(make_decoder(&d).is_err());
+}
+
+#[test]
+fn malformed_frames_are_rejected_not_misread() {
+    // Wrong plane count, wrong byte count.
+    let mut enc = make_encoder(&params(2, 48_000, SampleFormat::F32P)).unwrap();
+    let one_plane = Frame::Audio(AudioFrame {
+        samples: 10,
+        pts: None,
+        data: vec![vec![0u8; 80]],
+    });
+    assert!(enc.send_frame(&one_plane).is_err());
+    let short = Frame::Audio(AudioFrame {
+        samples: 10,
+        pts: None,
+        data: vec![vec![0u8; 40], vec![0u8; 36]],
+    });
+    assert!(enc.send_frame(&short).is_err());
+    let good = Frame::Audio(AudioFrame {
+        samples: 10,
+        pts: None,
+        data: vec![vec![0u8; 40], vec![0u8; 40]],
+    });
+    assert!(enc.send_frame(&good).is_ok());
+}
+
+#[test]
+fn foreign_namespaced_options_are_not_this_encoders_business() {
+    let base = params(2, 48_000, SampleFormat::S16);
+    // Container track records forwarded by a pipeline.
+    let mut p = base.clone();
+    p.options = CodecOptions::new()
+        .set("mkv.codec_delay", "6500000")
+        .set("mkv.seek_pre_roll", "80000000")
+        .set("mp4.handler_name", "SoundHandler")
+        .set("avi.strh.dwQuality", "0")
+        .set("ogg.serial", "1234")
+        .set("frame-ms", "10")
+        .set("opus.dtx", "true");
+    let enc = make_encoder(&p).expect("foreign namespaces are skipped");
+    drop(enc);
+    // …and they change nothing: same packets as without them.
+    let x = signal(48_000, 2, 9_600);
+    let mut own = base.clone();
+    own.options = CodecOptions::new().set("frame-ms", "10").set("dtx", "true");
+    let (a, _) = encode(&p, &x, None);
+    let (b, _) = encode(&own, &x, None);
+    assert_eq!(a.len(), b.len());
+    assert!(a.iter().zip(&b).all(|(x, y)| x.data == y.data));
+    assert_eq!(a[0].duration, Some(480));
+
+    // Unknown keys of the encoder's own stay an error, bare or
+    // under the codec's namespace; so do malformed values.
+    for (k, v) in [
+        ("no-such-knob", "1"),
+        ("opus.no-such-knob", "1"),
+        ("frame-ms", "banana"),
+        ("opus.frame-ms", "7"),
+        ("mode", "turbo"),
+    ] {
+        let mut bad = base.clone();
+        bad.options = CodecOptions::new().set(k, v);
+        assert!(make_encoder(&bad).is_err(), "{k}={v} must be refused");
+    }
+}

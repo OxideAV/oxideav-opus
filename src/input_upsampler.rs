@@ -138,26 +138,47 @@ impl InputUpsampler {
     /// Upsample interleaved `input` (a whole number of frames) and
     /// append the interleaved 48 kHz result to `out`.
     pub fn process(&mut self, input: &[i16], out: &mut Vec<i16>) {
-        let ch = self.channels;
+        self.run(input.iter().map(|&s| f32::from(s)), input.len(), |v| {
+            out.push(v.round().clamp(-32_768.0, 32_767.0) as i16);
+        });
+    }
+
+    /// Floating-point variant of [`Self::process`] for samples on the
+    /// 16-bit amplitude scale: the interpolated values are appended
+    /// without rounding (`round` = false) or rounded to integers like
+    /// [`Self::process`] does (`round` = true, which makes the result
+    /// equal to the integer path's sample for sample). Either way the
+    /// output is limited to full scale (interpolation overshoots on
+    /// full-scale input).
+    pub fn process_f32(&mut self, input: &[f32], out: &mut Vec<f32>, round: bool) {
         out.reserve(input.len() * self.factor);
+        self.run(input.iter().copied(), input.len(), |v| {
+            let v = if round { v.round() } else { v };
+            out.push(v.clamp(-32_768.0, 32_767.0));
+        });
+    }
+
+    /// The polyphase kernel shared by both entry points.
+    fn run(&mut self, input: impl Iterator<Item = f32>, len: usize, mut emit: impl FnMut(f32)) {
+        let ch = self.channels;
         let taps = self.history[0].len();
         let mut frame_out = vec![0f32; ch * self.factor];
-        for frame in input.chunks_exact(ch) {
-            for (c, &s) in frame.iter().enumerate() {
+        let mut input = input;
+        for _ in 0..len / ch {
+            for c in 0..ch {
+                let s = input.next().expect("length checked by the caller");
                 let h = &mut self.history[c];
                 h.copy_within(1.., 0);
-                h[taps - 1] = f32::from(s);
+                h[taps - 1] = s;
                 for (p, phase) in self.phases.iter().enumerate() {
                     // phase[k] pairs with x[q − k] = h[taps − 1 − k].
                     let acc: f32 = phase.iter().zip(h.iter().rev()).map(|(a, b)| a * b).sum();
                     frame_out[p * ch + c] = acc;
                 }
             }
-            out.extend(
-                frame_out
-                    .iter()
-                    .map(|&v| v.round().clamp(-32_768.0, 32_767.0) as i16),
-            );
+            for &v in &frame_out {
+                emit(v);
+            }
         }
     }
 

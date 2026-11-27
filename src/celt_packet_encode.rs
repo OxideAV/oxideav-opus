@@ -16,6 +16,7 @@
 use crate::Error;
 use crate::celt_frame_encode::{CeltEncoderState, CeltFrameEncodeInfo, encode_celt_frame};
 use crate::decoder::OpusDecoder;
+use crate::pcm_sample::PcmSample;
 use crate::range_encoder::RangeEncoder;
 use crate::toc::{Bandwidth, FrameCountCode, Mode, OpusTocByte};
 
@@ -206,9 +207,9 @@ impl CeltEncoder {
     ///
     /// `payload_bytes` is the CELT frame budget (2..=1275); a constant
     /// value gives CBR transport.
-    pub fn encode_packet(
+    pub fn encode_packet<S: PcmSample>(
         &mut self,
-        pcm: &[i16],
+        pcm: &[S],
         payload_bytes: usize,
     ) -> Result<(Vec<u8>, CeltFrameEncodeInfo), Error> {
         if pcm.len() != self.channels() * self.frame_samples() {
@@ -242,10 +243,10 @@ impl CeltEncoder {
 
     /// One frame encode against an explicit state (the trial-encode
     /// primitive of the tapset election).
-    fn encode_with_state(
+    fn encode_with_state<S: PcmSample>(
         toc: u8,
         state: &mut CeltEncoderState,
-        pcm: &[i16],
+        pcm: &[S],
         payload_bytes: usize,
         end_band: usize,
         lm: i32,
@@ -267,10 +268,10 @@ impl CeltEncoder {
     /// of the lockstep mirror decoder, adopt the measured-SNR winner
     /// at the frame's fixed payload size, then advance the real
     /// mirror with the committed packet.
-    fn encode_packet_tapset_elected(
+    fn encode_packet_tapset_elected<S: PcmSample>(
         &mut self,
         toc: u8,
-        pcm: &[i16],
+        pcm: &[S],
         payload_bytes: usize,
     ) -> Result<(Vec<u8>, CeltFrameEncodeInfo), Error> {
         // Trial 0 also decides whether the pre-filter fires at all
@@ -294,7 +295,7 @@ impl CeltEncoder {
             let n_i = ch * self.frame_samples();
             let mut reference: Vec<i16> = Vec::with_capacity(n_i);
             reference.extend_from_slice(&el.hist);
-            reference.extend_from_slice(&pcm[..n_i - el.hist.len()]);
+            reference.extend(pcm[..n_i - el.hist.len()].iter().map(|&v| v.to_i16()));
 
             let mut best_snr = Self::trial_snr(&el.mirror, &best_packet, &reference)?;
             for tapset in 1..=2u8 {
@@ -326,7 +327,8 @@ impl CeltEncoder {
         let _ = el.mirror.decode_packet(&best_packet)?;
         let keep = el.hist.len();
         el.hist.clear();
-        el.hist.extend_from_slice(&pcm[pcm.len() - keep..]);
+        el.hist
+            .extend(pcm[pcm.len() - keep..].iter().map(|&v| v.to_i16()));
         Ok((best_packet, best_info))
     }
 
@@ -401,9 +403,9 @@ pub const REDUNDANT_FRAME_MAX_BYTES: usize = 257;
 /// second half is used by the decoder: the first half of a
 /// just-reset MDCT chain has no overlap partner), the FIRST 5 ms for
 /// a beginning-position one.
-pub fn encode_redundant_celt_frame(
+pub fn encode_redundant_celt_frame<S: PcmSample>(
     state: &mut CeltEncoderState,
-    pcm: &[i16],
+    pcm: &[S],
     carrier_bandwidth: Bandwidth,
     bytes: usize,
 ) -> Result<Vec<u8>, Error> {

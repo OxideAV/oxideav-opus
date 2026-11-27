@@ -74,6 +74,7 @@ use crate::hybrid_packet_encode::{
 };
 use crate::mode_transition_reset::{CeltResetPlacement, decide_state_resets};
 use crate::packet_compose::{compose_packet, compose_packet_code3, pad_packet_to};
+use crate::pcm_sample::PcmSample;
 use crate::signal_analysis::{SignalAnalyser, SignalClass, SignalVerdict};
 use crate::silk_encoder::{DtxState, SilkEncoderMono, SilkEncoderStereo};
 use crate::toc::{Bandwidth, FrameCountCode, Mode, OpusTocByte};
@@ -780,6 +781,34 @@ impl OpusEncoder {
     /// Encode one frame of interleaved 48 kHz S16 PCM
     /// (`channels() * frame_samples()` values) into one Opus packet.
     pub fn encode_frame(&mut self, pcm: &[i16]) -> Result<Vec<u8>, Error> {
+        self.encode_frame_samples(pcm)
+    }
+
+    /// Encode one frame of interleaved 48 kHz **floating-point** PCM
+    /// (`channels() * frame_samples()` values, nominal range ±1.0)
+    /// into one Opus packet. The samples go to the analysis chain as
+    /// they are — no rounding to 16 bits — so input that carries more
+    /// than 16 bits of resolution keeps it. Non-finite values are
+    /// treated as silence and amplitudes beyond full scale are
+    /// limited.
+    pub fn encode_frame_f32(&mut self, pcm: &[f32]) -> Result<Vec<u8>, Error> {
+        let scaled: Vec<f32> = pcm
+            .iter()
+            .map(|&v| crate::pcm_sample::sanitize_unit_float(v))
+            .collect();
+        self.encode_frame_samples(&scaled)
+    }
+
+    /// Like [`Self::encode_frame_f32`] for samples already on the
+    /// 16-bit amplitude scale (full scale ±32768.0), finite and in
+    /// range — the registry adapter's entry point after its own
+    /// format conversion.
+    #[doc(hidden)]
+    pub fn encode_frame_scaled_f32(&mut self, pcm: &[f32]) -> Result<Vec<u8>, Error> {
+        self.encode_frame_samples(pcm)
+    }
+
+    fn encode_frame_samples<S: PcmSample>(&mut self, pcm: &[S]) -> Result<Vec<u8>, Error> {
         if pcm.len() != self.channels * self.frame_samples() {
             return Err(Error::MalformedPacket);
         }
@@ -863,7 +892,7 @@ impl OpusEncoder {
                 pcm.iter()
                     .skip(c)
                     .step_by(self.channels)
-                    .map(|&v| f64::from(v)),
+                    .map(|&v| v.to_f64()),
             );
             let len = hist.len();
             if len > HIST48_SAMPLES {
@@ -1113,9 +1142,9 @@ impl OpusEncoder {
     /// beginning-position redundancy belongs to the first frame, the
     /// end-position one to the last, and the election is split evenly
     /// after the framing bytes.
-    fn encode_in_current(
+    fn encode_in_current<S: PcmSample>(
         &mut self,
-        pcm: &[i16],
+        pcm: &[S],
         cur: StreamConfig,
         elected: usize,
         plan_end: bool,
@@ -1168,9 +1197,9 @@ impl OpusEncoder {
     /// One Opus frame through the current arm (see
     /// [`Self::encode_in_current`]); `first` frames of a packet take
     /// the pending beginning-position redundancy.
-    fn encode_one(
+    fn encode_one<S: PcmSample>(
         &mut self,
-        pcm: &[i16],
+        pcm: &[S],
         cur: StreamConfig,
         elected: usize,
         plan_end: bool,
@@ -1192,7 +1221,7 @@ impl OpusEncoder {
                         !plan_end && !begin_r,
                         "CELT frames carry no §4.5.1 side info"
                     );
-                    let digital_silence = pcm.iter().all(|&v| v == 0);
+                    let digital_silence = pcm.iter().all(|&v| v.is_zero());
                     let inactive = digital_silence || self.celt_inactive;
                     if self
                         .celt_dtx
@@ -1268,7 +1297,7 @@ impl OpusEncoder {
                     ))
                 }
                 Arm::SilkMono(a) => {
-                    let pcm48: Vec<f64> = pcm.iter().map(|&v| f64::from(v)).collect();
+                    let pcm48: Vec<f64> = pcm.iter().map(|&v| v.to_f64()).collect();
                     let internal = a.decim.process(&pcm48);
                     // Pre-encode a beginning-position redundant frame
                     // on the carried CELT chain (§4.5.2: no reset).
@@ -1317,13 +1346,9 @@ impl OpusEncoder {
                     }
                 }
                 Arm::SilkStereo(a) => {
-                    let l48: Vec<f64> = pcm.iter().step_by(2).map(|&v| f64::from(v)).collect();
-                    let r48: Vec<f64> = pcm
-                        .iter()
-                        .skip(1)
-                        .step_by(2)
-                        .map(|&v| f64::from(v))
-                        .collect();
+                    let l48: Vec<f64> = pcm.iter().step_by(2).map(|&v| v.to_f64()).collect();
+                    let r48: Vec<f64> =
+                        pcm.iter().skip(1).step_by(2).map(|&v| v.to_f64()).collect();
                     let l16 = a.decim_l.process(&l48);
                     let r16 = a.decim_r.process(&r48);
                     let n = l16.len();
@@ -1414,9 +1439,9 @@ impl OpusEncoder {
     /// Encode a §4.5.1 redundant CELT frame from a SILK-only packet's
     /// head/tail 5 ms, on the stream's carried CELT state
     /// (`reset_before` per the §4.5.2 end-position rule).
-    fn silk_redundant_frame(
+    fn silk_redundant_frame<S: PcmSample>(
         &mut self,
-        pcm: &[i16],
+        pcm: &[S],
         carrier_bandwidth: Bandwidth,
         bytes: usize,
         reset_before: bool,
