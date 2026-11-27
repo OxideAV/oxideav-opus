@@ -270,6 +270,15 @@ impl MultistreamDecoder {
         }
     }
 
+    /// The RFC 6716 §6 final range decoder state of the last decoded
+    /// packet: the per-stream values
+    /// ([`crate::decoder::OpusDecoder::final_range`]) combined by
+    /// exclusive-or, the same way one frame's main and redundant
+    /// coders combine.
+    pub fn final_range(&self) -> u32 {
+        self.decoders.iter().fold(0, |acc, d| acc ^ d.final_range())
+    }
+
     /// Decode one multistream Ogg packet into `C`-channel interleaved
     /// 48 kHz PCM.
     ///
