@@ -108,6 +108,15 @@ impl LpcSynthState {
 
     /// Reset to all-zero history (RFC 6716 §4.2.7.9.2 "decoder reset"
     /// path).
+    /// Overwrite the history with the decoder's actual last `d_LPC`
+    /// unclamped synthesis values (oldest first, unit scale) — placed
+    /// here ahead of the reset doc below.
+    pub fn set_history(&mut self, tail: &[f32]) {
+        let d = self.d_lpc;
+        self.history[..d].copy_from_slice(&tail[tail.len() - d..]);
+    }
+
+    /// Clear the history.
     pub fn reset(&mut self) {
         self.history = [0.0; LPC_SYNTH_MAX_ORDER];
     }

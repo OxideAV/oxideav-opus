@@ -75,7 +75,6 @@ use crate::silk_lpc_to_nlsf::lpc_to_nlsf_q15;
 use crate::silk_lsf_stage2::{D_LPC_NB_MB, D_LPC_WB};
 use crate::silk_lsf_to_lpc::LpcQ17;
 use crate::silk_ltp::{LTP_MAX_SUBFRAMES, LtpSymbols, contour_offsets, lag_range};
-use crate::silk_ltp_analysis::ltp_analysis;
 use crate::silk_ltp_synth::LtpSynthState;
 use crate::silk_nlsf_quantize::quantize_nlsf;
 use crate::silk_nsq_del_dec::{MAX_DEL_DEC_STATES, quantize_excitation_frame_del_dec};
@@ -171,6 +170,11 @@ const ELECT_ACCEPT_FRACTION: f64 = 0.94;
 /// floored at this fraction of the subframe's signal RMS (see the
 /// gain-selection comments).
 const RATE_RESIDUAL_FLOOR: f64 = 0.05;
+
+/// Largest level, relative to the subframe's signal, that the
+/// decoder's zero-pulse offset noise may reach after the synthesis
+/// filters (see the gain selection).
+const ZERO_PULSE_NOISE_MAX: f64 = 0.7;
 
 /// Growth slope of the rate-control λ (per unit of pulse-target
 /// ratio beyond the default; see the §5.2.3.9 iterative-loop role).
@@ -347,6 +351,11 @@ pub struct ChannelAnalyzer {
     /// Carried §4.2.7.9 synthesis histories (decoder-authoritative).
     ltp_state: LtpSynthState,
     lpc_state: LpcSynthState,
+    /// The decoder's own synthesis, run on every frame this analyzer
+    /// writes: its output is the frame's reconstruction, and the
+    /// float histories above are re-read from it after each frame so
+    /// the quantiser's model of the decoder cannot drift.
+    core: crate::silk_decode_core::SilkCoreState,
     /// Cross-packet §4.2.7.4 clamp base.
     prev_log_gain: Option<u8>,
     /// Intra-packet §4.2.7.6.1 relative-lag base: the previous frame's
@@ -401,6 +410,7 @@ impl ChannelAnalyzer {
             hist: vec![0.0; hist_len],
             ltp_state: LtpSynthState::new(bandwidth)?,
             lpc_state: LpcSynthState::new(bandwidth)?,
+            core: crate::silk_decode_core::SilkCoreState::new(bandwidth)?,
             prev_log_gain: None,
             prev_lag: None,
             pulse_rms: TARGET_PULSE_RMS,
@@ -420,8 +430,28 @@ impl ChannelAnalyzer {
         }
         self.ltp_state.reset();
         self.lpc_state.reset();
+        self.core.reset();
         self.prev_log_gain = None;
         self.prev_lag = None;
+    }
+
+    /// Re-read the quantiser's float histories from the decoder
+    /// mirror's state.
+    fn resync_from_core(&mut self) {
+        let out_hist: Vec<f32> = self
+            .core
+            .out_history()
+            .iter()
+            .map(|&v| f32::from(v) / 32768.0)
+            .collect();
+        let lpc_tail: Vec<f32> = self
+            .core
+            .lpc_memory()
+            .iter()
+            .map(|&v| (v / 32768.0) as f32)
+            .collect();
+        self.ltp_state.resync(&out_hist, &lpc_tail);
+        self.lpc_state.set_history(&lpc_tail);
     }
 
     /// Roll the input history past one frame the encoder decided NOT
@@ -438,6 +468,18 @@ impl ChannelAnalyzer {
         self.hist.extend(pcm.iter().map(|&v| f64::from(v)));
         let cut = self.hist.len() - keep;
         self.hist.drain(..cut);
+        // The decoder conceals a frame it receives nothing for; run
+        // the same concealment on the mirror so both sides hold the
+        // same histories when coding resumes.
+        if let Ok(n) = subframe_samples(self.bandwidth) {
+            let frame_size = if pcm.len() == 2 * n {
+                SilkFrameSize::TenMs
+            } else {
+                SilkFrameSize::TwentyMs
+            };
+            let _ = crate::silk_decode_core::conceal_core(&mut self.core, frame_size);
+            self.resync_from_core();
+        }
     }
 
     /// Force the next analysed frame(s) to code UNVOICED (no LTP) —
@@ -457,6 +499,7 @@ impl ChannelAnalyzer {
     pub fn rearm_for_lbrr(&mut self) {
         self.ltp_state.reset();
         self.lpc_state.reset();
+        self.core.reset();
         self.prev_log_gain = None;
         self.prev_lag = None;
         self.pulse_rms *= self.lbrr_ratio;
@@ -639,12 +682,20 @@ impl ChannelAnalyzer {
             for (s, slot) in lags.iter_mut().enumerate().take(num_subframes) {
                 *slot = (decoded_primary + offs[s] as i32).clamp(lag_min, lag_max);
             }
-            let lq = ltp_analysis(
+            // A rate-starved frame leaves the long-term loop to the
+            // decoder's zero-pulse noise: keep its gain off unity.
+            let max_loop_gain = if self.rate_control && self.pulse_rms < TARGET_PULSE_RMS {
+                crate::silk_ltp_analysis::MAX_LOOP_GAIN
+            } else {
+                f64::INFINITY
+            };
+            let lq = crate::silk_ltp_analysis::ltp_analysis_capped(
                 self.bandwidth,
                 &r,
                 hist_len,
                 num_subframes,
                 &lags[..num_subframes],
+                max_loop_gain,
             )?;
             let symbols = LtpSymbols {
                 lag: lag_sym,
@@ -680,6 +731,12 @@ impl ChannelAnalyzer {
             SignalType::Inactive
         };
         let mut desired = [0u8; LTP_MAX_SUBFRAMES];
+        // White-noise gain of the quantised synthesis filter 1/A(z).
+        let synth_noise_gain = {
+            let a32: Vec<f32> = a_hat.iter().map(|&v| v as f32).collect();
+            let g = prediction_gain(&a32);
+            if g.is_finite() { g.max(1.0) } else { 1.0e3 }
+        };
         for s in 0..num_subframes {
             let base = hist_len + s * n;
             let mut energy = 0.0f64;
@@ -714,7 +771,39 @@ impl ChannelAnalyzer {
             // e_raw ≈ res * 2^31 / gain_Q16 (see the module docs of
             // silk_excitation_quantize): gain that lands the pulses on
             // the target RMS.
-            let want_gain = rms * (1u64 << 31) as f64 / self.pulse_rms;
+            let mut want_gain = rms * (1u64 << 31) as f64 / self.pulse_rms;
+            // A coarse gain cannot buy silence: a sample coded with no
+            // pulse still decodes to the §4.2.7.8.6 offset (Table 53)
+            // with a pseudorandom sign, i.e. to white noise of
+            // `offset · gain`, which the synthesis filters then
+            // amplify by their noise gain. On strongly predictable
+            // input (a steady tone) that gain is tens of dB, and a
+            // rate-starved gain choice turns the offset into a tone-
+            // shaped roar many times louder than the signal. So the
+            // gain is capped where that floor reaches a fixed fraction
+            // of the subframe's signal level: a starved tonal frame
+            // then decodes as tone-shaped noise at about the signal's
+            // own level instead of many times above it.
+            if self.rate_control {
+                let sig_energy: f64 = pcm[s * n..(s + 1) * n]
+                    .iter()
+                    .map(|&v| (v as f64) * (v as f64))
+                    .sum();
+                let sig_rms = (sig_energy / n as f64).sqrt();
+                let offset = f64::from(crate::silk_excitation::quantization_offset_q23(
+                    signal_type,
+                    QuantizationOffsetType::Low,
+                )) / 256.0;
+                let loop_gain = ltp_params.as_ref().map_or(0.0, |p| {
+                    crate::silk_ltp_analysis::peak_loop_gain(&p.taps_q7[s])
+                });
+                let ltp_gain = 1.0 / (1.0 - loop_gain.min(0.97).powi(2)).sqrt();
+                let noise_gain = synth_noise_gain * ltp_gain;
+                let cap = (ZERO_PULSE_NOISE_MAX * sig_rms * (1u64 << 31) as f64
+                    / (offset * noise_gain))
+                    .max(1.0);
+                want_gain = want_gain.min(cap);
+            }
             desired[s] = quantize_log_gain(want_gain);
         }
         // §4.2.7.4 threading. Packet-first frame: independent coding
@@ -821,7 +910,8 @@ impl ChannelAnalyzer {
                 e_raw,
                 lsb_counts,
                 rate_level,
-                reconstructed,
+                reconstructed: _,
+                e_q23,
                 rd_q23: _,
             },
             lcg_seed,
@@ -887,6 +977,36 @@ impl ChannelAnalyzer {
                 0,
             )
         };
+
+        // The decoder's own synthesis of what was just quantised: its
+        // output is the frame's reconstruction, and the quantiser's
+        // float histories are re-read from its state so that the next
+        // frame's closed loop starts from exactly what a decoder
+        // holds.
+        let gains_u32: Vec<u32> = gains_q16_arr[..num_subframes].to_vec();
+        let (lags_ref, taps_ref): (&[i32], &[[i8; crate::LTP_FILTER_TAPS]]) = match &ltp_params {
+            Some(p) => (&p.pitch_lags[..num_subframes], &p.taps_q7[..num_subframes]),
+            None => (&[], &[]),
+        };
+        let xq = crate::silk_decode_core::decode_core_params(
+            &mut self.core,
+            &crate::silk_decode_core::CoreFrameParams {
+                signal_type,
+                gains_q16: &gains_u32,
+                pitch_lags: lags_ref,
+                taps_q7: taps_ref,
+                ltp_scaling_q14: ltp_params
+                    .as_ref()
+                    .map_or(0, |p| i32::from(p.ltp_scaling_q14)),
+                a_q12_second: &a_q12,
+                a_q12_first: None,
+                nlsf_interp_flag: false,
+                e_q23: &e_q23,
+                nlsf_q15: nq.nlsf_q15(),
+            },
+        )?;
+        let reconstructed: Vec<f32> = xq.iter().map(|&v| f32::from(v) / 32768.0).collect();
+        self.resync_from_core();
 
         // Roll the input history.
         self.hist.extend(pcm.iter().map(|&v| v as f64));

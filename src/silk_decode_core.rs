@@ -270,6 +270,19 @@ impl SilkCoreState {
         self.first_frame_after_reset = true;
     }
 
+    /// The output history, oldest sample first (20 ms).
+    pub fn out_history(&self) -> &[i16] {
+        &self.out_buf[..self.ltp_mem_length()]
+    }
+
+    /// The short-term filter memory in the output domain: the last
+    /// `MAX_LPC_ORDER` unclamped synthesis values (oldest first), in
+    /// 16-bit sample units.
+    pub fn lpc_memory(&self) -> [f64; MAX_LPC_ORDER] {
+        let gain_q10 = f64::from(self.prev_gain_q16 >> 6);
+        core::array::from_fn(|i| f64::from(self.s_lpc_q14[i]) * gain_q10 / 16_777_216.0)
+    }
+
     /// Whether the previous frame of this channel was concealed.
     pub fn after_loss(&self) -> bool {
         self.loss_cnt > 0
@@ -301,45 +314,102 @@ pub fn decode_core(
         SilkFrameSize::TenMs => 2usize,
         SilkFrameSize::TwentyMs => 4usize,
     };
+    if decoded.gains.len() != nb_subfr {
+        return Err(Error::MalformedPacket);
+    }
+    let gains_q16 = decoded.gains.dequant_q16();
+    let first = decoded.lpc_first_half.as_ref().map(|l| l.a_q12());
+    decode_core_params(
+        state,
+        &CoreFrameParams {
+            signal_type: decoded.signal_type,
+            gains_q16: &gains_q16[..nb_subfr],
+            pitch_lags: decoded.ltp.pitch_lags(),
+            taps_q7: decoded.ltp.filter_taps_q7(),
+            ltp_scaling_q14: i32::from(decoded.ltp.ltp_scaling_q14()),
+            a_q12_second: decoded.lpc_second_half.a_q12(),
+            a_q12_first: first,
+            nlsf_interp_flag: decoded.lsf_interp_q2.is_some_and(|w| w < 4),
+            e_q23: decoded.excitation.e_q23(),
+            nlsf_q15: &decoded.nlsf_q15,
+        },
+    )
+}
+
+/// One SILK frame's synthesis parameters, as the decoder derives them
+/// from the bitstream — and as an encoder knows them for the frame it
+/// just wrote, which lets it run this very synthesis as its model of
+/// the decoder.
+#[derive(Debug, Clone, Copy)]
+pub struct CoreFrameParams<'a> {
+    /// §4.2.7.3 signal type.
+    pub signal_type: SignalType,
+    /// Dequantised subframe gains, Q16 (2 or 4 of them).
+    pub gains_q16: &'a [u32],
+    /// Subframe pitch lags (voiced frames).
+    pub pitch_lags: &'a [i32],
+    /// Subframe long-term predictor taps, Q7 (voiced frames).
+    pub taps_q7: &'a [[i8; LTP_ORDER]],
+    /// §4.2.7.6.3 long-term state scaling, Q14.
+    pub ltp_scaling_q14: i32,
+    /// Second-half short-term filter, Q12.
+    pub a_q12_second: &'a [i32],
+    /// First-half filter of an interpolated 20 ms frame.
+    pub a_q12_first: Option<&'a [i32]>,
+    /// §4.2.7.5.5 interpolation in force (`w_Q2 < 4`).
+    pub nlsf_interp_flag: bool,
+    /// §4.2.7.8.6 excitation, Q23.
+    pub e_q23: &'a [i32],
+    /// The frame's normalized LSFs (comfort-noise tracking).
+    pub nlsf_q15: &'a [i16],
+}
+
+/// [`decode_core`] on explicit parameters.
+pub fn decode_core_params(
+    state: &mut SilkCoreState,
+    p: &CoreFrameParams<'_>,
+) -> Result<Vec<i16>, Error> {
+    let nb_subfr = p.gains_q16.len();
+    if nb_subfr != 2 && nb_subfr != 4 {
+        return Err(Error::MalformedPacket);
+    }
     let subfr_length = state.subfr_length();
     let frame_length = nb_subfr * subfr_length;
     let ltp_mem_length = state.ltp_mem_length();
     let lpc_order = state.lpc_order;
 
-    if decoded.gains.len() != nb_subfr {
-        return Err(Error::MalformedPacket);
-    }
-
     // §4.2.7.8.6: the Q23 excitation equals the listing's exc_Q14 × 2^6.
-    let e_q23 = decoded.excitation.e_q23();
+    let e_q23 = p.e_q23;
     if e_q23.len() < frame_length {
         return Err(Error::MalformedPacket);
     }
     let exc_q14: Vec<i32> = e_q23[..frame_length].iter().map(|&e| e << 6).collect();
 
-    let gains_q16 = decoded.gains.dequant_q16();
-    let is_voiced = decoded.signal_type == SignalType::Voiced;
-    let pitch_lags = decoded.ltp.pitch_lags();
-    let taps_q7 = decoded.ltp.filter_taps_q7();
+    let mut gains_q16 = [0u32; 4];
+    gains_q16[..nb_subfr].copy_from_slice(p.gains_q16);
+    let signal_type = p.signal_type;
+    let is_voiced = signal_type == SignalType::Voiced;
+    let pitch_lags = p.pitch_lags;
+    let taps_q7 = p.taps_q7;
     if is_voiced && (pitch_lags.len() != nb_subfr || taps_q7.len() != nb_subfr) {
         return Err(Error::MalformedPacket);
     }
 
     // Per-half LPC filters as i16 Q12 (§4.2.7.5.8 bounds them to i16).
     let mut a_q12 = [[0i16; MAX_LPC_ORDER]; 2];
-    let second = decoded.lpc_second_half.a_q12();
+    let second = p.a_q12_second;
     if second.len() != lpc_order {
         return Err(Error::MalformedPacket);
     }
     for (dst, &src) in a_q12[1].iter_mut().zip(second) {
         *dst = src.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
     }
-    match decoded.lpc_first_half.as_ref() {
+    match p.a_q12_first {
         Some(first) => {
-            if first.a_q12().len() != lpc_order {
+            if first.len() != lpc_order {
                 return Err(Error::MalformedPacket);
             }
-            for (dst, &src) in a_q12[0].iter_mut().zip(first.a_q12()) {
+            for (dst, &src) in a_q12[0].iter_mut().zip(first) {
                 *dst = src.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
             }
         }
@@ -359,7 +429,7 @@ pub fn decode_core(
     }
 
     // §4.2.7.5.5: the interpolation split is armed when w_Q2 < 4.
-    let nlsf_interp_flag = decoded.lsf_interp_q2.is_some_and(|w| w < 4);
+    let nlsf_interp_flag = p.nlsf_interp_flag;
 
     let mut xq = vec![0i16; frame_length];
     let mut s_ltp = [0i16; MAX_FRAME_LENGTH];
@@ -456,10 +526,7 @@ pub fn decode_core(
                 // unscaled; at k == 0 the LTP scaling reduces
                 // inter-packet dependency.
                 if k == 0 {
-                    inv_gain_q31 = smulwb(
-                        inv_gain_q31,
-                        i32::from(decoded.ltp.ltp_scaling_q14() as i16),
-                    ) << 2;
+                    inv_gain_q31 = smulwb(inv_gain_q31, i32::from(p.ltp_scaling_q14 as i16)) << 2;
                 }
                 for i in 0..(lag as usize + LTP_ORDER / 2) {
                     s_ltp_q15[s_ltp_buf_idx - i - 1] =
@@ -537,27 +604,23 @@ pub fn decode_core(
     let gains_i32: Vec<i32> = gains_q16[..nb_subfr].iter().map(|&g| g as i32).collect();
     state.plc.update(
         &crate::silk_loss::DecodedFrameFacts {
-            signal_type: decoded.signal_type,
+            signal_type,
             gains_q16: &gains_i32,
             pitch_l: &pitch_l[..nb_subfr],
             ltp_coef_q14: &ltp_coef_q14[..nb_subfr],
             a_q12: &a_q12[1][..lpc_order],
-            ltp_scale_q14: if is_voiced {
-                i32::from(decoded.ltp.ltp_scaling_q14())
-            } else {
-                0
-            },
+            ltp_scale_q14: if is_voiced { p.ltp_scaling_q14 } else { 0 },
             subfr_length,
         },
         state.fs_khz,
     );
     state.loss_cnt = 0;
-    state.prev_signal_type = decoded.signal_type;
+    state.prev_signal_type = signal_type;
     state.first_frame_after_reset = false;
     state.plc.glue(&mut xq, false);
-    if decoded.signal_type == SignalType::Inactive {
+    if signal_type == SignalType::Inactive {
         state.cng.track(
-            &decoded.nlsf_q15[..lpc_order],
+            &p.nlsf_q15[..lpc_order],
             &gains_i32,
             &state.exc_q14,
             subfr_length,

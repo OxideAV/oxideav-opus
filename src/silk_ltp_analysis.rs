@@ -58,6 +58,36 @@ pub struct LtpQuantized {
     pub taps_q7: [[i8; LTP_FILTER_TAPS]; LTP_MAX_SUBFRAMES],
 }
 
+/// Largest loop gain a filter may have to be chosen when the encoder
+/// is rate-starved (few pulses, so the decoder's own zero-pulse noise
+/// is what circulates in the loop). The decoder's long-term synthesis
+/// is the recursion
+/// `res[i] = e[i] + Σ b[k]·res[i − lag + 2 − k]`; at the frequencies
+/// where the lag is a whole number of periods its loop gain is the
+/// magnitude of the tap polynomial there. A row at or above unity
+/// sustains or grows an oscillation at the pitch harmonics whatever
+/// the excitation does, and close to unity it multiplies the
+/// decoder's zero-pulse noise many times over — and on a steady tone
+/// the open-loop fit picks exactly those rows.
+pub(crate) const MAX_LOOP_GAIN: f64 = 0.95;
+
+/// Peak magnitude of the tap polynomial `Σ b[k]·z^-k` on the unit
+/// circle (Q7 taps), sampled densely enough for five taps.
+pub(crate) fn peak_loop_gain(taps_q7: &[i8; LTP_FILTER_TAPS]) -> f64 {
+    let mut peak = 0.0f64;
+    for step in 0..=48 {
+        let w = std::f64::consts::PI * f64::from(step) / 48.0;
+        let (mut re, mut im) = (0.0f64, 0.0f64);
+        for (k, &t) in taps_q7.iter().enumerate() {
+            let b = f64::from(t) / 128.0;
+            re += b * (w * k as f64).cos();
+            im -= b * (w * k as f64).sin();
+        }
+        peak = peak.max((re * re + im * im).sqrt());
+    }
+    peak
+}
+
 /// Analyse and quantize the per-subframe 5-tap LTP filters.
 ///
 /// * `res` — LPC-residual-domain signal: `frame_start` history
@@ -75,6 +105,27 @@ pub fn ltp_analysis(
     frame_start: usize,
     num_subframes: usize,
     lags: &[i32],
+) -> Result<LtpQuantized, Error> {
+    ltp_analysis_capped(
+        bandwidth,
+        res,
+        frame_start,
+        num_subframes,
+        lags,
+        f64::INFINITY,
+    )
+}
+
+/// [`ltp_analysis`] restricted to filters whose [`peak_loop_gain`]
+/// does not exceed `max_loop_gain` (the first row of each codebook
+/// always remains eligible).
+pub fn ltp_analysis_capped(
+    bandwidth: Bandwidth,
+    res: &[f64],
+    frame_start: usize,
+    num_subframes: usize,
+    lags: &[i32],
+    max_loop_gain: f64,
 ) -> Result<LtpQuantized, Error> {
     if num_subframes != 2 && num_subframes != 4 || lags.len() != num_subframes {
         return Err(Error::MalformedPacket);
@@ -130,6 +181,9 @@ pub fn ltp_analysis(
             let mut sub_best = (0u8, f64::MAX);
             for idx in 0..cb_len as u8 {
                 let taps = ltp_filter_taps_q7(p, idx)?;
+                if idx > 0 && peak_loop_gain(&taps) > max_loop_gain {
+                    continue;
+                }
                 let b: [f64; LTP_FILTER_TAPS] = core::array::from_fn(|k| taps[k] as f64 / 128.0);
                 // E - c = -2 g·b + b' R b.
                 let mut e = 0.0f64;

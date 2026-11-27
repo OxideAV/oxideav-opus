@@ -372,6 +372,7 @@ pub fn quantize_excitation_frame_del_dec(
             lsb_counts,
             rate_level,
             reconstructed: win.recon,
+            e_q23: win.e_q23,
             rd_q23: win.rd,
         },
         lcg_seed: win.seed_init,

@@ -128,6 +128,9 @@ pub struct ExcitationQuantized {
     /// The reconstruction the decoder will produce for this frame
     /// (from the real §4.2.7.9 synthesis chain).
     pub reconstructed: Vec<f32>,
+    /// The §4.2.7.8.6 excitation the decoder derives from the coded
+    /// values (Q23, one per frame sample).
+    pub e_q23: Vec<i32>,
     /// Measured whole-frame rate/distortion cost: the sum of the
     /// per-sample `(recon − want)² + λ·|e_raw|` quantizer costs (Q23²
     /// units — see [`choose_pulse`]'s cost). Comparable across
@@ -352,6 +355,7 @@ pub fn quantize_excitation_frame(
         lsb_counts,
         rate_level,
         reconstructed,
+        e_q23: e_q23_all,
         rd_q23,
     })
 }

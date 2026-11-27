@@ -492,6 +492,37 @@ fn cmd_compare(raw: &[String]) -> Res<()> {
         };
     }
 
+    // Level sanity for a decode against its SOURCE: the overall
+    // energy ratio, and the worst 20 ms block of the test signal
+    // relative to the loudest of the three reference blocks around it
+    // (a coder that rings or blows up shows here whatever the
+    // waveform match).
+    let (mut level_db, mut burst) = (f64::NAN, f64::NAN);
+    if rate == 48_000 && len_ref > 0 && len_test > 0 {
+        let block = 960 * ch;
+        let rms = |x: &[i16]| -> Vec<f64> {
+            x.chunks(block)
+                .map(|b| {
+                    (b.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / b.len() as f64)
+                        .sqrt()
+                })
+                .collect()
+        };
+        let (r, t) = (rms(&want), rms(&got));
+        let energy = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().max(1e-9);
+        level_db = 10.0 * (energy(&t) / energy(&r)).log10();
+        burst = 0.0;
+        for (i, &tv) in t.iter().enumerate() {
+            let lo = i.saturating_sub(1);
+            let hi = (i + 2).min(r.len());
+            let near = r[lo.min(r.len())..hi]
+                .iter()
+                .copied()
+                .fold(0.0f64, f64::max);
+            burst = burst.max(tv / (near + 50.0));
+        }
+    }
+
     // The RFC 6716 §6.1 quality figure: channel pairs (the measure is
     // defined on mono and stereo), the worst pair reported.
     let mut quality = f64::INFINITY;
@@ -528,7 +559,7 @@ fn cmd_compare(raw: &[String]) -> Res<()> {
     }
     println!(
         "len_ref={len_ref} len_test={len_test} snr={snr:.2} max_diff={max_diff} \
-         quality={quality:.2} note={note:?}"
+         quality={quality:.2} level_db={level_db:.2} burst={burst:.2} note={note:?}"
     );
     Ok(())
 }

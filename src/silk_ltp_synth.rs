@@ -190,6 +190,19 @@ impl LtpSynthState {
         self.subframe_index = 0;
     }
 
+    /// Overwrite the cross-frame histories with what the decoder
+    /// actually holds after a frame: `out` is its output history
+    /// (oldest first, unit scale) and `lpc_tail` its last unclamped
+    /// synthesis values (oldest first, unit scale).
+    pub fn resync(&mut self, out: &[f32], lpc_tail: &[f32]) {
+        let n = out.len().min(self.out_history.len());
+        let at = self.out_history.len() - n;
+        self.out_history[at..].copy_from_slice(&out[out.len() - n..]);
+        let n = lpc_tail.len().min(self.lpc_history.len());
+        let at = self.lpc_history.len() - n;
+        self.lpc_history[at..].copy_from_slice(&lpc_tail[lpc_tail.len() - n..]);
+    }
+
     /// Mark the start of a new SILK frame — clears the in-frame subframe
     /// counter without touching the cross-frame `out[]` / `lpc[]` histories
     /// (those persist across SILK frames per §4.2.7.9.1).
