@@ -10,10 +10,84 @@ Pure-Rust Opus audio codec (SILK + CELT) for the
 **Working decoder and encoder.** SILK, CELT and Hybrid packets decode
 to PCM and the encoder writes all three modes; the crate is written
 from the published RFCs using only material under `docs/` and
-black-box validator binaries. The conformance and quality tables
-further down give the measured state; the official RFC 6716 test
-vectors are not staged yet, so the conformance table runs on a
-self-built corpus.
+black-box validator binaries. The first table below is the crate
+measured against streams it did not make and decoders it does not
+contain; the conformance and quality tables further down are on
+material built with the RFC's own listing (the official RFC 6716 test
+vectors are not staged).
+
+### Measured against black boxes
+
+Method (`examples/oggopus_tool.rs` plus shell drivers; nothing here
+runs in CI — what it found is pinned by tool-free tests): six-second
+synthetic clips (speech-like, music-like, noise, a sweep with clicks,
+speech / music alternation, speech with digital-silence gaps) and
+clips of 1 to 23 456 samples, 1 to 8 channels. Decodes are compared at
+48 kHz with the RFC 6716 §6.1 quality figure (`Q ≥ 0` passes) plus a
+40 dB waveform-SNR floor, and by the final range value of every packet
+where a tool reports it.
+
+**Their streams, our decoder** — 1 170 streams (391 394 packets: 362 190
+code 0, 3 300 code 1, 860 code 2, 9 384 code 3, 762 with padding;
+55 973 SILK, 53 491 Hybrid, 266 270 CELT; 3 192 empty frames) written by
+`opusenc` and by `ffmpeg`'s two Opus encoders: 6–510 kb/s, 2.5–120 ms
+packets, VBR / constrained VBR / hard CBR, speech / music tuning,
+complexity 0–10, voip / audio / low-delay, forced bandwidths, in-band
+FEC, DTX, input rates 8–48 kHz, mixed content, mapping families 1 and
+255 up to 8 channels. Reference decode: `opusdec`.
+
+| | before this round | now |
+| --- | --- | --- |
+| every packet decodes, final range equal on every packet | 1 170 / 1 170 | 1 170 / 1 170 |
+| decode matches the reference (Q ≥ 0, SNR ≥ 40 dB) | 1 136 | **1 151** |
+| reduced-rate decodes (8 / 12 / 16 / 24 kHz), Q ≥ 0 | 1 247 / 1 251 | 1 247 / 1 251 |
+
+All 19 remaining mismatches are inside concealed audio, which no
+specification pins: CELT-only concealment (12 streams — DTX gaps at
+32–64 kb/s and the empty final packet one encoder writes), the Hybrid
+CELT layer of one-byte DTX slots in 60 ms packets (6), and one
+Hybrid → CELT switch without redundancy. What changed: frames of one
+byte are concealed, not decoded (they were a burst of garbage,
+4–10 dB SNR), and SILK / Hybrid concealment is the RFC listing's
+procedure — bit-identical to the listing's decoder for SILK
+(`tests/dtx_reference_stream.rs`). Seven DTX streams pass against the
+listing's decoder and not against `opusdec`: the two disagree with each
+other there (the tool's comfort noise is not the RFC's). Family 255
+output follows the mapping table's order (RFC 7845 §5.1.1.3); one tool
+permutes it. The four reduced-rate misses are 80–100 ms stereo packets
+of the clipping sweep at 8 / 12 kHz (29 more are excluded because the
+tool's own reduced-rate decode fails the measure on them too).
+
+**Our streams, their decoders** — 1 470 streams from the registry
+encoder (every mode × bandwidth × packet duration, 6–510 kb/s, CBR /
+constrained VBR, applications, complexity 0–10, DTX, FEC, input rates,
+float input, 1-sample to 6 s inputs) through `opusdec`, `ffmpeg -c:a
+libopus`, `ffmpeg -c:a opus` and `opusinfo`:
+
+* every packet accepted without error or warning by `opusdec`,
+  `libopus` and `opusinfo`; final range equal to ours on every packet
+  of every stream;
+* decoded length equal to the source length to the sample on all 1 466
+  non-empty streams with the first two decoders (the third trims 24
+  samples off sub-10 ms narrowband streams and warns about its own
+  last timestamp on narrowband streams — it does both on `opusenc`
+  files too);
+* decode equal to ours (Q ≥ 0, SNR ≥ 40 dB) on **1 442 / 1 470**. The
+  rest: 9 streams whose only difference is concealment (redundancy
+  switched off, DTX), 6 that are too loud (below), 11 that are the
+  harness or the third decoder (four empty sources, seven of its
+  length quirk), 2 where only the third decoder differs.
+
+Checking the decode against the **source** as well exposed an encoder
+defect the decoder-to-decoder comparison cannot see: SILK / Hybrid on a
+steady tone at low rate decoded 13–19 dB too loud. Fixed for 20 ms and
+longer packets (within 1 dB); **10 ms SILK / Hybrid packets at
+12–24 kb/s are still 5–8 dB hot on a sine sweep** (the 6 streams above;
+`tests/tonal_stability.rs`).
+
+Not measured this round: decode under simulated packet loss against a
+tool (the tool's loss pattern is random), and encoder quality against
+a black-box encoder beyond the table further down.
 
 A top-level `OpusDecoder::decode_packet` packet → PCM orchestration is
 now in place: it parses the §3.1 TOC, splits the §3.2 frame packing
@@ -99,14 +173,21 @@ power-complementary cross-lap) is applied on both placements — the
 `mode-switching` fixture decodes at ~103 dB whole-stream against the
 reference-listing decode (hybrid segment, transition window and
 CELT-only segment all at the float-noise floor). **Packet-loss concealment
-(§4.4)** is implemented per the RFC's per-mode guidance
-(`OpusDecoder::conceal_loss`): LPC extrapolation (Burg fit +
-pitch-cyclic residual) after SILK-bearing frames, pitch-periodic
-waveform repetition after CELT-only frames, an energy-decay envelope
-across consecutive losses down to the silence floor, and a 2.5 ms
-extrapolation tail cross-lapped into the first packet decoded after
-the loss run; in-band FEC (`decode_packet_fec`) remains the preferred
-recovery when the next packet is available.
+(§4.4)** (`OpusDecoder::conceal_loss`, and every frame of at most one
+byte inside a packet — a DTX slot): SILK-only and Hybrid frames run
+the RFC 6716 Appendix A procedure at the internal SILK rate
+(`silk_loss`: excitation-driven extrapolation with a decaying
+single-tap long-term predictor, comfort noise tracked from inactive
+frames, fade-in of the first decoded frame, bandwidth-expanded filters
+after a gap) through the same stereo unmix, delay and resampler state
+as decoded audio, so SILK output across DTX and loss is bit-identical
+to the listing's decoder; the Hybrid CELT layer is filled with band
+noise at band energies that decay with each concealed frame. CELT-only
+frames repeat the pitch period of the output history with an
+energy-decay envelope and a 2.5 ms cross-lap into the next decoded
+frame (this crate's own design — it does not reproduce any other
+decoder's waveform). In-band FEC (`decode_packet_fec`) remains the
+preferred recovery when the next packet is available.
 
 Round 448 lands the last untouched §2.1 subsystem: **§2.1.9
 discontinuous transmission**, on both sides of the wire. Decoder
@@ -282,7 +363,9 @@ staged documents, so its pass table cannot be reported here.
 
 The **encode side is complete across every RFC 6716 mode** and
 fronted by one streaming encoder. `OpusEncoder` (`opus_encoder`)
-takes 48 kHz interleaved S16 and emits one packet per frame, with
+takes 48 kHz interleaved S16 (`encode_frame`) or floating point
+(`encode_frame_f32`, ±1.0, no 16-bit rounding on the way in) and emits
+one packet per frame, with
 every §2.1 control parameter live: bitrate (6–510 kb/s), operating
 mode (auto / SILK / Hybrid / CELT), audio bandwidth (auto / NB / MB /
 WB / SWB / FB), packet duration (2.5–60 ms; 40 / 60 ms packets are
@@ -452,8 +535,13 @@ previous build):
 | 2 | 64 | CELT | 3.2 → 166 | 3.4 → 388 |
 | 2 | 128 | CELT | 3.1 → 153 | 3.1 → 323 |
 
-What is left: the SILK analysis side is now the slowest path (stereo at
-32 kb/s encodes at 16× real time) — its full-rate exhaustive pitch-lag
+The SILK and Hybrid encode figures have since dropped by a fifth to a
+third (16 kb/s mono 21×, 32 kb/s Hybrid 23×, 32 kb/s stereo 13× on
+the same bench): every trial encode now also runs the decoder's own
+synthesis as its frame mirror. Decode is unchanged or faster.
+
+What is left: the SILK analysis side is the slowest path (stereo at
+32 kb/s encodes at 13× real time) — its full-rate exhaustive pitch-lag
 sweep is 27 % of SILK encode and the NLSF root search (grid bracketing
 with a `cos` per evaluation) another 15 %; the CELT encoder's pitch
 pre-filter search is 30 % of what remains there, and the encoder arms
@@ -665,6 +753,24 @@ registry-resolution integration suites). Per-stage progress lives in
   `bit_rate`, and the typed `OpusEncoderOptions` schema: bandwidth,
   frame-ms, constrained-vbr, dtx, tapset-election, complexity,
   signal-adaptive).
+  What a muxer gets from the encoder: `output_params().extradata` is
+  the RFC 7845 §5.1 identification header (channel count, pre-skip,
+  input rate, mapping family 0); packets are timed in 1/48000 units
+  whatever the input rate, starting at the first input frame's
+  timestamp; **every packet is flagged as a random-access point**;
+  the durations add up to exactly pre-skip + source length (the last
+  packet's duration is shortened by the §4.4 end trim, and the stream
+  always covers its final pre-skip samples); `SEEK_PRE_ROLL_SAMPLES`
+  is the §4.6 pre-roll (3 840). Input layouts: `S16`, `S16P`, `F32`,
+  `F32P`, `F64`, `F64P`, `S32`, `S32P`, `S24`, `U8`, `U8P`, `S8` —
+  everything wider than 16 bits reaches the coder in floating point
+  with no 16-bit rounding step; non-finite floats read as silence and
+  out-of-range ones are limited. The decoder delivers `S16` (default),
+  `S16P`, `S32(P)`, `F32(P)` or `F64(P)` as `sample_format` asks (exact
+  conversions of its 16-bit output) and states its output shape through
+  `Decoder::output_params`. Option keys of another namespace
+  (`mkv.*`, `mp4.*`, …) are skipped; `opus.<key>` addresses this
+  encoder; unknown bare / `opus.` keys are an error.
   Registry-resolved decodes of the SILK fixtures are bit-exact
   against their reference decodes.
 
