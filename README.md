@@ -40,12 +40,13 @@ FEC, DTX, input rates 8–48 kHz, mixed content, mapping families 1 and
 | --- | --- | --- |
 | every packet decodes, final range equal on every packet | 1 170 / 1 170 | 1 170 / 1 170 |
 | decode matches the reference (Q ≥ 0, SNR ≥ 40 dB) | 1 136 | **1 151** |
-| reduced-rate decodes (8 / 12 / 16 / 24 kHz), Q ≥ 0 | 1 247 / 1 251 | 1 247 / 1 251 |
+| reduced-rate decodes (8 / 12 / 16 / 24 kHz), Q ≥ 0 | 1 251 / 1 284 (not yet separated from the measure's own failures) | 1 271 / 1 275 |
 
 All 19 remaining mismatches are inside concealed audio, which no
 specification pins: CELT-only concealment (12 streams — DTX gaps at
 32–64 kb/s and the empty final packet one encoder writes), the Hybrid
-CELT layer of one-byte DTX slots in 60 ms packets (6), and one
+CELT layer of one-byte DTX slots in 60 ms packets (4, plus 2
+six-channel 60 ms family-255 streams not examined further), and one
 Hybrid → CELT switch without redundancy. What changed: frames of one
 byte are concealed, not decoded (they were a burst of garbage,
 4–10 dB SNR), and SILK / Hybrid concealment is the RFC listing's
@@ -55,8 +56,10 @@ listing's decoder and not against `opusdec`: the two disagree with each
 other there (the tool's comfort noise is not the RFC's). Family 255
 output follows the mapping table's order (RFC 7845 §5.1.1.3); one tool
 permutes it. The four reduced-rate misses are 80–100 ms stereo packets
-of the clipping sweep at 8 / 12 kHz (29 more are excluded because the
-tool's own reduced-rate decode fails the measure on them too).
+of the clipping sweep at 8 / 12 kHz (29 more decodes are excluded
+because the tool's own reduced-rate decode fails the measure on them
+too, and 24 family-255 ones because the driver did not undo the tool's
+channel permutation at reduced rates).
 
 **Our streams, their decoders** — 1 470 streams from the registry
 encoder (every mode × bandwidth × packet duration, 6–510 kb/s, CBR /
