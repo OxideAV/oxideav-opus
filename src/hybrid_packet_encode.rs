@@ -38,7 +38,7 @@ use crate::range_encoder::RangeEncoder;
 use crate::silk_decode::{SilkFrameConfig, StereoHeaderContext, encode_silk_frame};
 use crate::silk_encoder::{
     ACTIVITY_RMS, AnalyzedFrame, ChannelAnalyzer, DtxState, LBRR_ONSET_ONLY_MAX_LOSS_PERC,
-    MID_ONLY_SIDE_RMS, elect_by_size, interval_rms, lbrr_interval_is_onset, lbrr_ratio_for_loss,
+    elect_by_size, interval_rms, lbrr_interval_is_onset, lbrr_ratio_for_loss,
 };
 use crate::silk_excitation::SilkFrameSize;
 use crate::silk_frame::{StereoPredictionWeights, StereoWeightSymbols};
@@ -1145,7 +1145,11 @@ impl HybridEncoderStereo {
 
         // §4.2.7.2 mid-only decision.
         let side_energy: f64 = ms.side.iter().map(|&v| (v as f64) * (v as f64)).sum();
-        let code_side = (side_energy / flen as f64).sqrt() > MID_ONLY_SIDE_RMS;
+        let code_side = crate::silk_encoder::side_worth_coding(
+            (side_energy / flen as f64).sqrt(),
+            interval_rms(&ms.mid),
+            self.mid.pulse_target(),
+        );
 
         // §4.2.5 / §2.1.7: this packet's LBRR frames re-encode the
         // PREVIOUS packet's mid/side products from the pre-packet

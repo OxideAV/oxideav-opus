@@ -176,6 +176,14 @@ const RATE_RESIDUAL_FLOOR: f64 = 0.05;
 /// filters (see the gain selection).
 const ZERO_PULSE_NOISE_MAX: f64 = 0.7;
 
+/// Level guard: a rate-controlled active frame whose reconstruction
+/// RMS leaves this band around the input RMS is requantised.
+const LEVEL_GUARD_HIGH: f64 = 1.19;
+const LEVEL_GUARD_LOW: f64 = 0.6;
+/// Level guard: requantisation attempts per frame (two dead-zone
+/// reductions, then gain steps of two indices, about 3 dB each).
+const LEVEL_GUARD_ATTEMPTS: usize = 6;
+
 /// Growth slope of the rate-control λ (per unit of pulse-target
 /// ratio beyond the default; see the §5.2.3.9 iterative-loop role).
 const RATE_LAMBDA_SLOPE: f64 = 0.2;
@@ -187,6 +195,17 @@ const ANALYSIS_CHIRP: f64 = 0.996;
 /// Side-channel RMS below which a stereo interval is coded mid-only
 /// (§4.2.7.2).
 pub(crate) const MID_ONLY_SIDE_RMS: f64 = 1.0e-4;
+
+/// §4.2.7.2 mid-only decision: the side frame is coded when the
+/// prediction residual is audible next to the mid signal. The relative
+/// bar is 34 dB below the mid at the default quantisation precision and
+/// rises as the rate control coarsens the pulses (a side frame costs
+/// its header whatever it carries, and a starved mid is the worse
+/// loss), up to 12 dB below the mid.
+pub(crate) fn side_worth_coding(side_rms: f64, mid_rms: f64, pulse_target: f64) -> bool {
+    let relative = (0.02 * TARGET_PULSE_RMS / pulse_target.max(1e-9)).clamp(0.02, 0.25);
+    side_rms > MID_ONLY_SIDE_RMS.max(relative * mid_rms)
+}
 
 /// Frame RMS below which a frame is coded INACTIVE (§4.2.7.3 frame
 /// type 0, VAD flag clear) — the signal-derived §4.2.3 VAD decision.
@@ -737,6 +756,8 @@ impl ChannelAnalyzer {
             let g = prediction_gain(&a32);
             if g.is_finite() { g.max(1.0) } else { 1.0e3 }
         };
+        // Peak magnitude of the shaping synthesis filter 1/Wsyn the
+        // rate-controlled quantiser recolours its error through.
         for s in 0..num_subframes {
             let base = hist_len + s * n;
             let mut energy = 0.0f64;
@@ -806,32 +827,6 @@ impl ChannelAnalyzer {
             }
             desired[s] = quantize_log_gain(want_gain);
         }
-        // §4.2.7.4 threading. Packet-first frame: independent coding
-        // with the cross-packet clamp kept inert by flooring the index
-        // (the decoder computes log_gain = max(gain_index, prev - 16)
-        // with prev carried ACROSS packets). Later frames in the same
-        // packet: delta-coded against the previous frame's last
-        // subframe gain, exactly as the decoder's regular walk does.
-        let first_subframe_is_independent = first_in_packet || self.prev_log_gain.is_none();
-        if first_subframe_is_independent && let Some(prev) = self.prev_log_gain {
-            desired[0] = desired[0].max(prev.saturating_sub(16));
-        }
-        let gains_cfg = SubframeGainsConfig {
-            signal_type,
-            num_subframes: num_subframes as u8,
-            first_subframe_is_independent,
-            previous_log_gain: if first_in_packet {
-                None
-            } else {
-                self.prev_log_gain
-            },
-        };
-        let (gain_symbols, gains) = SubframeGains::quantize(gains_cfg, &desired[..num_subframes])?;
-        let gains_q16_arr = gains.dequant_q16();
-        // The fresh-decoder packet writer will reproduce these exact
-        // gains; carry the last for the next packet's floor.
-        self.prev_log_gain = Some(gains.last_log_gain());
-
         // ---- 5. Closed-loop excitation (§5.2.3.8 role). ----
         // Rate-control knobs (see [`PulseRateControl`]): a
         // rate-controlled encode runs the §5.2.3.8 noise shaping
@@ -851,7 +846,7 @@ impl ChannelAnalyzer {
         } else {
             1.0
         };
-        let (rate, quant_target) = if !self.rate_control {
+        let (mut rate, quant_target) = if !self.rate_control {
             (PulseRateControl::default(), pcm.to_vec())
         } else {
             // §5.2.3.3: coding quality C in [0, 1]; the chirps
@@ -899,68 +894,63 @@ impl ChannelAnalyzer {
                 xpre,
             )
         };
-        // §5.2.3.8 delayed decision (opt-in): run BOTH the single-state
-        // quantiser and the multi-state trellis on cloned §4.2.7.9
-        // mirrors and adopt the measured-RD winner — the election is
-        // per frame, on the same `(recon − want)² + λ·|q|` measure both
-        // quantisers minimize. The trellis elects the §4.2.7.7 seed
-        // (two uniform bits either way, so the election is rate-free).
-        let (
-            ExcitationQuantized {
-                e_raw,
-                lsb_counts,
-                rate_level,
-                reconstructed: _,
-                e_q23,
-                rd_q23: _,
-            },
-            lcg_seed,
-        ) = if self.nsq_states > 1 {
-            let mut ltp_single = self.ltp_state.clone();
-            let mut lpc_single = self.lpc_state.clone();
-            let single = quantize_excitation_frame(
-                self.bandwidth,
-                frame_size,
-                signal_type,
-                QuantizationOffsetType::Low,
-                0,
-                &gains_q16_arr[..num_subframes],
-                &a_q12,
-                ltp_params.as_ref(),
-                &quant_target,
-                &rate,
-                &mut ltp_single,
-                &mut lpc_single,
-            )?;
-            let mut ltp_dd = self.ltp_state.clone();
-            let mut lpc_dd = self.lpc_state.clone();
-            let dd = quantize_excitation_frame_del_dec(
-                self.bandwidth,
-                frame_size,
-                signal_type,
-                QuantizationOffsetType::Low,
-                0,
-                self.nsq_states,
-                &gains_q16_arr[..num_subframes],
-                &a_q12,
-                ltp_params.as_ref(),
-                &quant_target,
-                &rate,
-                &mut ltp_dd,
-                &mut lpc_dd,
-            )?;
-            if dd.quantized.rd_q23 < single.rd_q23 {
-                self.ltp_state = ltp_dd;
-                self.lpc_state = lpc_dd;
-                (dd.quantized, dd.lcg_seed)
-            } else {
-                self.ltp_state = ltp_single;
-                self.lpc_state = lpc_single;
-                (single, 0)
+        // §4.2.7.4 threading. Packet-first frame: independent coding
+        // with the cross-packet clamp kept inert by flooring the index
+        // (the decoder computes log_gain = max(gain_index, prev - 16)
+        // with prev carried ACROSS packets). Later frames in the same
+        // packet: delta-coded against the previous frame's last
+        // subframe gain, exactly as the decoder's regular walk does.
+        // Level guard. The pulse decisions are greedy and per sample:
+        // whatever falls inside the λ dead zone is left uncoded on
+        // every sample, and on a steady tone those omissions are one
+        // coherent sinusoid at the shaping filter's resonance, where
+        // the quantiser does not see it grow. A rate-starved tonal
+        // frame can therefore decode several times louder than its
+        // input. The frame's reconstruction is checked against the
+        // input level and, when it is off, requantised with a smaller
+        // dead zone (λ quartered, then zero) and then with finer
+        // gains, until the level holds.
+        let input_rms = (input_energy / frame_len as f64).sqrt();
+        let desired_first = desired;
+        let mut attempt = 0usize;
+        let (gain_symbols, gains, gains_q16_arr, quantized, lcg_seed, ltp_after, lpc_after) = loop {
+            let mut desired = desired_first;
+            if attempt > 2 {
+                let finer = 2 * (attempt as u8 - 2);
+                for d in desired.iter_mut().take(num_subframes) {
+                    *d = d.saturating_sub(finer);
+                }
             }
-        } else {
-            (
-                quantize_excitation_frame(
+            let first_subframe_is_independent = first_in_packet || self.prev_log_gain.is_none();
+            if first_subframe_is_independent && let Some(prev) = self.prev_log_gain {
+                desired[0] = desired[0].max(prev.saturating_sub(16));
+            }
+            let gains_cfg = SubframeGainsConfig {
+                signal_type,
+                num_subframes: num_subframes as u8,
+                first_subframe_is_independent,
+                previous_log_gain: if first_in_packet {
+                    None
+                } else {
+                    self.prev_log_gain
+                },
+            };
+            let (gain_symbols, gains) =
+                SubframeGains::quantize(gains_cfg, &desired[..num_subframes])?;
+            let gains_q16_arr = gains.dequant_q16();
+            // The fresh-decoder packet writer will reproduce these exact
+            // gains; carry the last for the next packet's floor.
+
+            // §5.2.3.8 delayed decision (opt-in): run BOTH the single-state
+            // quantiser and the multi-state trellis on cloned §4.2.7.9
+            // mirrors and adopt the measured-RD winner — the election is
+            // per frame, on the same `(recon − want)² + λ·|q|` measure both
+            // quantisers minimize. The trellis elects the §4.2.7.7 seed
+            // (two uniform bits either way, so the election is rate-free).
+            let (quantized, seed, ltp_after, lpc_after) = if self.nsq_states > 1 {
+                let mut ltp_single = self.ltp_state.clone();
+                let mut lpc_single = self.lpc_state.clone();
+                let single = quantize_excitation_frame(
                     self.bandwidth,
                     frame_size,
                     signal_type,
@@ -971,12 +961,88 @@ impl ChannelAnalyzer {
                     ltp_params.as_ref(),
                     &quant_target,
                     &rate,
-                    &mut self.ltp_state,
-                    &mut self.lpc_state,
-                )?,
-                0,
-            )
+                    &mut ltp_single,
+                    &mut lpc_single,
+                )?;
+                let mut ltp_dd = self.ltp_state.clone();
+                let mut lpc_dd = self.lpc_state.clone();
+                let dd = quantize_excitation_frame_del_dec(
+                    self.bandwidth,
+                    frame_size,
+                    signal_type,
+                    QuantizationOffsetType::Low,
+                    0,
+                    self.nsq_states,
+                    &gains_q16_arr[..num_subframes],
+                    &a_q12,
+                    ltp_params.as_ref(),
+                    &quant_target,
+                    &rate,
+                    &mut ltp_dd,
+                    &mut lpc_dd,
+                )?;
+                if dd.quantized.rd_q23 < single.rd_q23 {
+                    (dd.quantized, dd.lcg_seed, ltp_dd, lpc_dd)
+                } else {
+                    (single, 0, ltp_single, lpc_single)
+                }
+            } else {
+                let mut ltp_single = self.ltp_state.clone();
+                let mut lpc_single = self.lpc_state.clone();
+                let single = quantize_excitation_frame(
+                    self.bandwidth,
+                    frame_size,
+                    signal_type,
+                    QuantizationOffsetType::Low,
+                    0,
+                    &gains_q16_arr[..num_subframes],
+                    &a_q12,
+                    ltp_params.as_ref(),
+                    &quant_target,
+                    &rate,
+                    &mut ltp_single,
+                    &mut lpc_single,
+                )?;
+                (single, 0, ltp_single, lpc_single)
+            };
+
+            let recon_rms = interval_rms(&quantized.reconstructed);
+            let level_holds = !self.rate_control
+                || !active
+                || attempt >= LEVEL_GUARD_ATTEMPTS
+                || (recon_rms <= LEVEL_GUARD_HIGH * input_rms
+                    && recon_rms >= LEVEL_GUARD_LOW * input_rms);
+            if level_holds {
+                break (
+                    gain_symbols,
+                    gains,
+                    gains_q16_arr,
+                    quantized,
+                    seed,
+                    ltp_after,
+                    lpc_after,
+                );
+            }
+            attempt += 1;
+            match attempt {
+                1 => rate.lambda_pulses *= 0.25,
+                2 => rate.lambda_pulses = 0.0,
+                _ => {}
+            }
         };
+        self.ltp_state = ltp_after;
+        self.lpc_state = lpc_after;
+        // The fresh-decoder packet writer will reproduce these exact
+        // gains; carry the last for the next packet's floor.
+        self.prev_log_gain = Some(gains.last_log_gain());
+        let ExcitationQuantized {
+            e_raw,
+            lsb_counts,
+            rate_level,
+            reconstructed: _,
+            e_q23,
+            rd_q23: _,
+        } = quantized;
 
         // The decoder's own synthesis of what was just quantised: its
         // output is the frame's reconstruction, and the quantiser's
@@ -1873,7 +1939,7 @@ impl SilkEncoderStereo {
             // ---- Mid-only decision (§4.2.7.2), per interval. ----
             let side_energy: f64 = ms.side.iter().map(|&v| (v as f64) * (v as f64)).sum();
             let side_rms = (side_energy / flen as f64).sqrt();
-            let code_side = side_rms > MID_ONLY_SIDE_RMS;
+            let code_side = side_worth_coding(side_rms, interval_rms(&ms.mid), self.mid.pulse_rms);
 
             // ---- Per-channel analysis. ----
             let mut mid_frame =
@@ -2530,8 +2596,12 @@ mod tests {
                 // The election lands at or just under the target; a
                 // flat local size response may leave the best attempt
                 // a hair over (the drift accounting repays it).
+                // The stream's first packet starts from an all-zero
+                // synthesis state and may spend more to reach the
+                // input level at once (the level guard).
+                let slack = if pkt_idx == 0 { target / 3 } else { 0 };
                 assert!(
-                    out.packet.len() <= target + target / 12 + 1,
+                    out.packet.len() <= target + target / 12 + 1 + slack,
                     "target {target}: packet {} far over the election",
                     out.packet.len()
                 );
@@ -2580,8 +2650,11 @@ mod tests {
         }
         // The coarsest quantization's floor for a 20 ms NB frame is
         // well under the natural-quality size but above 5 bytes.
-        for &s in &floor_sizes {
-            assert!((6..=30).contains(&s), "floor-raised size {s}");
+        // (The first packet builds the level up from an all-zero
+        // synthesis state and may take a few bytes more.)
+        for (k, &s) in floor_sizes.iter().enumerate() {
+            let max = if k == 0 { 40 } else { 30 };
+            assert!((6..=max).contains(&s), "floor-raised size {s}");
         }
     }
 
