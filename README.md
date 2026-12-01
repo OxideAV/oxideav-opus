@@ -106,7 +106,7 @@ and `opusinfo`:
   5 ms frames at 24 kb/s. 13 streams (two-channel speech on a starved
   LP layer, 10 ms packets) have a single 20 ms block at 2.1–2.9× the
   source around it. The pre-round encoder on a 480-stream sample of
-  this matrix: 5 streams above +2 dB (up to +7.6 dB), 92 more than
+  this matrix (weighted towards the cells that fail now): 5 streams above +2 dB (up to +7.6 dB), 92 more than
   3 dB below, 24 with a block above 2× (up to 4.9×).
 
 **Level, tool-free** (`tests/level_matrix.rs`): the decoded level
@@ -430,9 +430,12 @@ and pitch stability, voiced/unvoiced alternation, transient density,
 syllabic envelope modulation, stereo width and a held content-bandwidth
 estimate on a 10 ms block grid, a fixed logistic, smoothing and a
 two-threshold hysteresis with a 0.4 s dwell) classes each frame as
-speech or music; speech keeps the §2.1.1 ladder, music takes the MDCT
-layer from 12 kb/s up (no Hybrid rung: measured, Hybrid never beats
-CELT-only on music), the content bandwidth caps the coded bandwidth
+speech or music; one-channel speech keeps the §2.1.1 ladder, while
+music, two-channel material and a signal not yet classified take the
+MDCT layer at every rate under the Audio profile (no Hybrid rung:
+measured, Hybrid never beats CELT-only on music; the Voip profile,
+in-band FEC and DTX keep the LP-layer ladder), the content bandwidth
+caps the coded bandwidth
 (raises immediate, everything else rate-limited to one signal-driven
 change per 1.5 s), and a
 configuration change is carried out as a **§4.5.3 Figure 18
@@ -462,10 +465,11 @@ adaptive election against the bitrate-only ladder: music 12 kb/s
 11.4 → 9.0 dB, 16 kb/s 9.6 → 8.9, 24 kb/s 7.6 → 5.7 (steady state
 6.9 → 4.4); stereo music 24 kb/s 10.3 → 7.8, 36 kb/s 8.3 → 5.8; tones
 16 kb/s 15.6 → 9.8 (steady 6.7), 24 kb/s 14.9 → 9.0 (steady 5.7);
-speech over music 24 kb/s 5.7 → 5.3; speech streams are identical to
-the ladder (zero switches); steady clips switch exactly once, at the
-class decision (~0.8–1.5 s in); alternating 3 s speech/music segments
-track every boundary. Black-box `opusdec` and `ffmpeg` decode every adaptive
+speech over music 24 kb/s 5.7 → 5.3 (figures of the round that
+introduced the analyser; since then a stream opens on the MDCT layer,
+so a music stream no longer switches at the class decision and a
+one-channel speech stream switches once, to the ladder, ~0.8–1.5 s
+in); alternating 3 s speech/music segments track every boundary. Black-box `opusdec` and `ffmpeg` decode every adaptive
 capture (mono, stereo, alternating, silence) without diagnostics,
 `opusdec` agreeing with our decode at 52–62 dB. The same batteries
 found and fixed three rate-control defects on the way: the SILK rate
