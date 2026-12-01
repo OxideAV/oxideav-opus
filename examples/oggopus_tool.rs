@@ -8,7 +8,17 @@
 //! oggopus_tool encode  <in.pcm> <out.opus> --rate HZ --channels N
 //!                      [--bitrate BPS] [--format s16|f32] [-o key=value]...
 //! oggopus_tool compare <reference.s16> <test.s16> --channels N [--rate HZ]
+//! oggopus_tool gen     <speech|music|transients|noise|quiet> <out.s16>
+//!                      --channels N [--seconds S]
+//! oggopus_tool measure <source.s16> <decoded.s16> --channels N
+//! oggopus_tool info    <in.opus>
 //! ```
+//!
+//! `gen` writes one of the synthetic 48 kHz test signals, `measure`
+//! grades a 48 kHz decode against its source with the objective
+//! measures of `tests/support/quality_metrics.rs` (their definitions
+//! and limits are documented there), `info` prints the audio payload
+//! size and bitrate of an Ogg Opus file whoever wrote it.
 //!
 //! The Ogg page layer here is deliberately minimal and lives only in
 //! this example: the crate itself has no container. Page checksum
@@ -29,6 +39,10 @@ use oxideav_opus::{FrameCountCode, Mode};
 
 #[path = "../tests/support/quality_measure.rs"]
 mod quality_measure;
+#[path = "../tests/support/quality_metrics.rs"]
+mod quality_metrics;
+#[path = "../tests/support/test_signals.rs"]
+mod test_signals;
 
 type Res<T> = Result<T, String>;
 
@@ -564,13 +578,102 @@ fn cmd_compare(raw: &[String]) -> Res<()> {
     Ok(())
 }
 
+// ───────────────────────── gen / measure / info ──────────────────────
+
+fn cmd_gen(raw: &[String]) -> Res<()> {
+    let args = Args::parse(raw, &["--channels", "--seconds"])?;
+    let [name, output] = args.positional.as_slice() else {
+        return Err("gen <signal> <out.s16>".into());
+    };
+    let ch: usize = args.num("--channels", 1)?;
+    let seconds: f64 = args.num("--seconds", 10.0)?;
+    let x = test_signals::by_name(name, seconds, ch)
+        .ok_or_else(|| format!("unknown signal '{name}' (one of {:?})", test_signals::NAMES))?;
+    let pcm: Vec<i16> = x
+        .iter()
+        .map(|&v| (v * 32_768.0).round().clamp(-32_768.0, 32_767.0) as i16)
+        .collect();
+    write_s16(output, &pcm)
+}
+
+fn cmd_measure(raw: &[String]) -> Res<()> {
+    let args = Args::parse(raw, &["--channels"])?;
+    let [source, decoded] = args.positional.as_slice() else {
+        return Err("measure <source.s16> <decoded.s16>".into());
+    };
+    let ch: usize = args.num("--channels", 1)?;
+    let unit = |x: Vec<i16>| -> Vec<f64> { x.iter().map(|&v| f64::from(v) / 32_768.0).collect() };
+    let m = quality_metrics::measure(&unit(read_s16(source)?), &unit(read_s16(decoded)?), ch);
+    println!(
+        "delay={} level_db={:.2} segsnr={:.2} lsd={:.3} nmr={:.2} preecho={:.2} ild_err={:.3} icc_err={:.4}",
+        m.delay,
+        m.level_db,
+        m.seg_snr_db,
+        m.lsd_db,
+        m.nmr_db,
+        m.pre_echo_db,
+        m.ild_err_db,
+        m.icc_err
+    );
+    Ok(())
+}
+
+fn cmd_info(raw: &[String]) -> Res<()> {
+    let [input] = raw else {
+        return Err("info <in.opus>".into());
+    };
+    let data = std::fs::read(input).map_err(|e| format!("{input}: {e}"))?;
+    let ogg = read_ogg(&data)?;
+    if ogg.packets.len() < 2 {
+        return Err("no Opus headers".into());
+    }
+    let head = OpusHead::parse(&ogg.packets[0]).map_err(|e| format!("OpusHead: {e}"))?;
+    let audio = &ogg.packets[2..];
+    let bytes: usize = audio.iter().map(Vec::len).sum();
+    let mut samples = 0u64;
+    let mut modes = [0usize; 3];
+    let (mut min, mut max) = (usize::MAX, 0usize);
+    for p in audio {
+        if let Ok(parsed) = OpusPacket::parse(p) {
+            samples +=
+                u64::from(parsed.toc.frame_size_tenths_ms) * parsed.frame_count() as u64 * 48 / 10;
+            modes[match parsed.toc.mode {
+                Mode::SilkOnly => 0,
+                Mode::Hybrid => 1,
+                Mode::CeltOnly => 2,
+            }] += 1;
+        }
+        min = min.min(p.len());
+        max = max.max(p.len());
+    }
+    let seconds = samples as f64 / 48_000.0;
+    println!(
+        "channels={} packets={} bytes={bytes} seconds={seconds:.3} kbps={:.2} min={min} max={max} \
+         modes_silk_hybrid_celt={modes:?}",
+        head.channel_count,
+        audio.len(),
+        if seconds > 0.0 {
+            bytes as f64 * 8.0 / seconds / 1000.0
+        } else {
+            0.0
+        }
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("decode") => cmd_decode(&args[1..]),
         Some("encode") => cmd_encode(&args[1..]),
         Some("compare") => cmd_compare(&args[1..]),
-        _ => Err("usage: oggopus_tool decode|encode|compare … (see the file header)".into()),
+        Some("gen") => cmd_gen(&args[1..]),
+        Some("measure") => cmd_measure(&args[1..]),
+        Some("info") => cmd_info(&args[1..]),
+        _ => Err(
+            "usage: oggopus_tool decode|encode|compare|gen|measure|info … (see the file header)"
+                .into(),
+        ),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

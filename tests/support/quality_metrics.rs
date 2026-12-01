@@ -204,8 +204,8 @@ pub fn measure(source: &[f64], decoded: &[f64], channels: usize) -> Metrics {
     let mut at = 0usize;
     while at + FRAME <= n {
         let mut frame_src_e = 0.0;
-        for c in 0..channels {
-            frame_src_e += energy(&src[c][at..at + FRAME]);
+        for channel in &src {
+            frame_src_e += energy(&channel[at..at + FRAME]);
         }
         let active = frame_src_e / (FRAME * channels) as f64 > active_floor;
         if active {
