@@ -18,79 +18,122 @@ vectors are not staged).
 
 ### Measured against black boxes
 
-Method (`examples/oggopus_tool.rs` plus shell drivers; nothing here
+Method (`examples/oggopus_tool.rs` plus scratch drivers; nothing here
 runs in CI — what it found is pinned by tool-free tests): six-second
-synthetic clips (speech-like, music-like, noise, a sweep with clicks,
-speech / music alternation, speech with digital-silence gaps) and
-clips of 1 to 23 456 samples, 1 to 8 channels. Decodes are compared at
-48 kHz with the RFC 6716 §6.1 quality figure (`Q ≥ 0` passes) plus a
-40 dB waveform-SNR floor, and by the final range value of every packet
-where a tool reports it.
+synthetic clips (speech-like, music-like, pink-like noise, a pure sine
+sweep 200 Hz → 8 kHz at −12 dBFS, speech / music alternation, and a
+low-level clip — digital silence, then speech 46 dB down over a
+−78 dBFS floor) plus clips of 0 to 23 456 samples, 1 to 8 channels.
+Decodes are compared at 48 kHz with the RFC 6716 §6.1 quality figure
+(`Q ≥ 0` passes) plus a 40 dB waveform-SNR floor, and by the final
+range value of every packet where a tool reports it. Reference
+decodes: `opusdec --no-dither`, and `ffmpeg -c:a libopus` for mapping
+family 255. The drivers are not kept, so the matrices were rebuilt
+this round — larger and harsher than the previous ones (1 170 and
+1 470 streams), whose counts are quoted for reference only.
 
-**Their streams, our decoder** — 1 170 streams (391 394 packets: 362 190
-code 0, 3 300 code 1, 860 code 2, 9 384 code 3, 762 with padding;
-55 973 SILK, 53 491 Hybrid, 266 270 CELT; 3 192 empty frames) written by
-`opusenc` and by `ffmpeg`'s two Opus encoders: 6–510 kb/s, 2.5–120 ms
-packets, VBR / constrained VBR / hard CBR, speech / music tuning,
-complexity 0–10, voip / audio / low-delay, forced bandwidths, in-band
-FEC, DTX, input rates 8–48 kHz, mixed content, mapping families 1 and
-255 up to 8 channels. Reference decode: `opusdec`.
+**Their streams, our decoder** — 1 538 streams (624 026 packets:
+570 914 code 0, 9 126 code 1, 1 261 code 2, 20 643 code 3, 3 082 with
+padding; 85 468 SILK, 66 650 Hybrid, 449 826 CELT; 3 688 empty frames)
+written by `opusenc` (868), `ffmpeg -c:a libopus` (574) and `ffmpeg
+-c:a opus` (96): 6–510 kb/s, 2.5–120 ms packets, VBR / constrained VBR
+/ hard CBR, speech / music tuning, complexity 0–10, voip / audio /
+low-delay, cut-off 4–20 kHz, in-band FEC, DTX, input rates 8–48 kHz,
+mapping families 1 and 255 up to 8 channels.
 
-| | before this round | now |
+| | previous matrix (1 170) | this matrix (1 538) |
 | --- | --- | --- |
-| every packet decodes, final range equal on every packet | 1 170 / 1 170 | 1 170 / 1 170 |
-| decode matches the reference (Q ≥ 0, SNR ≥ 40 dB) | 1 136 | **1 151** |
-| reduced-rate decodes (8 / 12 / 16 / 24 kHz), Q ≥ 0 | 1 251 / 1 284 (not yet separated from the measure's own failures) | 1 271 / 1 275 |
+| every packet decodes without error | 1 170 / 1 170 | 1 538 / 1 538 |
+| final range equal on every packet | 1 170 / 1 170 | 868 / 868 streams of the encoder that writes a range file (359 296 packets; multistream values combined by exclusive-or) |
+| decode matches the reference (Q ≥ 0, SNR ≥ 40 dB) | 1 151 | **1 439** |
+| reduced-rate decodes (8 / 12 / 16 / 24 kHz), Q ≥ 0 | 1 271 / 1 275 | 1 362 / 1 420 |
 
-All 19 remaining mismatches are inside concealed audio, which no
-specification pins: CELT-only concealment (12 streams — DTX gaps at
-32–64 kb/s and the empty final packet one encoder writes), the Hybrid
-CELT layer of one-byte DTX slots in 60 ms packets (4, plus 2
-six-channel 60 ms family-255 streams not examined further), and one
-Hybrid → CELT switch without redundancy. What changed: frames of one
-byte are concealed, not decoded (they were a burst of garbage,
-4–10 dB SNR), and SILK / Hybrid concealment is the RFC listing's
-procedure — bit-identical to the listing's decoder for SILK
-(`tests/dtx_reference_stream.rs`). Seven DTX streams pass against the
-listing's decoder and not against `opusdec`: the two disagree with each
-other there (the tool's comfort noise is not the RFC's). Family 255
-output follows the mapping table's order (RFC 7845 §5.1.1.3); one tool
-permutes it. The four reduced-rate misses are 80–100 ms stereo packets
-of the clipping sweep at 8 / 12 kHz (29 more decodes are excluded
-because the tool's own reduced-rate decode fails the measure on them
-too, and 24 family-255 ones because the driver did not undo the tool's
-channel permutation at reduced rates).
+The decoder did not change this round beyond bit-identical speed work:
+the pre-round build, run on 396 of these streams (every mismatching
+one among them), gives the same outcome and the same SNR to 0.01 dB on
+each. The 99 mismatches at 48 kHz:
 
-**Our streams, their decoders** — 1 470 streams from the registry
-encoder (every mode × bandwidth × packet duration, 6–510 kb/s, CBR /
-constrained VBR, applications, complexity 0–10, DTX, FEC, input rates,
-float input, 1-sample to 6 s inputs) through `opusdec`, `ffmpeg -c:a
-libopus`, `ffmpeg -c:a opus` and `opusinfo`:
+* 78 are concealed audio, which no specification pins — 56 streams of
+  `ffmpeg -c:a opus`, which writes empty frames (one at the end of
+  every stream, dozens across pauses; the new full-level noise and
+  sweep clips make the single concealed frame cost more than 40 dB),
+  and 22 `libopus` DTX streams, 20 of them the low-level clip, where
+  the comfort noise *is* most of the signal (their Q stays positive;
+  only the SNR floor fails);
+* 6 are 80 / 100 ms `libopus` packets that change mode inside the
+  packet without redundancy;
+* **15 are a real disagreement with the reference decoder**: 13
+  `opusenc` encodes of the pure sweep at 12–16 kb/s on the MDCT layer
+  and 2 at 6 kb/s on the LP layer. On the sweep the difference sits in
+  one 0.2 s stretch (27 dB SNR there, 100+ dB everywhere else), and
+  `ffmpeg -c:a opus` — an independent decoder — agrees with this crate
+  there to within one LSB (105 dB) and disagrees with the reference the
+  same way. Not resolved: nothing staged under `docs/` describes a
+  decoder behaviour beyond RFC 6716 + RFC 8251 that would explain it.
 
-* every packet accepted without error or warning by `opusdec`,
-  `libopus` and `opusinfo`; final range equal to ours on every packet
-  of every stream;
-* decoded length equal to the source length to the sample on all 1 466
-  non-empty streams with the first two decoders (the third trims 24
-  samples off sub-10 ms narrowband streams and warns about its own
-  last timestamp on narrowband streams — it does both on `opusenc`
-  files too);
-* decode equal to ours (Q ≥ 0, SNR ≥ 40 dB) on **1 442 / 1 470**. The
-  rest: 9 streams whose only difference is concealment (redundancy
-  switched off, DTX), 6 that are too loud (below), 11 that are the
-  harness or the third decoder (four empty sources, seven of its
-  length quirk), 2 where only the third decoder differs.
+The reduced-rate misses are those same streams plus 10 sweep decodes
+whose 8–24 kHz output folds the sweep's upper end differently from the
+measure's own down-sampling.
 
-Checking the decode against the **source** as well exposed an encoder
-defect the decoder-to-decoder comparison cannot see: SILK / Hybrid on a
-steady tone at low rate decoded 13–19 dB too loud. Fixed for 20 ms and
-longer packets (within 1 dB); **10 ms SILK / Hybrid packets at
-12–24 kb/s are still 5–8 dB hot on a sine sweep** (the 6 streams above;
-`tests/tonal_stability.rs`).
+**Our streams, their decoders** — 1 840 streams from the registry
+encoder (every mode × bandwidth × packet duration at three rates,
+automatic mode at 6–510 kb/s under VBR / hard CBR / constrained VBR,
+applications × complexity 0–10, DTX, FEC, input rates 8–24 kHz, float
+input, 0-sample to 6 s inputs, signal-adaptive / redundancy / tapset
+switches) through `opusdec`, `ffmpeg -c:a libopus`, `ffmpeg -c:a opus`
+and `opusinfo`:
 
-Not measured this round: decode under simulated packet loss against a
-tool (the tool's loss pattern is random), and encoder quality against
-a black-box encoder beyond the table further down.
+* every one of the 1 832 non-empty streams is accepted without error
+  or warning by `opusdec`, `libopus` and `opusinfo`, and decodes to the
+  source length to the sample with both reference decoders (the third
+  decoder warns about its own last timestamp on 106 narrowband
+  streams, as it does on `opusenc` files);
+* the reference decodes equal ours (Q ≥ 0, SNR ≥ 40 dB; byte-identical
+  on the LP layer) on **1 707 / 1 840** (previous matrix: 1 442 /
+  1 470). The 133 others: 75 DTX streams and 4 with redundancy
+  switched off (concealment and unprotected switches, as above — 60 of
+  the DTX ones are the low-level clip), 45 low-rate MDCT-layer streams
+  of the sweep and of two-channel material at 6–10 kb/s (the decoder
+  disagreement above; 40 of them are streams this round moved from
+  the LP layer to the MDCT layer, and the independent decoder agrees
+  with this crate on them to one LSB), 8 empty sources (one tool
+  refuses a file with no audio) and one 10 ms FEC stream;
+* **level against the source** (1 580 streams of at least 0.2 s at
+  48 kHz): none decodes more than 1.3 dB above its input — the
+  previous matrix had 6 streams 5–8 dB hot. 27 are more than 3 dB
+  below: 19 narrow-band codings of the wide-band noise clip (the
+  energy above the coded band) and 8 of the sweep at 6–8 kb/s or in
+  5 ms frames at 24 kb/s. 13 streams (two-channel speech on a starved
+  LP layer, 10 ms packets) have a single 20 ms block at 2.1–2.9× the
+  source around it. The pre-round encoder on a 480-stream sample of
+  this matrix: 5 streams above +2 dB (up to +7.6 dB), 92 more than
+  3 dB below, 24 with a block above 2× (up to 4.9×).
+
+**Level, tool-free** (`tests/level_matrix.rs`): the decoded level
+against the source for every packet duration × mode × bandwidth ×
+mono / stereo on a 440 Hz tone, a sweep, band-limited noise and a
+speech-like signal — 704 cells. Tolerance: −3 / +2 dB for tones,
+−4 / +2 dB for noise and speech, no 40 ms block above 1.6× / 1.8× the
+source around it. Two starved corners keep the upper bound and may
+fall further below it (10 ms LP-layer packets under 17 kb/s and LP
+under 4.5 kb/s per channel: −4.5 dB; 2.5 ms MDCT packets under 12
+bytes per channel on the speech-like signal: −8 dB). Before the fix
+7 of the 12 cells of the old tonal test's 10 ms rows sat between +3.5
+and +8.3 dB with single blocks at 9–12× the source; all of them now
+pass the tolerance above.
+
+The defect behind those: the LP layer's pulse decisions are greedy
+and per sample, so everything inside the rate control's dead zone is
+left uncoded on every sample. On a steady tone those omissions are one
+coherent sinusoid at the resonance of the §5.2.3.3 shaping filter,
+where the quantiser's own error feedback does not see it grow. Each
+rate-controlled frame's reconstruction — the decoder's synthesis,
+which the encoder already runs — is now checked against the input
+level and requantised (smaller dead zone, then finer gains) until it
+holds.
+
+Not measured: decode under simulated packet loss against a tool (the
+tool's loss pattern is random).
 
 A top-level `OpusDecoder::decode_packet` packet → PCM orchestration is
 now in place: it parses the §3.1 TOC, splits the §3.2 frame packing
@@ -437,66 +480,122 @@ speech at 12–48 kb/s; the speech ladder follows the RFC's mode
 semantics (the LP layer for speech at WB and below, with its FEC / DTX
 / PLC behaviour) rather than that measure.
 
-**Quality versus bitrate against a black-box encoder.**
-`tests/quality_vs_blackbox.rs` encodes synthetic speech-like and
-music-like sources (6 s, mono and stereo) with the unified encoder
-(automatic mode, signal-adaptive election on, VBR) and with the
-black-box `opusenc` binary at the same target (hard CBR, default
-complexity, the matching `--speech` / `--music` hint); both streams are
-decoded by this crate's decoder and graded against the source with the
-crate's bark log-spectral distance (LSD, dB, lower is better) over the
-whole clip and over its second half (the steady state, past the
-start-up class decision), plus segmental SNR. Every own packet is also
-held to the final-range check.
+**Quality against the source, next to a black-box encoder.** Five
+10 s synthetic signals (`oggopus_tool gen`: speech-like with pauses —
+two voices at different positions in stereo; music-like — bass, two
+chord lines, a lead and percussion, each at its own pan position;
+castanet-like clicks on a quiet tone; pink-like noise, partly
+decorrelated in stereo; and the low-level clip) × mono / stereo × 8,
+12, 16, 24, 32, 48, 64, 96, 128 kb/s = 90 streams per encoder. Both
+this encoder (registry defaults) and `opusenc` (defaults) run in hard
+CBR so the rates are equal; both are decoded by `opusdec` and measured
+against the **source** by `oggopus_tool measure`
+(`tests/support/quality_metrics.rs`):
 
-| source | target kb/s | own packets SILK/Hybrid/CELT | own kb/s | own LSD | own LSD 2nd half | own segSNR | black-box kb/s | black-box LSD | black-box LSD 2nd half | black-box segSNR | LSD gap | 2nd-half gap |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| speech mono | 8 | 300/0/0 | 7.8 | 5.20 | 5.61 | 11.3 | 8.0 | 6.21 | 6.31 | 11.8 | -1.02 | -0.70 |
-| speech mono | 12 | 300/0/0 | 11.4 | 4.39 | 4.65 | 13.6 | 12.0 | 6.52 | 6.60 | 13.5 | -2.13 | -1.95 |
-| speech mono | 16 | 300/0/0 | 14.9 | 4.16 | 4.29 | 15.8 | 16.1 | 6.16 | 6.10 | 13.5 | -2.00 | -1.80 |
-| speech mono | 24 | 0/300/0 | 24.1 | 3.75 | 3.82 | 16.6 | 24.1 | 5.51 | 5.34 | 14.8 | -1.75 | -1.53 |
-| speech mono | 32 | 0/300/0 | 32.1 | 3.26 | 3.20 | 18.4 | 32.1 | 5.19 | 5.02 | 15.5 | -1.94 | -1.82 |
-| speech mono | 48 | 0/0/300 | 43.6 | 1.16 | 1.12 | 28.1 | 48.2 | 4.93 | 4.56 | 16.0 | -3.77 | -3.44 |
-| speech mono | 64 | 0/0/300 | 58.1 | 1.08 | 1.00 | 31.1 | 64.2 | 4.58 | 4.24 | 16.2 | -3.50 | -3.24 |
-| speech stereo | 16 | 300/0/0 | 15.0 | 3.61 | 3.99 | 18.6 | 16.1 | 5.27 | 5.36 | 14.4 | -1.66 | -1.37 |
-| speech stereo | 24 | 300/0/0 | 22.2 | 3.66 | 3.81 | 15.4 | 24.1 | 4.81 | 4.88 | 15.9 | -1.15 | -1.07 |
-| speech stereo | 32 | 300/0/0 | 29.3 | 3.46 | 3.57 | 17.3 | 32.1 | 4.51 | 4.57 | 16.7 | -1.06 | -1.00 |
-| speech stereo | 48 | 76/224/0 | 45.3 | 2.98 | 2.98 | 17.5 | 48.2 | 4.32 | 4.33 | 17.2 | -1.34 | -1.34 |
-| speech stereo | 64 | 76/224/0 | 57.4 | 2.85 | 2.91 | 17.8 | 64.2 | 4.25 | 4.25 | 17.3 | -1.40 | -1.34 |
-| music mono | 16 | 76/0/224 | 16.1 | 6.88 | 5.11 | 12.0 | 16.1 | 6.85 | 6.60 | 13.0 | +0.03 | -1.50 |
-| music mono | 24 | 0/76/224 | 24.1 | 5.31 | 4.43 | 14.6 | 24.1 | 4.42 | 3.88 | 15.1 | +0.90 | +0.55 |
-| music mono | 32 | 0/0/300 | 32.1 | 3.22 | 2.87 | 19.0 | 32.1 | 3.40 | 2.77 | 17.2 | -0.18 | +0.09 |
-| music mono | 48 | 0/0/300 | 48.2 | 2.35 | 1.70 | 21.9 | 48.2 | 2.71 | 1.92 | 20.2 | -0.37 | -0.22 |
-| music mono | 64 | 0/0/300 | 64.2 | 2.06 | 1.24 | 24.5 | 64.2 | 2.38 | 1.44 | 22.8 | -0.33 | -0.20 |
-| music mono | 96 | 0/0/300 | 96.3 | 1.65 | 0.85 | 27.8 | 96.3 | 1.96 | 1.00 | 26.7 | -0.30 | -0.15 |
-| music mono | 128 | 0/0/300 | 128.4 | 1.22 | 0.61 | 30.6 | 128.4 | 1.30 | 0.80 | 28.8 | -0.08 | -0.19 |
-| music stereo | 24 | 76/0/224 | 24.1 | 7.10 | 5.71 | 8.5 | 24.1 | 4.88 | 4.73 | 10.0 | +2.22 | +0.99 |
-| music stereo | 32 | 0/76/224 | 32.1 | 5.56 | 5.03 | 10.4 | 32.1 | 4.37 | 4.18 | 12.8 | +1.19 | +0.85 |
-| music stereo | 48 | 0/0/300 | 48.2 | 3.63 | 3.57 | 16.4 | 48.2 | 3.43 | 3.40 | 15.5 | +0.21 | +0.17 |
-| music stereo | 64 | 0/0/300 | 64.2 | 2.45 | 2.44 | 18.1 | 64.2 | 2.58 | 2.70 | 17.1 | -0.14 | -0.26 |
-| music stereo | 96 | 0/0/300 | 96.3 | 1.60 | 1.67 | 20.8 | 96.3 | 1.81 | 1.98 | 20.4 | -0.21 | -0.31 |
-| music stereo | 128 | 0/0/300 | 128.4 | 1.21 | 1.29 | 23.5 | 128.4 | 1.32 | 1.49 | 23.0 | -0.11 | -0.20 |
+* **segmental SNR** (dB, higher is better) — mean per-20 ms waveform
+  SNR, clamped to −10…60 dB. Only meaningful where the coder matches
+  the waveform: noise-filled or folded bands and a noise-excited
+  predictor score near 0 dB however they sound;
+* **log-spectral distortion** (dB, lower is better) — RMS difference
+  of the log energies in 24 critical-band-spaced bands. Blind to phase
+  and to noise that keeps the band energy;
+* **noise-to-mask** (dB, lower is better) — the error spectrum per
+  band against a crude threshold (source band energy spread one band
+  each way at −10 dB, less 14 dB). No tonality model; over-penalises
+  parametric bands like the segmental SNR does;
+* **pre-echo** (dB, lower is better) — error energy in the 8 ms before
+  each source onset relative to the source energy in the 8 ms after
+  it. Defined on the three signals with onsets;
+* **level** (dB) and, for stereo, the **image error** (mean absolute
+  difference of the inter-channel level difference and of the
+  inter-channel correlation, broadband).
 
-Reading it honestly: the measure is a spectral-match proxy, not a
-listening test — the black-box encoder is perceptually tuned and a
-lower LSD here is not a claim of better sound (its speech rows trade
-waveform match for other things this metric does not see). What the
-table does establish is rate discipline (realized rate within 10 % of
-target on every row), and where this encoder is *behind* on its own
-metric: **stereo music at 24–32 kb/s** (+2.2 / +1.2 dB whole clip,
-+1.0 / +0.85 dB steady state) and mono music at 24 kb/s (+0.9 / +0.55),
-part of which is the first ~1.5 s spent on the LP / Hybrid layer before
-the analyser's music decision moves the stream to the MDCT layer. The
-steady-state gap is bounded by the test at 1.5 dB.
+None of them is a listening test: the black-box encoder is perceptually
+tuned and a better figure here is not a claim of better sound. Each
+cell is the mean over the ten streams at that rate: before this round
+→ **now** (black-box encoder).
 
-The worst rows drove one change this round: the MDCT layer's automatic
-audio bandwidth now follows the stream's total rate (full band from
-22 kb/s, wideband below 18 kb/s, narrowband only below 9 kb/s) instead
-of a per-channel-discounted ladder that kept 32 kb/s stereo at
-wideband. Measured before → after on the same table: stereo music
-32 kb/s 7.86 → 5.56 dB (gap +3.49 → +1.19), 48 kb/s 4.09 → 3.63,
-24 kb/s 7.58 → 7.10; mono music 32 kb/s 3.92 → 3.22 (gap +0.52 →
-−0.18); no row regressed.
+| kb/s | level | segmental SNR | log-spectral distortion | noise-to-mask | pre-echo |
+| --- | --- | --- | --- | --- | --- |
+| 8 | −3.8 → **−0.3** (−2.2) | 1.6 → **4.4** (6.1) | 15.5 → **9.7** (13.6) | 14.0 → **14.4** (12.8) | −18.3 → **−20.1** (−22.7) |
+| 12 | −2.7 → **−0.2** (−1.1) | 5.7 → **8.1** (7.4) | 12.0 → **5.6** (8.5) | 12.4 → **12.3** (12.2) | −24.7 → **−22.4** (−20.9) |
+| 16 | −1.8 → **−0.1** (−0.7) | 6.8 → **9.7** (8.0) | 11.1 → **4.1** (5.0) | 11.4 → **11.5** (11.9) | −25.2 → **−22.9** (−21.0) |
+| 24 | −0.6 → **−0.1** (−0.4) | 9.3 → **12.2** (11.4) | 5.2 → **3.4** (4.2) | 10.5 → **9.8** (10.8) | −25.5 → **−23.6** (−21.5) |
+| 32 | −0.4 → **−0.0** (−0.4) | 13.0 → **15.5** (12.8) | 3.7 → **2.7** (3.9) | 8.4 → **7.7** (9.5) | −25.2 → **−24.8** (−23.0) |
+| 48 | 0.0 → **0.0** (−0.4) | 17.5 → **17.5** (14.0) | 2.4 → **2.4** (3.5) | 5.1 → **5.1** (7.6) | −27.2 → **−27.2** (−24.6) |
+| 64 | 0.0 → **0.0** (−0.1) | 19.0 → **19.0** (15.3) | 2.2 → **2.2** (3.1) | 3.6 → **3.6** (5.8) | −30.0 → **−30.0** (−25.4) |
+| 96 | 0.0 → **0.0** (−0.1) | 21.4 → **21.4** (16.8) | 2.0 → **2.0** (2.8) | 1.0 → **1.0** (3.5) | −34.2 → **−34.2** (−28.4) |
+| 128 | 0.0 → **0.0** (−0.1) | 23.2 → **23.2** (17.7) | 1.9 → **1.9** (2.7) | −1.0 → **−1.0** (1.8) | −36.3 → **−36.3** (−29.7) |
+
+Stereo image error over the 45 stereo streams: level difference 0.68
+→ 0.41 dB (black-box 1.19), correlation 0.052 → 0.046 (0.063). Hard
+CBR itself: 35 of the 90 streams had packets above the configured size
+before (up to 126 bytes against 60); none now.
+
+What moved the rows up to 32 kb/s, in the order the measures ranked
+the defects:
+
+1. **Mode.** At 12 / 16 kb/s stereo music sat on the LP layer:
+   log-spectral distortion 14.8 / 12.7 dB, level −5.0 / −3.4 dB,
+   segmental SNR 0.2 / 2.5 dB; on the MDCT layer 4.9 / 3.6 dB,
+   +0.1 dB, 8.9 / 12.6 dB. Two-channel speech at 12–32 kb/s:
+   11.3–4.0 dB → 4.2–2.9 dB of log-spectral distortion and
+   2.5–9.3 → 8.3–17.5 dB of segmental SNR. Under the Audio profile
+   music, two-channel material and a not-yet-classified signal now
+   take the MDCT layer at every rate; one-channel speech keeps the LP
+   layer (there the noise-to-mask figure favours it by 1.3–2.1 dB at
+   12–16 kb/s, and it is the layer that carries FEC and comfort
+   noise), as do the Voip profile, in-band FEC, DTX and a switched-off
+   analyser.
+2. **Bandwidth of the MDCT layer.** Each step up costs 0–0.5 dB of
+   segmental SNR and wins 1–10 dB of log-spectral distortion (speech
+   at 12 kb/s: 4.7 dB wideband, 3.4 super-wideband, 2.7 full band;
+   noise at 16 kb/s: 16.1 / 5.7 / 1.6), so the ladder is wideband
+   below 10 kb/s, super-wideband below 16 kb/s, full band above;
+   narrowband never paid.
+3. **LP-layer level** (the defect above) and the stereo mid-only
+   decision.
+
+Where this encoder is behind the black-box one on these measures:
+segmental SNR and noise-to-mask at 8 kb/s (the LP layer on one-channel
+speech and clicks: 7.4–9.1 dB against 11.6–16.3 dB of segmental SNR),
+noise-to-mask on stereo music at 12–16 kb/s (11.4 / 10.3 dB against
+9.4 / 7.8 dB), and pre-echo at 8 kb/s. Click and
+low-level material at 12–24 kb/s also lost 1–7 dB of pre-echo this
+round where it moved from the LP layer to short MDCT blocks without
+the bits to feed them (the mean of the pre-echo column at those
+rates).
+
+**VBR.** Delivered rate as a percentage of the target, mean (range)
+over the ten streams, and pre-echo on the click signal — before →
+now (black-box encoder, whose VBR targets quality, not rate):
+
+| kb/s | delivered before | delivered now | black-box | click pre-echo, dB |
+| --- | --- | --- | --- | --- |
+| 8 | 105 (93–137) | 100 (99–100) | 78 (63–99) | −17.9 → −20.0 (−23.8) |
+| 12 | 96 (88–100) | 99 (92–100) | 115 (63–168) | −26.7 → −23.6 (−24.8) |
+| 16 | 95 (84–100) | 99 (91–100) | 119 (77–165) | −28.0 → −25.1 (−26.3) |
+| 24 | 95 (73–100) | 100 (100–100) | 135 (78–188) | −26.9 → −26.2 (−30.1) |
+| 32 | 96 (79–100) | 100 (98–100) | 133 (79–185) | −25.2 → −28.3 (−32.6) |
+| 48 | 95 (78–100) | 100 (98–100) | 129 (79–187) | −27.9 → −34.7 (−37.5) |
+| 64 | 95 (78–100) | 100 (98–100) | 126 (79–187) | −33.2 → −38.4 (−40.9) |
+| 96 | 95 (78–100) | 100 (98–100) | 124 (79–186) | −38.4 → −43.2 (−47.2) |
+| 128 | 95 (78–100) | 100 (98–100) | 121 (75–181) | −41.3 → −46.2 (−50.4) |
+
+Unconstrained VBR used to forget what a pause left unspent after one
+packet (speech with pauses delivered 78–93 % of its target); it now
+banks up to two seconds of it and hands it back over about half a
+second, at most half a packet target per packet (DTX markers are not
+banked). An MDCT-layer packet holding an onset is granted half a
+packet target on top, repaid by the packets after it — the pre-echo
+column from 32 kb/s up, at an unchanged delivered rate; the black-box
+figures there are at 21–35 % more bits. `tests/rate_accuracy.rs` pins
+exact hard CBR, the VBR average and the constrained-VBR reservoir.
+
+`tests/quality_vs_blackbox.rs` (speech-like and music-like sources
+against `opusenc` at equal rate when the binary is present, graded by
+a bark log-spectral distance with a 1.5 dB steady-state gap bound)
+remains as a regression gate.
 
 ### Throughput
 
@@ -538,17 +637,52 @@ previous build):
 | 2 | 64 | CELT | 3.2 → 166 | 3.4 → 388 |
 | 2 | 128 | CELT | 3.1 → 153 | 3.1 → 323 |
 
-The SILK and Hybrid encode figures have since dropped by a fifth to a
-third (16 kb/s mono 21×, 32 kb/s Hybrid 23×, 32 kb/s stereo 13× on
-the same bench): every trial encode now also runs the decoder's own
-synthesis as its frame mirror. Decode is unchanged or faster.
+The following round then made the LP-layer encoder a third slower:
+every trial encode also runs the decoder's own synthesis as its frame
+mirror. That is recovered, and more. User CPU time of whole-clip
+encodes and decodes of the 10 s speech-like / music-like clips, forced
+mode, 48 kHz, best of three, as multiples of real time (three builds
+measured in turn on a shared machine — the ratios are the result, the
+absolute figures move by ±15 %):
 
-What is left: the SILK analysis side is the slowest path (stereo at
-32 kb/s encodes at 13× real time) — its full-rate exhaustive pitch-lag
-sweep is 27 % of SILK encode and the NLSF root search (grid bracketing
-with a `cos` per evaluation) another 15 %; the CELT encoder's pitch
-pre-filter search is 30 % of what remains there, and the encoder arms
-still allocate per frame.
+| mode | channels | kb/s | encode: two rounds ago → last round → **now** | decode now |
+| --- | --- | --- | --- | --- |
+| SILK | 1 | 16 | 30.7 → 18.6 → **49.2** | 1 625 |
+| SILK | 2 | 24 | 18.6 → 11.9 → **33.7** | 972 |
+| Hybrid | 1 | 32 | 28.7 → 19.7 → **53.6** | 684 |
+| Hybrid | 2 | 48 | 20.9 → 13.8 → **36.0** | 395 |
+| CELT | 1 | 64 | 236 → 231 → **267** | 700 |
+| CELT | 2 | 64 | 181 → 191 → **216** | 462 |
+| CELT | 2 | 128 | 165 → 128 → **154** | 352 |
+
+What did it, all with **byte-identical output** (91 streams — every
+mode, 8–128 kb/s, 10 / 20 / 60 ms, CBR, FEC, DTX, complexity 9 —
+compared against the build before each step):
+
+* the rate election runs up to six full trial encodes of a packet,
+  and each one repeated the LPC analysis, the NLSF conversion and
+  quantisation, the pitch search and the LTP codebook search, none of
+  which depends on the quantisation-rate knob beyond one switch. That
+  half of the frame analysis is memoised by content and shared by the
+  clones the election works on (17.6 → 34×);
+* the LTP loop-gain bound introduced with the frame mirror evaluated
+  490 cosines and sines per codebook row per subframe; its frequency
+  grid is computed once, and the bound is skipped when it is not in
+  force (34 → 47×);
+* the pitch correlations of the MDCT pre-filter search, the LP pitch
+  analysis and the signal analyser advance four lags per pass — four
+  or eight independent accumulation chains instead of one or two, each
+  sum formed in the same sample order as before; the 48 kHz decimator
+  does the same over four output samples;
+* the cosines of the NLSF root-bracketing grid (5 130 / 8 208
+  evaluations a frame) are tabulated; the DFT copies its one-point
+  leaves instead of recursing into them.
+
+What is left: the LP layer's election still runs two to six complete
+quantisations of every packet, each ending in nine scratch range
+encodes of the excitation to pick its rate level — about a third of
+LP encode; the MDCT layer's PVQ pulse search is 14 % of its encode and
+the mixed-radix DFT 10 % of encode and 20 % of decode.
 
 Underneath sit the per-mode arms, each usable directly:
 

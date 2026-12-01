@@ -694,8 +694,10 @@ impl OpusEncoder {
     /// Speech on one channel follows §2.1.1's sweet spots — the LP
     /// layer through the WB speech band, Hybrid across the "28–40
     /// kbit/s FB speech" band, CELT above — with the Voip profile
-    /// holding the LP layer longer, and in-band FEC (an LP-layer
-    /// feature, §2.1.7) keeping that ladder whatever else is set.
+    /// holding the LP layer longer, and in-band FEC and DTX (LP-layer
+    /// features, §2.1.7 / §2.1.9: redundancy, comfort noise and a
+    /// concealment every decoder reproduces) keeping that ladder
+    /// whatever else is set.
     ///
     /// Everything else takes the MDCT layer at every rate (§2: "the
     /// MDCT layer should be used for music signals"). That covers
@@ -730,7 +732,7 @@ impl OpusEncoder {
         match (self.application, class) {
             (Application::RestrictedLowDelay, _) => (0, 0),
             (_, SignalClass::Music) => (0, 0),
-            _ if self.fec || !analysed => lp_speech,
+            _ if self.fec || self.dtx || !analysed => lp_speech,
             (Application::Voip, _) => lp_speech,
             (_, SignalClass::Unknown) => (0, 0),
             _ if self.channels == 2 => (0, 0),
