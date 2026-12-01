@@ -78,7 +78,12 @@ use crate::pcm_sample::PcmSample;
 use crate::signal_analysis::{SignalAnalyser, SignalClass, SignalVerdict};
 use crate::silk_encoder::{DtxState, SilkEncoderMono, SilkEncoderStereo};
 use crate::toc::{Bandwidth, FrameCountCode, Mode, OpusTocByte};
-use crate::vbr::VbrRateControl;
+use crate::vbr::{TransientPredetect, VbrRateControl};
+
+/// VBR: extra bits granted to an MDCT-layer packet holding an onset,
+/// as a fraction of the packet target (measured on the README's
+/// quality matrix — see `elect_packet_bytes`).
+const ONSET_BOOST_FRACTION: f64 = 0.5;
 
 /// §3.2.1 maximum Opus frame payload.
 const MAX_FRAME_BYTES: usize = 1275;
@@ -232,6 +237,8 @@ pub struct OpusEncoder {
     tapset_election: bool,
 
     rc: VbrRateControl,
+    /// Onset detector feeding the VBR election of the MDCT layer.
+    predetect: TransientPredetect,
     cur: Option<StreamConfig>,
     arm: Option<Arm>,
     /// The stream's carried CELT state while the active arm is
@@ -306,6 +313,7 @@ impl OpusEncoder {
             redundancy: true,
             tapset_election: false,
             rc: VbrRateControl::new(bitrate_bps, frame_tenths_ms, false)?,
+            predetect: TransientPredetect::new(channels),
             cur: None,
             arm: None,
             celt_carry: None,
@@ -451,6 +459,13 @@ impl OpusEncoder {
     /// to the exact per-packet byte target).
     pub fn set_vbr(&mut self, vbr: bool) {
         self.vbr = vbr;
+        match self.arm.as_mut() {
+            Some(Arm::SilkMono(a)) => a.enc.set_hard_ceiling(!vbr),
+            Some(Arm::SilkStereo(a)) => a.enc.set_hard_ceiling(!vbr),
+            Some(Arm::HybridMono(h)) => h.set_hard_ceiling(!vbr),
+            Some(Arm::HybridStereo(h)) => h.set_hard_ceiling(!vbr),
+            Some(Arm::Celt(_)) | None => {}
+        }
     }
 
     /// §2.1.8 constrained VBR (bit-reservoir discipline).
@@ -551,6 +566,7 @@ impl OpusEncoder {
             self.bitrate_bps
         };
         let class = verdict.map_or(SignalClass::Unknown, |v| v.class);
+        let analysed = verdict.is_some();
         // The content-bandwidth cap applies once the analyser has
         // decided a class AND its hold-down memory has heard a full
         // window of active input (sparse content — a fricative every
@@ -575,7 +591,10 @@ impl OpusEncoder {
             if celt_only_duration || self.application == Application::RestrictedLowDelay {
                 Mode::CeltOnly
             } else {
-                let (hybrid_at, celt_at) = Self::rate_ladder(self.application, class);
+                let (hybrid_at, celt_at) = self.rate_ladder(class, analysed);
+                // The MDCT-first rows compare the stream's total rate
+                // (they are not a per-channel budget question).
+                let eff = if celt_at == 0 { self.bitrate_bps } else { eff };
                 if eff < hybrid_at {
                     Mode::SilkOnly
                 } else if eff < celt_at {
@@ -635,19 +654,19 @@ impl OpusEncoder {
                 Some(bw) => bw,
                 None => {
                     // The MDCT layer's bandwidth follows the stream's
-                    // total rate, mono or stereo alike: measured on
-                    // the corpus of `tests/quality_vs_blackbox.rs`
-                    // (its forced-configuration probe), every source
-                    // gains from full band from about 22 kb/s (stereo
-                    // music at 32 kb/s: LSD 8.5 dB at WB → 5.2 dB at
-                    // FB for 0.3 dB of segmental SNR), narrowband only
-                    // pays below 9 kb/s, and the wideband / full-band
-                    // crossover of music sits at 18–20 kb/s.
-                    let ladder = if self.bitrate_bps < 9_000 {
-                        Bandwidth::Nb
-                    } else if self.bitrate_bps < 18_000 {
+                    // total rate, mono or stereo alike. Measured on
+                    // the README's quality matrix with the bandwidth
+                    // forced: each step up costs 0–0.5 dB of
+                    // segmental SNR and wins 1–10 dB of log-spectral
+                    // distance (speech 12 kb/s: 4.7 dB at WB, 3.4 at
+                    // SWB, 2.7 at FB; music 16 kb/s: 4.4 / 3.1 / 2.9;
+                    // noise 16 kb/s: 16.1 / 5.7 / 1.6), because the
+                    // bands above the cut cost little more than their
+                    // energy. Narrowband never pays (8 kb/s speech:
+                    // 9.3 dB at NB, 5.2 at WB, same segmental SNR).
+                    let ladder = if self.bitrate_bps < 10_000 {
                         Bandwidth::Wb
-                    } else if self.bitrate_bps < 22_000 {
+                    } else if self.bitrate_bps < 16_000 {
                         Bandwidth::Swb
                     } else {
                         Bandwidth::Fb
@@ -669,27 +688,53 @@ impl OpusEncoder {
         StreamConfig { mode, bandwidth }
     }
 
-    /// The (Hybrid-from, CELT-from) effective-rate thresholds per
-    /// application and signal class.
+    /// The (Hybrid-from, CELT-from) rate thresholds for the signal
+    /// class under the current knobs.
     ///
-    /// Speech (and an undecided signal) follows §2.1.1's sweet spots —
-    /// the LP layer through the WB speech band, Hybrid across the
-    /// "28–40 kbit/s FB speech" band, CELT above — with the Voip
-    /// profile holding the LP layer longer. Music takes the MDCT layer
-    /// from 12 kb/s up (§2: "the MDCT layer should be used for music
-    /// signals"): measured on the corpus of
-    /// `tests/signal_adaptive_election.rs`, CELT-only beats both the
-    /// SILK-only and the Hybrid arm on music, tones and speech-over-
-    /// music at every rate from 12 kb/s (e.g. 24 kb/s music: LSD 7.9 dB
-    /// Hybrid → 4.8 dB CELT; tones: 16.6 → 5.5 dB), and Hybrid never
-    /// beats CELT-only on music, so the music ladder has no Hybrid
-    /// rung.
-    fn rate_ladder(application: Application, class: SignalClass) -> (u32, u32) {
-        match (application, class) {
+    /// Speech on one channel follows §2.1.1's sweet spots — the LP
+    /// layer through the WB speech band, Hybrid across the "28–40
+    /// kbit/s FB speech" band, CELT above — with the Voip profile
+    /// holding the LP layer longer, and in-band FEC (an LP-layer
+    /// feature, §2.1.7) keeping that ladder whatever else is set.
+    ///
+    /// Everything else takes the MDCT layer at every rate (§2: "the
+    /// MDCT layer should be used for music signals"). That covers
+    /// music, and under the Audio profile also a signal the analyser
+    /// has not classified yet and two-channel speech from 12 kb/s.
+    /// Measured against the source on the README's quality matrix
+    /// (10 s clips, hard CBR, decoded by a black-box decoder):
+    ///
+    /// * music at 12 / 16 kb/s stereo: LSD 14.8 / 12.7 dB on the LP
+    ///   layer → 5.5 / 4.8 dB on the MDCT layer, level −5.0 / −3.4 dB →
+    ///   +0.1 dB, segmental SNR 0.2 / 2.5 → 9.6 / 13.2 dB; at 8 kb/s
+    ///   mono 12.9 → 5.4 dB;
+    /// * two-channel speech at 12 / 16 / 24 / 32 kb/s: LSD 11.3 / 10.1
+    ///   / 5.0 / 4.0 dB → 3.9 / 2.6 / 2.1 / 1.9 dB and segmental SNR
+    ///   2.5 / 5.7 / 8.1 / 9.3 → 8.2 / 12.0 / 15.3 / 17.5 dB, with the
+    ///   noise-to-mask figure within 0.5 dB either way;
+    /// * the 1.5 s an unclassified music stream used to spend on the LP
+    ///   layer at 12–24 kb/s was its worst stretch.
+    ///
+    /// With the analyser switched off the configuration follows the
+    /// knobs alone, on the speech ladder.
+    ///
+    /// One-channel speech keeps the LP layer: there the noise-to-mask
+    /// figure favours it by 1.3–2.1 dB at 12–16 kb/s while the
+    /// log-spectral distance favours the MDCT layer, and the LP layer
+    /// is what carries FEC and comfort noise.
+    fn rate_ladder(&self, class: SignalClass, analysed: bool) -> (u32, u32) {
+        let lp_speech = match self.application {
+            Application::Voip => (24_000, 48_000),
+            _ => (20_000, 32_000),
+        };
+        match (self.application, class) {
             (Application::RestrictedLowDelay, _) => (0, 0),
-            (_, SignalClass::Music) => (12_000, 12_000),
-            (Application::Voip, _) => (24_000, 48_000),
-            (Application::Audio, _) => (20_000, 32_000),
+            (_, SignalClass::Music) => (0, 0),
+            _ if self.fec || !analysed => lp_speech,
+            (Application::Voip, _) => lp_speech,
+            (_, SignalClass::Unknown) => (0, 0),
+            _ if self.channels == 2 => (0, 0),
+            _ => lp_speech,
         }
     }
 
@@ -752,9 +797,21 @@ impl OpusEncoder {
     }
 
     /// The elected total packet size (TOC included) for this frame.
-    fn elect_packet_bytes(&self) -> usize {
+    ///
+    /// Under VBR an MDCT-layer packet that holds an onset is granted
+    /// [`ONSET_BOOST_FRACTION`] of a packet target on top (the drift
+    /// control takes it back from the packets that follow): short
+    /// blocks split the frame's bits eight ways, and the block holding
+    /// the attack needs more than its share to keep the quantisation
+    /// noise that spreads ahead of it down.
+    fn elect_packet_bytes(&self, onset: bool, mode: Mode) -> usize {
         if self.vbr {
-            self.rc.elect_packet_bytes(0.0)
+            let bias = if onset && mode == Mode::CeltOnly {
+                ONSET_BOOST_FRACTION * self.rc.target_bits_per_packet()
+            } else {
+                0.0
+            };
+            self.rc.elect_packet_bytes(bias)
         } else {
             self.cbr_packet_bytes()
         }
@@ -813,6 +870,7 @@ impl OpusEncoder {
             return Err(Error::MalformedPacket);
         }
         let verdict = self.signal.as_mut().map(|a| a.analyse(pcm));
+        let onset = self.predetect.is_transient(pcm);
         // §2.1.9 "silence or background noise": with the analyser on,
         // the CELT-only arm's DTX gate is its activity floor (a
         // tracked noise floor plus margin); without it, digital
@@ -876,7 +934,7 @@ impl OpusEncoder {
         let switching = target != cur && !self.begin_r_pending;
         let plan_end = switching && self.redundancy && Self::end_r_applies(cur, target);
 
-        let elected = self.elect_packet_bytes();
+        let elected = self.elect_packet_bytes(onset, cur.mode);
         let (packet, end_r_carried, red_extra, marker) =
             self.encode_in_current(pcm, cur, elected, plan_end)?;
         // §4.5.3: the transition side information is "the extra
@@ -884,7 +942,11 @@ impl OpusEncoder {
         // election, not to the drift ledger (repaying ~5 ms of CELT
         // out of a low-rate SILK leg's following packets would starve
         // the primary encoding right where the seam needs it most).
-        self.rc.commit(packet.len().saturating_sub(red_extra));
+        if marker {
+            self.rc.commit_suppressed(packet.len());
+        } else {
+            self.rc.commit(packet.len().saturating_sub(red_extra));
+        }
 
         // Roll the raw-input history (planar per channel).
         for (c, hist) in self.hist48.iter_mut().enumerate() {
@@ -999,6 +1061,7 @@ impl OpusEncoder {
                         HybridEncoderStereo::new(config.bandwidth, self.arm_tenths(config.mode))?;
                     h.set_silk_share(self.hybrid_silk_share);
                     h.set_dtx(self.dtx);
+                    h.set_hard_ceiling(!self.vbr);
                     h.set_fec(self.fec);
                     h.set_packet_loss_perc(self.loss_perc);
                     h.set_complexity(self.complexity);
@@ -1033,6 +1096,7 @@ impl OpusEncoder {
                         HybridEncoderMono::new(config.bandwidth, self.arm_tenths(config.mode))?;
                     h.set_silk_share(self.hybrid_silk_share);
                     h.set_dtx(self.dtx);
+                    h.set_hard_ceiling(!self.vbr);
                     h.set_fec(self.fec);
                     h.set_packet_loss_perc(self.loss_perc);
                     h.set_complexity(self.complexity);
@@ -1063,6 +1127,7 @@ impl OpusEncoder {
                         self.frame_tenths_ms,
                     )?;
                     enc.set_dtx(self.dtx);
+                    enc.set_hard_ceiling(!self.vbr);
                     enc.set_fec(self.fec);
                     enc.set_packet_loss_perc(self.loss_perc);
                     enc.set_complexity(self.complexity);
@@ -1107,6 +1172,7 @@ impl OpusEncoder {
                         self.frame_tenths_ms,
                     )?;
                     enc.set_dtx(self.dtx);
+                    enc.set_hard_ceiling(!self.vbr);
                     enc.set_fec(self.fec);
                     enc.set_packet_loss_perc(self.loss_perc);
                     enc.set_complexity(self.complexity);
@@ -1259,7 +1325,10 @@ impl OpusEncoder {
                         RedundancyPlan::None
                     };
                     let red_extra = plan.bytes();
-                    let payload = (elected.saturating_sub(1) + red_extra).clamp(2, MAX_FRAME_BYTES);
+                    // Hard CBR: the redundancy comes out of the
+                    // packet's fixed size; otherwise it is extra.
+                    let on_top = if self.vbr { red_extra } else { 0 };
+                    let payload = (elected.saturating_sub(1) + on_top).clamp(2, MAX_FRAME_BYTES);
                     let packet = h.encode_packet_elected_with(pcm, payload, plan)?;
                     let carried = packet.len() > 1;
                     Ok((
@@ -1287,7 +1356,10 @@ impl OpusEncoder {
                         RedundancyPlan::None
                     };
                     let red_extra = plan.bytes();
-                    let payload = (elected.saturating_sub(1) + red_extra).clamp(2, MAX_FRAME_BYTES);
+                    // Hard CBR: the redundancy comes out of the
+                    // packet's fixed size; otherwise it is extra.
+                    let on_top = if self.vbr { red_extra } else { 0 };
+                    let payload = (elected.saturating_sub(1) + on_top).clamp(2, MAX_FRAME_BYTES);
                     let packet = h.encode_packet_elected_with(pcm, payload, plan)?;
                     let carried = packet.len() > 1;
                     Ok((
@@ -1323,7 +1395,16 @@ impl OpusEncoder {
                     // redundancy", §4.5.3): the primary SILK frames
                     // keep the full election and the committed
                     // overage is repaid by the VBR drift control.
-                    let inner = elected.clamp(MIN_PACKET_BYTES, 1 + MAX_FRAME_BYTES);
+                    // Under hard CBR the packet size is fixed, so the
+                    // redundancy comes out of the election instead.
+                    let reserved = if !self.vbr && (begin_r || plan_end) {
+                        red_bytes
+                    } else {
+                        0
+                    };
+                    let inner = elected
+                        .saturating_sub(reserved)
+                        .clamp(MIN_PACKET_BYTES, 1 + MAX_FRAME_BYTES);
                     let pkt = a.enc.encode_packet_elected(&internal, inner)?;
                     if pkt.is_dtx() {
                         return Ok((pkt.packet, false, 0));
@@ -1380,7 +1461,14 @@ impl OpusEncoder {
                         }));
                     }
                     // See the mono arm: redundancy is extra bitrate.
-                    let inner = elected.clamp(MIN_PACKET_BYTES, 1 + MAX_FRAME_BYTES);
+                    let reserved = if !self.vbr && (begin_r || plan_end) {
+                        red_bytes
+                    } else {
+                        0
+                    };
+                    let inner = elected
+                        .saturating_sub(reserved)
+                        .clamp(MIN_PACKET_BYTES, 1 + MAX_FRAME_BYTES);
                     let pkt = a.enc.encode_packet_elected(&left, &right, next_lr, inner)?;
                     if pkt.is_dtx() {
                         return Ok((pkt.packet, false, 0));

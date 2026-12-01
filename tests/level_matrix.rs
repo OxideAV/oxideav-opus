@@ -203,7 +203,8 @@ struct Tolerance {
 /// Two starved corners keep the upper bound but may fall further
 /// below the source, because the packet has room for little more than
 /// its side information: 10 ms SILK / Hybrid packets below 17 kb/s
-/// (down to −4.5 dB), and 2.5 ms MDCT packets under 12 bytes per
+/// and SILK below 4.5 kb/s per channel (down to −4.5 dB), and 2.5 ms
+/// MDCT packets under 12 bytes per
 /// channel on the speech-like signal (down to −8 dB; its syllable
 /// onsets outrun what the coarse energy budget can follow).
 fn tolerance(kind: Signal, mode: Mode, tenths: u16, channels: usize, bitrate: u32) -> Tolerance {
@@ -220,7 +221,9 @@ fn tolerance(kind: Signal, mode: Mode, tenths: u16, channels: usize, bitrate: u3
         },
     };
     let bytes_per_channel = f64::from(bitrate) * f64::from(tenths) / 80_000.0 / channels as f64;
-    if mode != Mode::CeltOnly && tenths == 100 && bitrate < 17_000 {
+    if mode != Mode::CeltOnly
+        && ((tenths == 100 && bitrate < 17_000) || bitrate / (channels as u32) < 4_500)
+    {
         tol.low_db = -4.5;
     }
     if mode == Mode::CeltOnly && tenths == 25 && bytes_per_channel < 12.0 && kind == Signal::Speech

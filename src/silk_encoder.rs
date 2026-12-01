@@ -181,6 +181,10 @@ const ZERO_PULSE_NOISE_MAX: f64 = 0.7;
 /// RMS leaves this band around the input RMS is requantised.
 const LEVEL_GUARD_HIGH: f64 = 1.19;
 const LEVEL_GUARD_LOW: f64 = 0.6;
+/// Pulse penalty of the floor encoding: large enough that every
+/// sample quantises to no pulse.
+const FLOOR_ENCODING_LAMBDA: f32 = 1.0e9;
+
 /// Level guard: requantisation attempts per frame (two dead-zone
 /// reductions, then gain steps of two indices, about 3 dB each).
 const LEVEL_GUARD_ATTEMPTS: usize = 6;
@@ -451,6 +455,12 @@ pub struct ChannelAnalyzer {
     /// LBRR re-encoders) never set it, so their behaviour is exactly
     /// the pure closed-loop tracker.
     rate_control: bool,
+    /// The floor encoding is selected (see
+    /// [`Self::set_pulse_target`]).
+    floor_encoding: bool,
+    /// The stream has a hard packet-size ceiling (hard CBR): the
+    /// floor encoding may be used.
+    hard_ceiling: bool,
     /// When set (LBRR re-encoders), active frames are coded UNVOICED —
     /// the LBRR sequence synthesizes from a fresh §4.2.7.9 state on
     /// both sides, so an LTP filter would predict from an all-zero
@@ -494,6 +504,8 @@ impl ChannelAnalyzer {
             prev_lag: None,
             pulse_rms: TARGET_PULSE_RMS,
             rate_control: false,
+            floor_encoding: false,
+            hard_ceiling: false,
             force_unvoiced: false,
             nsq_states: 1,
             lbrr_ratio: LBRR_RATE_RATIO,
@@ -596,6 +608,25 @@ impl ChannelAnalyzer {
         self.lbrr_ratio = ratio.clamp(0.25, 1.0);
     }
 
+    /// Declare that packets have a hard size ceiling (hard CBR). The
+    /// rate election then falls back to the floor encoding when every
+    /// ordinary attempt overshoots, trading the level guard for the
+    /// size; without it an overshooting packet stands and the rate
+    /// control repays it.
+    pub fn set_hard_ceiling(&mut self, hard: bool) {
+        self.hard_ceiling = hard;
+    }
+
+    /// Whether packets have a hard size ceiling.
+    pub(crate) fn hard_ceiling(&self) -> bool {
+        self.hard_ceiling
+    }
+
+    /// Whether the floor encoding is selected.
+    pub(crate) fn floor_encoding(&self) -> bool {
+        self.floor_encoding
+    }
+
     /// The current excitation-pulse RMS target — the SILK-layer
     /// quantization-rate knob (higher → finer excitation → more bits).
     #[must_use]
@@ -607,9 +638,17 @@ impl ChannelAnalyzer {
     /// selectable range). The §4.2.7.4 gain selection scales each
     /// subframe's coded gain so the pulses land on this RMS, which is
     /// how the rate control trades quantization precision for bits.
+    ///
+    /// A target of zero (or below) selects the **floor encoding**: no
+    /// excitation pulses at all, with the gains lowered until the
+    /// decoder's pulse-less output is no louder than the input. It is
+    /// the smallest packet the frame's side information allows — what
+    /// the rate election falls back to when every ordinary attempt
+    /// overshoots its byte target.
     pub fn set_pulse_target(&mut self, rms: f64) {
         self.pulse_rms = rms.clamp(PULSE_TARGET_MIN, PULSE_TARGET_MAX);
         self.rate_control = true;
+        self.floor_encoding = rms <= 0.0 && self.hard_ceiling;
     }
 
     /// Arm the §5.2.3.8 delayed-decision noise shaping quantiser with
@@ -1072,7 +1111,16 @@ impl ChannelAnalyzer {
         let mut attempt = 0usize;
         let (gain_symbols, gains, gains_q16_arr, quantized, lcg_seed, ltp_after, lpc_after) = loop {
             let mut desired = desired_first;
-            if attempt > 2 {
+            if self.floor_encoding {
+                // No pulses: the output is the decoder's own pulse-less
+                // noise through the synthesis filters, and only the
+                // gains set its level.
+                rate.lambda_pulses = FLOOR_ENCODING_LAMBDA;
+                let lower = 3 * attempt as u8;
+                for d in desired.iter_mut().take(num_subframes) {
+                    *d = d.saturating_sub(lower);
+                }
+            } else if attempt > 2 {
                 let finer = 2 * (attempt as u8 - 2);
                 for d in desired.iter_mut().take(num_subframes) {
                     *d = d.saturating_sub(finer);
@@ -1168,7 +1216,7 @@ impl ChannelAnalyzer {
                 || !active
                 || attempt >= LEVEL_GUARD_ATTEMPTS
                 || (recon_rms <= LEVEL_GUARD_HIGH * input_rms
-                    && recon_rms >= LEVEL_GUARD_LOW * input_rms);
+                    && (self.floor_encoding || recon_rms >= LEVEL_GUARD_LOW * input_rms));
             if level_holds {
                 break (
                     gain_symbols,
@@ -1434,6 +1482,11 @@ impl SilkEncoderMono {
     /// decodes nothing for a zero-length frame), so the first coded
     /// packet after a DTX run re-converges bit-exactly. Off (the
     /// default) is bit-identical to the pre-DTX encoder.
+    /// See [`ChannelAnalyzer::set_hard_ceiling`].
+    pub fn set_hard_ceiling(&mut self, hard: bool) {
+        self.channel.set_hard_ceiling(hard);
+    }
+
     pub fn set_dtx(&mut self, enabled: bool) {
         self.dtx.enabled = enabled;
         self.dtx.reset();
@@ -1681,7 +1734,8 @@ impl SilkEncoderMono {
         elected_bytes: usize,
     ) -> Result<EncodedSilkPacket, Error> {
         let start = self.channel.pulse_target();
-        let (adopted, pkt) = elect_packet_encode(self, start, elected_bytes, |enc, q| {
+        let hard = self.channel.hard_ceiling;
+        let (adopted, pkt) = elect_packet_encode(self, start, elected_bytes, hard, |enc, q| {
             enc.channel.set_pulse_target(q);
             enc.encode_packet(pcm)
         })?;
@@ -1819,6 +1873,12 @@ impl SilkEncoderStereo {
 
     pub(crate) fn drop_pending_fec(&mut self) {
         self.pending_fec = None;
+    }
+
+    /// See [`ChannelAnalyzer::set_hard_ceiling`].
+    pub fn set_hard_ceiling(&mut self, hard: bool) {
+        self.mid.set_hard_ceiling(hard);
+        self.side.set_hard_ceiling(hard);
     }
 
     /// Enable / disable §2.1.9 discontinuous transmission (see
@@ -2097,7 +2157,8 @@ impl SilkEncoderStereo {
             // ---- Mid-only decision (§4.2.7.2), per interval. ----
             let side_energy: f64 = ms.side.iter().map(|&v| (v as f64) * (v as f64)).sum();
             let side_rms = (side_energy / flen as f64).sqrt();
-            let code_side = side_worth_coding(side_rms, interval_rms(&ms.mid), self.mid.pulse_rms);
+            let code_side = !self.mid.floor_encoding
+                && side_worth_coding(side_rms, interval_rms(&ms.mid), self.mid.pulse_rms);
 
             // ---- Per-channel analysis. ----
             let mut mid_frame =
@@ -2222,7 +2283,8 @@ impl SilkEncoderStereo {
         elected_bytes: usize,
     ) -> Result<EncodedSilkPacket, Error> {
         let start = self.mid.pulse_target();
-        let (adopted, pkt) = elect_packet_encode(self, start, elected_bytes, |enc, q| {
+        let hard = self.mid.hard_ceiling;
+        let (adopted, pkt) = elect_packet_encode(self, start, elected_bytes, hard, |enc, q| {
             enc.mid.set_pulse_target(q);
             enc.side.set_pulse_target(q);
             enc.encode_packet(left, right, next_lr)
@@ -2245,18 +2307,25 @@ fn elect_packet_encode<S, F>(
     state: &S,
     start_pulse_target: f64,
     target_bytes: usize,
+    hard_ceiling: bool,
     encode: F,
 ) -> Result<(S, EncodedSilkPacket), Error>
 where
     S: Clone,
     F: Fn(&mut S, f64) -> Result<EncodedSilkPacket, Error>,
 {
-    elect_by_size(state, start_pulse_target, target_bytes, |s, q| {
-        let pkt = encode(s, q)?;
-        let size = pkt.packet.len();
-        let fixed = pkt.is_dtx();
-        Ok((pkt, size, fixed))
-    })
+    elect_by_size(
+        state,
+        start_pulse_target,
+        target_bytes,
+        hard_ceiling,
+        |s, q| {
+            let pkt = encode(s, q)?;
+            let size = pkt.packet.len();
+            let fixed = pkt.is_dtx();
+            Ok((pkt, size, fixed))
+        },
+    )
 }
 
 /// The generic size election behind [`elect_packet_encode`] (and the
@@ -2281,6 +2350,7 @@ pub(crate) fn elect_by_size<S, T, F>(
     state: &S,
     start_pulse_target: f64,
     target_bytes: usize,
+    hard_ceiling: bool,
     encode: F,
 ) -> Result<(S, T), Error>
 where
@@ -2360,6 +2430,16 @@ where
             break;
         }
         q = next;
+    }
+    if best_under.is_none() && hard_ceiling {
+        // Every attempt overshot a hard ceiling: the floor encoding
+        // (knob value 0) is the smallest packet the content allows.
+        let mut cand = state.clone();
+        if let Ok((product, size_bytes, _)) = encode(&mut cand, 0.0)
+            && smallest.as_ref().is_none_or(|(_, _, b)| size_bytes < *b)
+        {
+            smallest = Some((cand, product, size_bytes));
+        }
     }
     best_under
         .or(smallest)

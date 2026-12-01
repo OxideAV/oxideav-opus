@@ -958,7 +958,7 @@ fn adaptive_election_equal_rate_battery() {
             );
             match clip.class {
                 SignalClass::Speech => {
-                    // Speech keeps the §2.1.1 ladder: identical stream.
+                    // Speech ends up on the §2.1.1 ladder.
                     assert!(
                         adaptive.lsd <= auto.lsd + 0.25,
                         "{} {rate}: adaptive LSD {:.2} regressed vs auto {:.2}",
@@ -966,7 +966,15 @@ fn adaptive_election_equal_rate_battery() {
                         adaptive.lsd,
                         auto.lsd
                     );
-                    assert_eq!(adaptive.switches, 0, "{} {rate}: switched", clip.name);
+                    // An unclassified stream opens on the MDCT
+                    // layer; the speech verdict moves it to the
+                    // ladder once, and it stays.
+                    assert!(
+                        adaptive.switches <= 1,
+                        "{} {rate}: switched {} times",
+                        clip.name,
+                        adaptive.switches
+                    );
                 }
                 SignalClass::Music => {
                     assert!(
@@ -988,10 +996,14 @@ fn adaptive_election_equal_rate_battery() {
                     if adaptive.lsd + 0.5 < auto.lsd {
                         music_wins += 1;
                     }
-                    assert_eq!(
-                        adaptive.signal_switches, 1,
-                        "{} {rate}: one class decision",
-                        clip.name
+                    // The stream opens on the MDCT layer, so the music
+                    // verdict has nothing left to switch (at most a
+                    // bandwidth step).
+                    assert!(
+                        adaptive.signal_switches <= 1,
+                        "{} {rate}: {} class decisions",
+                        clip.name,
+                        adaptive.signal_switches
                     );
                     assert!(
                         adaptive.switches <= 2,

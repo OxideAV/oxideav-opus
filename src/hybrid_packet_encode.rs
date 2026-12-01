@@ -299,8 +299,12 @@ fn finish_hybrid_celt<S: PcmSample>(
 /// The SILK-layer byte target for an elected payload carrying
 /// `red_bytes` of §4.5.1 redundancy.
 fn silk_share_target(elected_payload_bytes: usize, red_bytes: usize, share: f64) -> usize {
-    let primary = elected_payload_bytes.saturating_sub(red_bytes) as f64;
-    ((primary * share) as usize).max(HYBRID_SILK_MIN_BYTES)
+    let primary = elected_payload_bytes.saturating_sub(red_bytes);
+    // Never more than what leaves the MDCT layer its minimum tail.
+    let room = primary.saturating_sub(HYBRID_MIN_CELT_TAIL_BYTES);
+    ((primary as f64 * share) as usize)
+        .min(room)
+        .max(HYBRID_SILK_MIN_BYTES)
 }
 
 /// A mono Hybrid packet encoder (configs 12–15: SWB/FB × 10/20 ms).
@@ -400,6 +404,11 @@ impl HybridEncoderMono {
     /// [`HYBRID_SILK_SHARE`]).
     pub fn set_silk_share(&mut self, share: f64) {
         self.silk_share = share.clamp(0.3, 0.9);
+    }
+
+    /// See [`ChannelAnalyzer::set_hard_ceiling`].
+    pub fn set_hard_ceiling(&mut self, hard: bool) {
+        self.analyzer.set_hard_ceiling(hard);
     }
 
     pub fn set_dtx(&mut self, enabled: bool) {
@@ -545,7 +554,8 @@ impl HybridEncoderMono {
         target_bytes: usize,
     ) -> Result<(u8, RangeEncoder), Error> {
         let start = self.analyzer.pulse_target();
-        let (adopted, product) = elect_by_size(self, start, target_bytes, |enc, q| {
+        let hard = self.analyzer.hard_ceiling();
+        let (adopted, product) = elect_by_size(self, start, target_bytes, hard, |enc, q| {
             enc.analyzer.set_pulse_target(q);
             let (toc, re) = enc.encode_silk_layer(pcm16)?;
             let size = (re.tell() as usize).div_ceil(8);
@@ -861,6 +871,12 @@ impl HybridEncoderStereo {
         self.silk_share = share.clamp(0.3, 0.9);
     }
 
+    /// See [`ChannelAnalyzer::set_hard_ceiling`].
+    pub fn set_hard_ceiling(&mut self, hard: bool) {
+        self.mid.set_hard_ceiling(hard);
+        self.side.set_hard_ceiling(hard);
+    }
+
     pub fn set_dtx(&mut self, enabled: bool) {
         self.dtx.enabled = enabled;
         self.dtx.reset();
@@ -993,7 +1009,8 @@ impl HybridEncoderStereo {
         target_bytes: usize,
     ) -> Result<(u8, RangeEncoder), Error> {
         let start = self.mid.pulse_target();
-        let (adopted, product) = elect_by_size(self, start, target_bytes, |enc, q| {
+        let hard = self.mid.hard_ceiling();
+        let (adopted, product) = elect_by_size(self, start, target_bytes, hard, |enc, q| {
             enc.mid.set_pulse_target(q);
             enc.side.set_pulse_target(q);
             let (toc, re) = enc.encode_silk_layer(l16, r16)?;
@@ -1145,11 +1162,12 @@ impl HybridEncoderStereo {
 
         // §4.2.7.2 mid-only decision.
         let side_energy: f64 = ms.side.iter().map(|&v| (v as f64) * (v as f64)).sum();
-        let code_side = crate::silk_encoder::side_worth_coding(
-            (side_energy / flen as f64).sqrt(),
-            interval_rms(&ms.mid),
-            self.mid.pulse_target(),
-        );
+        let code_side = !self.mid.floor_encoding()
+            && crate::silk_encoder::side_worth_coding(
+                (side_energy / flen as f64).sqrt(),
+                interval_rms(&ms.mid),
+                self.mid.pulse_target(),
+            );
 
         // §4.2.5 / §2.1.7: this packet's LBRR frames re-encode the
         // PREVIOUS packet's mid/side products from the pre-packet

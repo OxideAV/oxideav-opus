@@ -78,6 +78,18 @@ const MAX_PACKET_BYTES: usize = 1 + MAX_FRAME_BYTES;
 /// bound; 100 ms is this crate's documented default.
 pub const DEFAULT_RESERVOIR_MS: u32 = 100;
 
+/// Unconstrained VBR: how much under-spending is remembered, in
+/// milliseconds of target bitrate (this crate's choice — RFC 6716
+/// §2.1.8 leaves unconstrained VBR free).
+pub const UNCONSTRAINED_BANK_MS: u32 = 2_000;
+
+/// Unconstrained VBR: the bank is drawn down over about this long.
+const UNCONSTRAINED_DRAW_MS: u32 = 500;
+
+/// Unconstrained VBR: the largest draw on the bank per packet, as a
+/// fraction of the packet target.
+const UNCONSTRAINED_MAX_DRAW: f64 = 0.5;
+
 /// Per-frame packet-size election under a target-bitrate drift
 /// controller (see the module docs for the two behaviours).
 ///
@@ -90,8 +102,16 @@ pub struct VbrRateControl {
     /// Signed accumulated surplus (`produced − target`), clamped to
     /// ±[`Self::drift_window_bits`].
     drift_bits: f64,
-    /// Drift clamp: one frame's target.
+    /// Drift clamp on the over-spent side: one frame's target.
     drift_window_bits: f64,
+    /// Drift clamp on the under-spent side. Constrained: one frame's
+    /// target (the reservoir does the banking). Unconstrained:
+    /// [`UNCONSTRAINED_BANK_MS`] of target bitrate, so what pauses and
+    /// silence leave unspent comes back to the active packets and the
+    /// stream's average lands on the target.
+    bank_window_bits: f64,
+    /// Fraction of the banked bits a packet may draw.
+    bank_draw: f64,
     /// Constrained-VBR mode flag.
     constrained: bool,
     /// Banked below-target bits available for above-target spending
@@ -144,10 +164,17 @@ impl VbrRateControl {
         } else {
             0.0
         };
+        let bank_window_bits = if constrained {
+            target_bits
+        } else {
+            f64::from(target_bitrate_bps) * f64::from(UNCONSTRAINED_BANK_MS) / 1000.0
+        };
         Ok(Self {
             target_bits,
             drift_bits: 0.0,
             drift_window_bits: target_bits,
+            bank_window_bits: bank_window_bits.max(target_bits),
+            bank_draw: f64::from(frame_tenths_ms) / (10.0 * f64::from(UNCONSTRAINED_DRAW_MS)),
             constrained,
             reservoir_bits: 0.0,
             reservoir_cap_bits,
@@ -187,6 +214,12 @@ impl VbrRateControl {
         let mut want = self.target_bits + bias_bits - self.drift_bits;
         if self.constrained {
             want = want.min(self.constrained_ceiling_bits());
+        } else if self.drift_bits < -self.drift_window_bits {
+            // More than a frame banked (a pause went by): draw it
+            // down gradually, never more than half a target at once.
+            let draw =
+                (-self.drift_bits * self.bank_draw).min(UNCONSTRAINED_MAX_DRAW * self.target_bits);
+            want = self.target_bits + bias_bits + draw;
         }
         let bytes = (want / 8.0).round() as i64;
         bytes.clamp(MIN_PACKET_BYTES as i64, MAX_PACKET_BYTES as i64) as usize
@@ -198,11 +231,21 @@ impl VbrRateControl {
     pub fn commit(&mut self, packet_bytes: usize) {
         let produced = (packet_bytes * 8) as f64;
         self.drift_bits = (self.drift_bits + produced - self.target_bits)
-            .clamp(-self.drift_window_bits, self.drift_window_bits);
+            .clamp(-self.bank_window_bits, self.drift_window_bits);
         if self.constrained {
             self.reservoir_bits = (self.reservoir_bits + self.target_bits - produced)
                 .clamp(0.0, self.reservoir_cap_bits);
         }
+    }
+
+    /// Commit a §2.1.9 DTX marker (or any packet whose payload was
+    /// suppressed on purpose): what it leaves unspent is not banked
+    /// beyond one frame's target, so a stream with DTX enabled does
+    /// not hand its silences back to the active packets.
+    pub fn commit_suppressed(&mut self, packet_bytes: usize) {
+        let floor = self.drift_bits.min(-self.drift_window_bits);
+        self.commit(packet_bytes);
+        self.drift_bits = self.drift_bits.max(floor);
     }
 
     /// Forget all carried rate state (stream start / §4.5.2 reset).
@@ -221,7 +264,7 @@ impl VbrRateControl {
 /// silence-floor gated); the CELT layer's own §5.3 transient analysis
 /// still makes the coding decision independently.
 #[derive(Debug, Clone)]
-struct TransientPredetect {
+pub(crate) struct TransientPredetect {
     /// Running mean block energy carried across frames.
     history_energy: f64,
     channels: usize,
@@ -239,7 +282,7 @@ const PREDETECT_RATIO: f64 = 64.0;
 const PREDETECT_FLOOR: f64 = 1000.0;
 
 impl TransientPredetect {
-    fn new(channels: usize) -> Self {
+    pub(crate) fn new(channels: usize) -> Self {
         Self {
             history_energy: 0.0,
             channels,
@@ -253,7 +296,7 @@ impl TransientPredetect {
     /// Returns `true` when `pcm` (interleaved) looks transient
     /// against the carried history, and folds this frame's blocks
     /// into the history.
-    fn is_transient<S: PcmSample>(&mut self, pcm: &[S]) -> bool {
+    pub(crate) fn is_transient<S: PcmSample>(&mut self, pcm: &[S]) -> bool {
         let ch = self.channels;
         let block = PREDETECT_BLOCK * ch;
         let mut transient = false;

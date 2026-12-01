@@ -189,8 +189,7 @@ fn celt_vbr_beats_cbr_on_mixed_content_at_equal_total_bytes() {
 #[test]
 fn celt_vbr_silence_collapses_to_minimum_packets() {
     // tone | digital silence | tone. Silence frames must emit 3-byte
-    // packets, and the post-silence spend is bounded by the drift
-    // clamp (≤ 2× target), converging back to target.
+    // packets, and the post-silence spend is bounded (≤ 2× target).
     let mut enc = CeltVbrEncoder::new(Bandwidth::Fb, 200, false, 96_000, false).unwrap();
     let spf = 960usize;
     let mut pcm = gen_tone_pcm(30, spf, 1);
@@ -210,10 +209,13 @@ fn celt_vbr_silence_collapses_to_minimum_packets() {
         max_after <= 2 * 240,
         "post-silence spend {max_after} exceeds the drift clamp"
     );
+    // What the silence left unspent comes back gradually (at most
+    // half a target per packet), so the stream's average heads for
+    // the target instead of sitting a third under it.
     let tail_avg = sizes[25..].iter().sum::<usize>() as f64 / 5.0;
     assert!(
-        (tail_avg - 240.0).abs() < 240.0 * 0.05,
-        "tail average {tail_avg} did not reconverge"
+        (240.0 * 0.95..=240.0 * 1.5 + 2.0).contains(&tail_avg),
+        "tail average {tail_avg} outside target ..= 1.5x target"
     );
 }
 
@@ -375,10 +377,9 @@ fn hybrid_vbr_tracks_target_and_decodes() {
 }
 
 #[test]
-fn hybrid_vbr_floor_raise_survives_starving_targets() {
+fn hybrid_vbr_survives_starving_targets() {
     // A target far below the SILK layer's natural size: every packet
-    // is raised to the floor, still decodes as Hybrid, and the
-    // stream reports its (honest) above-target rate.
+    // still decodes as Hybrid and the stream stays near its target.
     let mut enc = HybridVbrEncoderMono::new(Bandwidth::Fb, 200, 16_000, false).unwrap();
     let spf = enc.frame_samples();
     let mut dec = OpusDecoder::new();
@@ -399,10 +400,13 @@ fn hybrid_vbr_floor_raise_survives_starving_targets() {
     }
     let avg = sizes.iter().sum::<usize>() as f64 / sizes.len() as f64;
     let target = 16_000.0 / 50.0 / 8.0; // 40 bytes
-    println!("hybrid vbr floor-raised avg: {avg:.1} B (starving target {target})");
+    println!("hybrid vbr starved avg: {avg:.1} B (starving target {target})");
+    // The SILK layer's election leaves the MDCT layer its minimum
+    // tail, so the packets land on the target; a packet whose side
+    // information alone exceeds it is still raised, never dropped.
     assert!(
-        avg > target,
-        "floor raise must show up in the realized rate"
+        (0.9 * target..=1.25 * target).contains(&avg),
+        "starved Hybrid stream averages {avg:.1} B against a {target} B target"
     );
 }
 
