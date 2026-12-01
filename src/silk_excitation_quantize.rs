@@ -264,12 +264,20 @@ pub fn quantize_excitation_frame(
             // [`PulseRateControl::a_syn`]).
             let mut lpc_pred = 0.0f32;
             let mut n_ar = 0.0f32;
-            for (k, &af) in a_f.iter().enumerate() {
-                // lpc[i - k - 1]: local index hist_len + i - k - 1.
-                let idx = hist_len + i - k - 1;
-                lpc_pred += lpc_local[idx] * af;
-                if let Some(a_syn) = &rate.a_syn {
-                    n_ar += lpc_local[idx] * a_syn[k];
+            // lpc[i - k - 1] sits at local index hist_len + i - k - 1.
+            let recent = &lpc_local[hist_len + i - d_lpc..hist_len + i];
+            match &rate.a_syn {
+                Some(a_syn) => {
+                    for (k, (&af, &sf)) in a_f.iter().zip(a_syn.iter()).enumerate() {
+                        let past = recent[d_lpc - 1 - k];
+                        lpc_pred += past * af;
+                        n_ar += past * sf;
+                    }
+                }
+                None => {
+                    for (k, &af) in a_f.iter().enumerate() {
+                        lpc_pred += recent[d_lpc - 1 - k] * af;
+                    }
                 }
             }
 

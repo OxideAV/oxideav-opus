@@ -644,17 +644,49 @@ impl SignalAnalyser {
         }
         let mut corr = [0.0f32; PITCH_MAX_LAG + 1];
         let mut best = 0.0f32;
-        for (lag, c) in corr.iter_mut().enumerate().skip(PITCH_MIN_LAG) {
-            let mut xy = 0.0f64;
-            let mut e1 = 0.0f64;
-            for n in start..PITCH_HIST {
-                let a = f64::from(x[n]);
-                let b = f64::from(x[n - lag]);
-                xy += a * b;
-                e1 += b * b;
+        // Four lags per pass: eight independent accumulation chains,
+        // each sum formed in the same sample order as one lag at a
+        // time would form it (bit-identical values).
+        let current = &x[start..PITCH_HIST];
+        let mut lag = PITCH_MIN_LAG;
+        while lag <= PITCH_MAX_LAG {
+            let group = (PITCH_MAX_LAG + 1 - lag).min(4);
+            let mut xy = [0.0f64; 4];
+            let mut e1 = [0.0f64; 4];
+            if group == 4 {
+                let d0 = &x[start - lag..PITCH_HIST - lag];
+                let d1 = &x[start - lag - 1..PITCH_HIST - lag - 1];
+                let d2 = &x[start - lag - 2..PITCH_HIST - lag - 2];
+                let d3 = &x[start - lag - 3..PITCH_HIST - lag - 3];
+                for n in 0..current.len() {
+                    let a = f64::from(current[n]);
+                    let b = [
+                        f64::from(d0[n]),
+                        f64::from(d1[n]),
+                        f64::from(d2[n]),
+                        f64::from(d3[n]),
+                    ];
+                    for c in 0..4 {
+                        xy[c] += a * b[c];
+                        e1[c] += b[c] * b[c];
+                    }
+                }
+            } else {
+                for g in 0..group {
+                    let delayed = &x[start - lag - g..PITCH_HIST - lag - g];
+                    for (&a, &b) in current.iter().zip(delayed) {
+                        let (a, b) = (f64::from(a), f64::from(b));
+                        xy[g] += a * b;
+                        e1[g] += b * b;
+                    }
+                }
             }
-            *c = (xy / (e0 * e1).sqrt().max(1e-9)) as f32;
-            best = best.max(*c);
+            for g in 0..group {
+                let c = (xy[g] / (e0 * e1[g]).sqrt().max(1e-9)) as f32;
+                corr[lag + g] = c;
+                best = best.max(c);
+            }
+            lag += group;
         }
         // Octave rule: the SHORTEST lag within a small margin of the
         // peak wins, so a period's multiples (which correlate just as

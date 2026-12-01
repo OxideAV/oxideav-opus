@@ -131,8 +131,15 @@ impl Plan {
         }
         let p = self.radices[level];
         let sub = len / p;
-        for (q, chunk) in out.chunks_exact_mut(sub).enumerate() {
-            self.dft(&input[q * stride..], stride * p, chunk, level + 1);
+        if sub == 1 {
+            // Leaf level: a one-point transform is its input.
+            for (q, slot) in out.iter_mut().enumerate() {
+                *slot = input[q * stride];
+            }
+        } else {
+            for (q, chunk) in out.chunks_exact_mut(sub).enumerate() {
+                self.dft(&input[q * stride..], stride * p, chunk, level + 1);
+            }
         }
         // Combine the p interleaved sub-transforms:
         // X[k + r·sub] = Σ_q Y_q[k] · w^{q·k} · e^{−2πi·q·r/p},
@@ -151,8 +158,15 @@ impl Plan {
         let prime_step = self.m / p;
         let mut turned = [Cx::default(); 5];
         for k in 0..sub {
+            // Root index q·k·step modulo m, stepped without a division.
+            let advance = (k * step) % self.m;
+            let mut root = 0usize;
             for (q, slot) in turned.iter_mut().enumerate().take(p) {
-                *slot = out[q * sub + k].mul(self.roots[(q * k * step) % self.m]);
+                *slot = out[q * sub + k].mul(self.roots[root]);
+                root += advance;
+                if root >= self.m {
+                    root -= self.m;
+                }
             }
             for r in 0..p {
                 let mut acc = turned[0];

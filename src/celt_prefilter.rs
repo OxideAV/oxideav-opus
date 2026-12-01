@@ -154,6 +154,42 @@ fn find_best_pitch(xcorr: &[f64], y: &[f64], len: usize, max_pitch: usize) -> [u
     best_pitch
 }
 
+/// `out[i] = Σ_j x[j] · y[i + j]` for every `i`, each sum accumulated
+/// in sample order. Four lags are advanced together: four independent
+/// accumulation chains instead of one, with every individual sum
+/// formed by exactly the same sequence of operations as a plain loop
+/// per lag, so the results are bit-identical to it.
+pub(crate) fn lagged_dot_products(x: &[f64], y: &[f64], out: &mut [f64]) {
+    let n = x.len();
+    debug_assert!(y.len() + 1 >= out.len() + n);
+    let mut i = 0usize;
+    while i + 4 <= out.len() {
+        let (y0, y1, y2, y3) = (
+            &y[i..i + n],
+            &y[i + 1..i + 1 + n],
+            &y[i + 2..i + 2 + n],
+            &y[i + 3..i + 3 + n],
+        );
+        let mut acc = [0.0f64; 4];
+        for j in 0..n {
+            let xv = x[j];
+            acc[0] += xv * y0[j];
+            acc[1] += xv * y1[j];
+            acc[2] += xv * y2[j];
+            acc[3] += xv * y3[j];
+        }
+        out[i..i + 4].copy_from_slice(&acc);
+        i += 4;
+    }
+    for (k, slot) in out.iter_mut().enumerate().skip(i) {
+        let mut sum = 0.0;
+        for (&xv, &yv) in x.iter().zip(&y[k..k + n]) {
+            sum += xv * yv;
+        }
+        *slot = sum;
+    }
+}
+
 /// The listing's `pitch_search`: coarse 4×-decimated correlation
 /// sweep, a 2×-decimated refinement around the two best coarse lags,
 /// and pseudo-interpolation of the winner. `x_lp` is the current
@@ -166,12 +202,9 @@ pub fn pitch_search(x_lp: &[f64], y: &[f64], len: usize, max_pitch: usize) -> us
 
     // Coarse search with 4x decimation.
     let mut xcorr4 = vec![0.0f64; max_pitch >> 2];
-    for (i, slot) in xcorr4.iter_mut().enumerate() {
-        let mut sum = 0.0;
-        for (&xv, &yv) in x_lp4.iter().zip(&y_lp4[i..i + x_lp4.len()]) {
-            sum += xv * yv;
-        }
-        *slot = sum.max(-1.0);
+    lagged_dot_products(&x_lp4, &y_lp4, &mut xcorr4);
+    for slot in xcorr4.iter_mut() {
+        *slot = slot.max(-1.0);
     }
     let best4 = find_best_pitch(&xcorr4, &y_lp4, len >> 2, max_pitch >> 2);
 
@@ -259,11 +292,14 @@ pub fn remove_doubling(
             (2 * check * t0 + k) / (2 * k)
         };
         let (mut xy1, mut yy1) = (0.0f64, 0.0f64);
-        for i in 0..n as i64 {
-            xy1 += idx(i) * idx(i - t1 as i64);
-            yy1 += idx(i - t1 as i64) * idx(i - t1 as i64);
-            xy1 += idx(i) * idx(i - t1b as i64);
-            yy1 += idx(i - t1b as i64) * idx(i - t1b as i64);
+        let current = &x[x0..x0 + n];
+        let first = &x[x0 - t1..x0 - t1 + n];
+        let second = &x[x0 - t1b..x0 - t1b + n];
+        for ((&c, &a), &b) in current.iter().zip(first).zip(second) {
+            xy1 += c * a;
+            yy1 += a * a;
+            xy1 += c * b;
+            yy1 += b * b;
         }
         let g1 = xy1 / (1.0 + 2.0 * xx * yy1).sqrt();
         let cont = if (t1 as i64 - prev_period as i64).abs() <= 1 {

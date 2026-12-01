@@ -140,21 +140,46 @@ fn eval_cosine_series(c: &[f64], d2: usize, w: f64) -> f64 {
     acc
 }
 
+/// Point `i` of the root-bracketing grid over `(0, π)` (the two ends
+/// sit just inside the interval).
+fn grid_point(i: usize) -> f64 {
+    if i == 0 {
+        1e-9
+    } else if i == ROOT_GRID {
+        PI - 1e-9
+    } else {
+        i as f64 * (PI / ROOT_GRID as f64)
+    }
+}
+
 /// Find exactly `d2` roots of the cosine series over `(0, π)` by grid
 /// bracketing + bisection. Errors when the sign-change count is not
 /// `d2` (non-minimum-phase source filter or colliding roots).
 fn cosine_series_roots(c: &[f64], d2: usize) -> Result<Vec<f64>, Error> {
+    // cos(k·ω) on the bracketing grid, computed once: the grid points
+    // are the same for every frame.
+    static GRID_COS: std::sync::OnceLock<Vec<[f64; D_LPC_MAX / 2]>> = std::sync::OnceLock::new();
+    let grid_cos = GRID_COS.get_or_init(|| {
+        (0..=ROOT_GRID)
+            .map(|i| {
+                let w = grid_point(i);
+                core::array::from_fn(|k| ((k + 1) as f64 * w).cos())
+            })
+            .collect()
+    });
+    let on_grid = |i: usize| -> f64 {
+        let mut acc = c[d2];
+        for k in 1..=d2 {
+            acc += 2.0 * c[d2 - k] * grid_cos[i][k - 1];
+        }
+        acc
+    };
     let mut roots = Vec::with_capacity(d2);
-    let step = PI / ROOT_GRID as f64;
-    let mut w0 = 1e-9f64;
-    let mut g0 = eval_cosine_series(c, d2, w0);
+    let mut w0 = grid_point(0);
+    let mut g0 = on_grid(0);
     for i in 1..=ROOT_GRID {
-        let w1 = if i == ROOT_GRID {
-            PI - 1e-9
-        } else {
-            i as f64 * step
-        };
-        let g1 = eval_cosine_series(c, d2, w1);
+        let w1 = grid_point(i);
+        let g1 = on_grid(i);
         if g0 == 0.0 {
             roots.push(w0);
         } else if g0 * g1 < 0.0 {

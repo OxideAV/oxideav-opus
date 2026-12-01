@@ -106,8 +106,26 @@ pub fn pitch_analysis(
     let mut best_unbiased = 0.0f64;
     // The window's own energy does not depend on the lag.
     let frame_energy = energy_of(&frame[..frame_len]);
+    // Cross terms and delayed-window energies of every lag, four lags
+    // per pass (see [`lagged_correlation_sums`]).
+    let lag_count = (lag_max - lag_min + 1) as usize;
+    let mut cross = vec![0.0f64; lag_count];
+    let mut delayed_energy = vec![0.0f64; lag_count];
+    lagged_correlation_sums(
+        x,
+        frame_start,
+        frame_len,
+        lag_min as usize,
+        &mut cross,
+        &mut delayed_energy,
+    );
     for lag in lag_min..=lag_max {
-        let c = normalized_corr(x, frame_start, 0, frame_len, lag, frame_energy);
+        let k = (lag - lag_min) as usize;
+        let c = if frame_energy <= 0.0 || delayed_energy[k] <= 0.0 {
+            0.0
+        } else {
+            cross[k] / (frame_energy * delayed_energy[k]).sqrt()
+        };
         let bias = 1.0 - SHORT_LAG_BIAS * (lag - lag_min) as f64 / (lag_max - lag_min) as f64;
         let biased = c * bias;
         if biased > best_biased {
@@ -191,6 +209,56 @@ fn energy_of(window: &[f64]) -> f64 {
         acc += v * v;
     }
     acc
+}
+
+/// For each lag `lag_lo + k`: the cross term `Σ x[a0+j]·x[a0+j−lag]`
+/// and the delayed window's energy `Σ x[a0+j−lag]²` over `len`
+/// samples, every sum accumulated in sample order. Four lags advance
+/// together — eight independent accumulation chains instead of two —
+/// and each individual sum is formed by the same sequence of
+/// operations as [`normalized_corr`] uses, so the values are
+/// bit-identical to it.
+fn lagged_correlation_sums(
+    x: &[f64],
+    a0: usize,
+    len: usize,
+    lag_lo: usize,
+    cross: &mut [f64],
+    delayed_energy: &mut [f64],
+) {
+    let current = &x[a0..a0 + len];
+    let mut k = 0usize;
+    while k + 4 <= cross.len() {
+        let lag = lag_lo + k;
+        let d0 = &x[a0 - lag..a0 - lag + len];
+        let d1 = &x[a0 - lag - 1..a0 - lag - 1 + len];
+        let d2 = &x[a0 - lag - 2..a0 - lag - 2 + len];
+        let d3 = &x[a0 - lag - 3..a0 - lag - 3 + len];
+        let mut xy = [0.0f64; 4];
+        let mut yy = [0.0f64; 4];
+        for j in 0..len {
+            let xa = current[j];
+            let b = [d0[j], d1[j], d2[j], d3[j]];
+            for c in 0..4 {
+                xy[c] += xa * b[c];
+                yy[c] += b[c] * b[c];
+            }
+        }
+        cross[k..k + 4].copy_from_slice(&xy);
+        delayed_energy[k..k + 4].copy_from_slice(&yy);
+        k += 4;
+    }
+    for i in k..cross.len() {
+        let lag = lag_lo + i;
+        let delayed = &x[a0 - lag..a0 - lag + len];
+        let (mut xy, mut yy) = (0.0f64, 0.0f64);
+        for (&xa, &xb) in current.iter().zip(delayed) {
+            xy += xa * xb;
+            yy += xb * xb;
+        }
+        cross[i] = xy;
+        delayed_energy[i] = yy;
+    }
 }
 
 /// Normalized cross-correlation between the window

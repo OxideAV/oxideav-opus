@@ -168,12 +168,35 @@ impl Decimator48 {
         ext.extend_from_slice(&self.hist);
         ext.extend_from_slice(input48);
         let mut out = Vec::with_capacity(n_out);
-        for k in 0..n_out {
-            // Output sample k corresponds to input index ratio*k (plus
-            // the FIR delay carried by the history offset).
+        let taps = &self.taps[..];
+        let len = taps.len();
+        // Output sample k corresponds to input index ratio*k (plus
+        // the FIR delay carried by the history offset). Four outputs
+        // are accumulated together — four independent chains, each
+        // sum in the same tap order as one output at a time.
+        let mut k = 0usize;
+        while k + 4 <= n_out {
+            let w0 = &ext[self.ratio * k..self.ratio * k + len];
+            let w1 = &ext[self.ratio * (k + 1)..self.ratio * (k + 1) + len];
+            let w2 = &ext[self.ratio * (k + 2)..self.ratio * (k + 2) + len];
+            let w3 = &ext[self.ratio * (k + 3)..self.ratio * (k + 3) + len];
+            let mut acc = [0.0f64; 4];
+            for j in 0..len {
+                let t = taps[j];
+                acc[0] += t * w0[j];
+                acc[1] += t * w1[j];
+                acc[2] += t * w2[j];
+                acc[3] += t * w3[j];
+            }
+            for a in acc {
+                out.push((a / 32768.0) as f32);
+            }
+            k += 4;
+        }
+        for k in k..n_out {
             let base = self.ratio * k;
             let mut acc = 0.0f64;
-            for (j, &t) in self.taps.iter().enumerate() {
+            for (j, &t) in taps.iter().enumerate() {
                 acc += t * ext[base + j];
             }
             out.push((acc / 32768.0) as f32);
