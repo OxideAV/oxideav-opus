@@ -82,6 +82,7 @@ use crate::silk_packet_encode::{StereoIntervalLbrr, StereoIntervalScripts};
 use crate::silk_pitch::{pitch_analysis, quantize_lag};
 use crate::silk_stereo::{StereoDownmixState, StereoWeightsQ13, stereo_lr_to_ms};
 use crate::toc::{Bandwidth, FrameCountCode, Mode, OpusTocByte};
+use std::sync::{Arc, Mutex};
 
 /// Default target RMS of the excitation pulses (`e_raw`) the gain
 /// selection aims for — the bitrate/precision knob of this encoder
@@ -306,6 +307,59 @@ impl DtxState {
     }
 }
 
+/// What [`ChannelAnalyzer::front_analysis`] is memoised on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FrontKey {
+    /// Running hash of every sample that entered the input history.
+    history: u64,
+    /// Hash of the frame's samples.
+    frame: u64,
+    ten_ms: bool,
+    prev_lag: Option<i32>,
+    force_unvoiced: bool,
+    ltp_capped: bool,
+}
+
+/// The rate-independent half of one frame's analysis.
+#[derive(Debug)]
+struct FrontAnalysis {
+    active: bool,
+    input_energy: f64,
+    nq: crate::silk_nlsf_quantize::NlsfQuantized,
+    a_q12: Vec<i32>,
+    a_hat: Vec<f64>,
+    voiced: bool,
+    ltp_symbols: Option<LtpSymbols>,
+    ltp_params: Option<LtpFrameParams>,
+    decoded_primary: Option<i32>,
+    /// White-noise gain of the quantised synthesis filter.
+    synth_noise_gain: f64,
+    /// RMS of the long-term prediction residual per subframe.
+    residual_rms: [f64; LTP_MAX_SUBFRAMES],
+    /// RMS of the input per subframe.
+    signal_rms: [f64; LTP_MAX_SUBFRAMES],
+}
+
+/// Entries the front-analysis memo keeps (three frames a packet, the
+/// regular and the redundancy pass, capped and uncapped).
+const FRONT_CACHE_ENTRIES: usize = 16;
+
+type FrontCache = Arc<Mutex<Vec<(FrontKey, Arc<FrontAnalysis>)>>>;
+
+/// 64-bit FNV-1a over the bit patterns of a block of samples.
+fn hash_samples(pcm: &[f32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &v in pcm {
+        h = (h ^ u64::from(v.to_bits())).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Chain a frame's hash into the running history hash.
+fn chain_hash(history: u64, frame: u64) -> u64 {
+    (history.rotate_left(17) ^ frame).wrapping_mul(0x0000_0100_0000_01b3)
+}
+
 /// One channel's fully analysed SILK frame: every Table-5 symbol
 /// (owned) plus the encoder's decode-mirror monitoring.
 #[derive(Debug, Clone, PartialEq)]
@@ -367,6 +421,10 @@ pub struct ChannelAnalyzer {
     d_lpc: usize,
     /// Input history (internal rate) for whitening + pitch lookback.
     hist: Vec<f64>,
+    /// Running hash of the samples that entered `hist`.
+    hist_chain: u64,
+    /// Memo of the rate-independent analysis, shared by clones.
+    front_cache: FrontCache,
     /// Carried §4.2.7.9 synthesis histories (decoder-authoritative).
     ltp_state: LtpSynthState,
     lpc_state: LpcSynthState,
@@ -427,6 +485,8 @@ impl ChannelAnalyzer {
             bandwidth,
             d_lpc,
             hist: vec![0.0; hist_len],
+            hist_chain: 0,
+            front_cache: Arc::new(Mutex::new(Vec::new())),
             ltp_state: LtpSynthState::new(bandwidth)?,
             lpc_state: LpcSynthState::new(bandwidth)?,
             core: crate::silk_decode_core::SilkCoreState::new(bandwidth)?,
@@ -447,6 +507,7 @@ impl ChannelAnalyzer {
         for v in self.hist.iter_mut() {
             *v = 0.0;
         }
+        self.hist_chain = 0;
         self.ltp_state.reset();
         self.lpc_state.reset();
         self.core.reset();
@@ -487,6 +548,7 @@ impl ChannelAnalyzer {
         self.hist.extend(pcm.iter().map(|&v| f64::from(v)));
         let cut = self.hist.len() - keep;
         self.hist.drain(..cut);
+        self.hist_chain = chain_hash(self.hist_chain, hash_samples(pcm));
         // The decoder conceals a frame it receives nothing for; run
         // the same concealment on the mirror so both sides hold the
         // same histories when coding resumes.
@@ -571,66 +633,56 @@ impl ChannelAnalyzer {
         self.prev_lag = None;
     }
 
-    /// Analyse one 20 ms internal-rate frame into a complete Table-5
-    /// symbol script (stereo header parts left `None`; the stereo
-    /// wrapper fills them). Advances every carried state. Equivalent to
-    /// [`Self::analyze_frame_at`] with `first_in_packet = true` (the
-    /// one-frame-per-packet case).
-    pub fn analyze_frame(&mut self, pcm: &[f32]) -> Result<AnalyzedFrame, Error> {
-        self.analyze_frame_at(pcm, true)
-    }
-
-    /// Analyse one 20 ms internal-rate frame as SILK frame
-    /// `first_in_packet ? 0 : k>0` of a (possibly multi-frame) Opus
-    /// frame, threading the intra-packet carried state exactly the way
-    /// the §4.2.6 regular-frame decode walk threads it:
-    ///
-    /// * **Gains** (§4.2.7.4): the packet's first frame codes its first
-    ///   subframe gain independently (floored against the cross-packet
-    ///   clamp base); later frames delta-code it against the previous
-    ///   frame's last subframe gain.
-    /// * **Pitch lag** (§4.2.7.6.1): the packet's first frame codes its
-    ///   primary lag absolutely; a later frame following a VOICED frame
-    ///   codes relative to that frame's decoded lag.
-    /// * **LTP scaling** (§4.2.7.6.3): present only on the packet's
-    ///   first frame.
-    /// * **VAD** (§4.2.3 / §4.2.7.3): derived from the signal — a frame
-    ///   whose RMS is below the activity floor is coded INACTIVE (frame
-    ///   type 0, VAD flag clear), skipping the pitch/LTP search.
-    pub fn analyze_frame_at(
-        &mut self,
+    /// Steps 0–3 of the frame analysis — activity, short-term
+    /// prediction (§5.2.3.4) with its §4.2.7.5 quantisation, pitch
+    /// (§5.2.3.2) and long-term prediction (§5.2.3.6) — which depend on
+    /// the input, the input history and the relative-lag base only.
+    /// The result is memoised by content, so every trial encode of one
+    /// packet's rate election (each on a clone of this analyzer) pays
+    /// for it once.
+    fn front_analysis(
+        &self,
         pcm: &[f32],
-        first_in_packet: bool,
-    ) -> Result<AnalyzedFrame, Error> {
-        self.analyze_frame_sized(pcm, first_in_packet, SilkFrameSize::TwentyMs)
-    }
-
-    /// [`Self::analyze_frame_at`] for an explicit SILK frame size: a
-    /// 20 ms frame (4 subframes) or the §4.2.2 single 10 ms frame
-    /// (2 subframes, whose §4.2.7.5.5 factor is not stored).
-    pub fn analyze_frame_sized(
-        &mut self,
-        pcm: &[f32],
-        first_in_packet: bool,
         frame_size: SilkFrameSize,
-    ) -> Result<AnalyzedFrame, Error> {
+        ltp_capped: bool,
+    ) -> Result<Arc<FrontAnalysis>, Error> {
+        let key = FrontKey {
+            history: self.hist_chain,
+            frame: hash_samples(pcm),
+            ten_ms: frame_size == SilkFrameSize::TenMs,
+            prev_lag: self.prev_lag,
+            force_unvoiced: self.force_unvoiced,
+            ltp_capped,
+        };
+        if let Ok(cache) = self.front_cache.lock()
+            && let Some((_, hit)) = cache.iter().find(|(k, _)| *k == key)
+        {
+            return Ok(Arc::clone(hit));
+        }
+        let fresh = Arc::new(self.front_analysis_uncached(pcm, frame_size, ltp_capped)?);
+        if let Ok(mut cache) = self.front_cache.lock() {
+            if cache.len() >= FRONT_CACHE_ENTRIES {
+                cache.remove(0);
+            }
+            cache.push((key, Arc::clone(&fresh)));
+        }
+        Ok(fresh)
+    }
+
+    fn front_analysis_uncached(
+        &self,
+        pcm: &[f32],
+        frame_size: SilkFrameSize,
+        ltp_capped: bool,
+    ) -> Result<FrontAnalysis, Error> {
         let n = subframe_samples(self.bandwidth)?;
         let num_subframes = match frame_size {
             SilkFrameSize::TenMs => 2usize,
             SilkFrameSize::TwentyMs => 4usize,
         };
         let frame_len = n * num_subframes;
-        if pcm.len() != frame_len {
-            return Err(Error::MalformedPacket);
-        }
         let (lag_min, lag_max, _) = lag_range(self.bandwidth)?;
         let hist_len = self.hist.len();
-
-        // §4.2.7.6.1: the packet's first frame always codes its lag
-        // absolutely — the relative base never crosses a packet.
-        if first_in_packet {
-            self.prev_lag = None;
-        }
 
         // ---- 0. Signal-activity (VAD) decision (§4.2.3). ----
         let input_energy: f64 = pcm.iter().map(|&v| (v as f64) * (v as f64)).sum();
@@ -703,7 +755,7 @@ impl ChannelAnalyzer {
             }
             // A rate-starved frame leaves the long-term loop to the
             // decoder's zero-pulse noise: keep its gain off unity.
-            let max_loop_gain = if self.rate_control && self.pulse_rms < TARGET_PULSE_RMS {
+            let max_loop_gain = if ltp_capped {
                 crate::silk_ltp_analysis::MAX_LOOP_GAIN
             } else {
                 f64::INFINITY
@@ -721,10 +773,8 @@ impl ChannelAnalyzer {
                 contour_index: pa.contour_index,
                 periodicity_index: lq.periodicity_index,
                 filter_indices: lq.filter_indices,
-                // §4.2.7.6.3: the scaling field rides only the packet's
-                // first frame; index 0 → the default 15565 (which is
-                // also what an absent field reconstructs to).
-                ltp_scaling_index: first_in_packet.then_some(0),
+                // Filled per use (§4.2.7.6.3: packet-first frames only).
+                ltp_scaling_index: None,
             };
             let params = LtpFrameParams {
                 pitch_lags: lags,
@@ -735,29 +785,14 @@ impl ChannelAnalyzer {
         } else {
             (None, None, [0i32; LTP_MAX_SUBFRAMES], None)
         };
-        // §4.2.7.6.1: only a VOICED frame arms relative lag coding for
-        // the next frame in the same packet.
-        self.prev_lag = decoded_primary;
-
-        // ---- 4. Gain selection (§4.2.7.4 quantize). ----
-        // Per-subframe LTP-filtered residual energy → the log gain
-        // whose dequantised value puts the pulses at TARGET_PULSE_RMS.
-        let signal_type = if voiced {
-            SignalType::Voiced
-        } else if active {
-            SignalType::Unvoiced
-        } else {
-            SignalType::Inactive
-        };
-        let mut desired = [0u8; LTP_MAX_SUBFRAMES];
         // White-noise gain of the quantised synthesis filter 1/A(z).
         let synth_noise_gain = {
             let a32: Vec<f32> = a_hat.iter().map(|&v| v as f32).collect();
             let g = prediction_gain(&a32);
             if g.is_finite() { g.max(1.0) } else { 1.0e3 }
         };
-        // Peak magnitude of the shaping synthesis filter 1/Wsyn the
-        // rate-controlled quantiser recolours its error through.
+        let mut residual_rms = [0.0f64; LTP_MAX_SUBFRAMES];
+        let mut signal_rms = [0.0f64; LTP_MAX_SUBFRAMES];
         for s in 0..num_subframes {
             let base = hist_len + s * n;
             let mut energy = 0.0f64;
@@ -771,7 +806,137 @@ impl ChannelAnalyzer {
                 }
                 energy += v * v;
             }
-            let mut rms = (energy / n as f64).sqrt();
+            residual_rms[s] = (energy / n as f64).sqrt();
+            let sig_energy: f64 = pcm[s * n..(s + 1) * n]
+                .iter()
+                .map(|&v| (v as f64) * (v as f64))
+                .sum();
+            signal_rms[s] = (sig_energy / n as f64).sqrt();
+        }
+        Ok(FrontAnalysis {
+            active,
+            input_energy,
+            nq,
+            a_q12,
+            a_hat,
+            voiced,
+            ltp_symbols,
+            ltp_params,
+            decoded_primary,
+            synth_noise_gain,
+            residual_rms,
+            signal_rms,
+        })
+    }
+
+    /// Analyse one 20 ms internal-rate frame into a complete Table-5
+    /// symbol script (stereo header parts left `None`; the stereo
+    /// wrapper fills them). Advances every carried state. Equivalent to
+    /// [`Self::analyze_frame_at`] with `first_in_packet = true` (the
+    /// one-frame-per-packet case).
+    pub fn analyze_frame(&mut self, pcm: &[f32]) -> Result<AnalyzedFrame, Error> {
+        self.analyze_frame_at(pcm, true)
+    }
+
+    /// Analyse one 20 ms internal-rate frame as SILK frame
+    /// `first_in_packet ? 0 : k>0` of a (possibly multi-frame) Opus
+    /// frame, threading the intra-packet carried state exactly the way
+    /// the §4.2.6 regular-frame decode walk threads it:
+    ///
+    /// * **Gains** (§4.2.7.4): the packet's first frame codes its first
+    ///   subframe gain independently (floored against the cross-packet
+    ///   clamp base); later frames delta-code it against the previous
+    ///   frame's last subframe gain.
+    /// * **Pitch lag** (§4.2.7.6.1): the packet's first frame codes its
+    ///   primary lag absolutely; a later frame following a VOICED frame
+    ///   codes relative to that frame's decoded lag.
+    /// * **LTP scaling** (§4.2.7.6.3): present only on the packet's
+    ///   first frame.
+    /// * **VAD** (§4.2.3 / §4.2.7.3): derived from the signal — a frame
+    ///   whose RMS is below the activity floor is coded INACTIVE (frame
+    ///   type 0, VAD flag clear), skipping the pitch/LTP search.
+    pub fn analyze_frame_at(
+        &mut self,
+        pcm: &[f32],
+        first_in_packet: bool,
+    ) -> Result<AnalyzedFrame, Error> {
+        self.analyze_frame_sized(pcm, first_in_packet, SilkFrameSize::TwentyMs)
+    }
+
+    /// [`Self::analyze_frame_at`] for an explicit SILK frame size: a
+    /// 20 ms frame (4 subframes) or the §4.2.2 single 10 ms frame
+    /// (2 subframes, whose §4.2.7.5.5 factor is not stored).
+    pub fn analyze_frame_sized(
+        &mut self,
+        pcm: &[f32],
+        first_in_packet: bool,
+        frame_size: SilkFrameSize,
+    ) -> Result<AnalyzedFrame, Error> {
+        let n = subframe_samples(self.bandwidth)?;
+        let num_subframes = match frame_size {
+            SilkFrameSize::TenMs => 2usize,
+            SilkFrameSize::TwentyMs => 4usize,
+        };
+        let frame_len = n * num_subframes;
+        if pcm.len() != frame_len {
+            return Err(Error::MalformedPacket);
+        }
+        let hist_len = self.hist.len();
+
+        // §4.2.7.6.1: the packet's first frame always codes its lag
+        // absolutely — the relative base never crosses a packet.
+        if first_in_packet {
+            self.prev_lag = None;
+        }
+
+        // Steps 0–3 (activity, short-term prediction, pitch, LTP) do
+        // not depend on the quantisation-rate knob beyond one switch,
+        // so the trial encodes of a packet's rate election share them.
+        let ltp_capped = self.rate_control && self.pulse_rms < TARGET_PULSE_RMS;
+        let front = self.front_analysis(pcm, frame_size, ltp_capped)?;
+        let FrontAnalysis {
+            active,
+            input_energy,
+            ref nq,
+            ref a_q12,
+            ref a_hat,
+            voiced,
+            ltp_symbols,
+            ltp_params,
+            decoded_primary,
+            synth_noise_gain,
+            residual_rms,
+            signal_rms,
+        } = *front;
+        let ltp_symbols = ltp_symbols.map(|mut sym| {
+            // §4.2.7.6.3: the scaling field rides only the packet's
+            // first frame; index 0 → the default 15565 (which is
+            // also what an absent field reconstructs to).
+            sym.ltp_scaling_index = first_in_packet.then_some(0);
+            sym
+        });
+        // §4.2.7.6.1: only a VOICED frame arms relative lag coding for
+        // the next frame in the same packet.
+        self.prev_lag = decoded_primary;
+
+        // Contiguous analysis buffer: [history | frame], f64.
+        let mut buf = Vec::with_capacity(hist_len + frame_len);
+        buf.extend_from_slice(&self.hist);
+        buf.extend(pcm.iter().map(|&v| v as f64));
+
+        // ---- 4. Gain selection (§4.2.7.4 quantize). ----
+        // Per-subframe LTP-filtered residual energy → the log gain
+        // whose dequantised value puts the pulses at TARGET_PULSE_RMS.
+        let signal_type = if voiced {
+            SignalType::Voiced
+        } else if active {
+            SignalType::Unvoiced
+        } else {
+            SignalType::Inactive
+        };
+        let mut desired = [0u8; LTP_MAX_SUBFRAMES];
+        for s in 0..num_subframes {
+            let mut rms = residual_rms[s];
             // Rate-controlled encodes floor the residual estimate at
             // a fraction of the subframe's SIGNAL level: on strongly
             // predictable content the open-loop residual can be
@@ -782,11 +947,7 @@ impl ChannelAnalyzer {
             // the signal, so the λ deadzone actually zeroes the
             // noise-level corrections.
             if self.rate_control {
-                let sig_energy: f64 = pcm[s * n..(s + 1) * n]
-                    .iter()
-                    .map(|&v| (v as f64) * (v as f64))
-                    .sum();
-                let sig_rms = (sig_energy / n as f64).sqrt();
+                let sig_rms = signal_rms[s];
                 rms = rms.max(sig_rms * RATE_RESIDUAL_FLOOR);
             }
             // e_raw ≈ res * 2^31 / gain_Q16 (see the module docs of
@@ -806,11 +967,7 @@ impl ChannelAnalyzer {
             // then decodes as tone-shaped noise at about the signal's
             // own level instead of many times above it.
             if self.rate_control {
-                let sig_energy: f64 = pcm[s * n..(s + 1) * n]
-                    .iter()
-                    .map(|&v| (v as f64) * (v as f64))
-                    .sum();
-                let sig_rms = (sig_energy / n as f64).sqrt();
+                let sig_rms = signal_rms[s];
                 let offset = f64::from(crate::silk_excitation::quantization_offset_q23(
                     signal_type,
                     QuantizationOffsetType::Low,
@@ -957,7 +1114,7 @@ impl ChannelAnalyzer {
                     QuantizationOffsetType::Low,
                     0,
                     &gains_q16_arr[..num_subframes],
-                    &a_q12,
+                    a_q12,
                     ltp_params.as_ref(),
                     &quant_target,
                     &rate,
@@ -974,7 +1131,7 @@ impl ChannelAnalyzer {
                     0,
                     self.nsq_states,
                     &gains_q16_arr[..num_subframes],
-                    &a_q12,
+                    a_q12,
                     ltp_params.as_ref(),
                     &quant_target,
                     &rate,
@@ -996,7 +1153,7 @@ impl ChannelAnalyzer {
                     QuantizationOffsetType::Low,
                     0,
                     &gains_q16_arr[..num_subframes],
-                    &a_q12,
+                    a_q12,
                     ltp_params.as_ref(),
                     &quant_target,
                     &rate,
@@ -1064,7 +1221,7 @@ impl ChannelAnalyzer {
                 ltp_scaling_q14: ltp_params
                     .as_ref()
                     .map_or(0, |p| i32::from(p.ltp_scaling_q14)),
-                a_q12_second: &a_q12,
+                a_q12_second: a_q12,
                 a_q12_first: None,
                 nlsf_interp_flag: false,
                 e_q23: &e_q23,
@@ -1078,6 +1235,7 @@ impl ChannelAnalyzer {
         self.hist.extend(pcm.iter().map(|&v| v as f64));
         let cut = self.hist.len() - hist_len;
         self.hist.drain(..cut);
+        self.hist_chain = chain_hash(self.hist_chain, hash_samples(pcm));
 
         Ok(AnalyzedFrame {
             header: SilkHeaderSymbols {

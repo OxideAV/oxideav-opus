@@ -8,6 +8,11 @@
 //! energy below 3.2 kHz, so the narrowest coded bandwidth still
 //! carries all of it and one tolerance serves every bandwidth.
 //!
+//! An optimised build runs the full matrix (704 cells: four signals,
+//! two bitrates per bandwidth, 0.84 s clips). An unoptimised build —
+//! where the predictive layers encode at about real time — drops the
+//! sweep and shortens the clips to 0.48 s (528 cells).
+//! `LEVEL_MATRIX_FULL=1` / `=0` overrides the choice;
 //! `LEVEL_MATRIX_REPORT=1` prints one line per cell.
 
 use oxideav_opus::decoder::OpusDecoder;
@@ -15,8 +20,24 @@ use oxideav_opus::opus_encoder::{Application, OpusEncoder};
 use oxideav_opus::{Bandwidth, Mode};
 
 const RATE: usize = 48_000;
-/// Clip length in samples (0.84 s — a multiple of every packet size).
-const LEN: usize = RATE * 21 / 25;
+/// Whether the full matrix runs (see the file header).
+fn full_matrix() -> bool {
+    match std::env::var("LEVEL_MATRIX_FULL").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => !cfg!(debug_assertions),
+    }
+}
+
+/// Clip length in samples (0.84 s or 0.48 s — multiples of every
+/// packet size).
+fn clip_len() -> usize {
+    if full_matrix() {
+        RATE * 21 / 25
+    } else {
+        RATE * 12 / 25
+    }
+}
 
 struct Lcg(u32);
 impl Lcg {
@@ -41,16 +62,17 @@ enum Signal {
 }
 
 fn signal(kind: Signal) -> Vec<f64> {
+    let len = clip_len();
     let tau = std::f64::consts::TAU;
     let mut rng = Lcg(0x1234_5678);
     let t = |i: usize| i as f64 / RATE as f64;
     match kind {
-        Signal::Tone => (0..LEN)
+        Signal::Tone => (0..len)
             .map(|i| 0.08 * (tau * 440.0 * t(i)).sin())
             .collect(),
         Signal::Sweep => {
-            let dur = LEN as f64 / RATE as f64;
-            (0..LEN)
+            let dur = len as f64 / RATE as f64;
+            (0..len)
                 .map(|i| {
                     let ph = tau * 250.0 * dur / 12f64.ln() * (12f64.powf(t(i) / dur) - 1.0);
                     0.08 * ph.sin()
@@ -61,7 +83,7 @@ fn signal(kind: Signal) -> Vec<f64> {
             let partials: Vec<(f64, f64)> = (0..160)
                 .map(|_| (150.0 + 2950.0 * rng.unit(), tau * rng.unit()))
                 .collect();
-            (0..LEN)
+            (0..len)
                 .map(|i| {
                     let mut v = 0.0;
                     for &(f, p) in &partials {
@@ -71,7 +93,7 @@ fn signal(kind: Signal) -> Vec<f64> {
                 })
                 .collect()
         }
-        Signal::Speech => (0..LEN)
+        Signal::Speech => (0..len)
             .map(|i| {
                 let ti = t(i);
                 let syll = (tau * 3.0 * ti).sin();
@@ -212,7 +234,13 @@ fn sweep_mode(mode: Mode, cells: &[(Bandwidth, &[u16], &[u32])]) {
     let report = std::env::var_os("LEVEL_MATRIX_REPORT").is_some();
     let mut failures = Vec::new();
     let mut count = 0usize;
-    for kind in [Signal::Tone, Signal::Sweep, Signal::Noise, Signal::Speech] {
+    let full = full_matrix();
+    let kinds: &[Signal] = if full {
+        &[Signal::Tone, Signal::Sweep, Signal::Noise, Signal::Speech]
+    } else {
+        &[Signal::Tone, Signal::Noise, Signal::Speech]
+    };
+    for &kind in kinds {
         let x = signal(kind);
         for &(bandwidth, durations, rates) in cells {
             for &tenths in durations {

@@ -74,14 +74,22 @@ pub(crate) const MAX_LOOP_GAIN: f64 = 0.95;
 /// Peak magnitude of the tap polynomial `Σ b[k]·z^-k` on the unit
 /// circle (Q7 taps), sampled densely enough for five taps.
 pub(crate) fn peak_loop_gain(taps_q7: &[i8; LTP_FILTER_TAPS]) -> f64 {
+    // cos / sin of `w·k` on the 49-point grid, computed once.
+    static GRID: std::sync::OnceLock<[[(f64, f64); LTP_FILTER_TAPS]; 49]> =
+        std::sync::OnceLock::new();
+    let grid = GRID.get_or_init(|| {
+        core::array::from_fn(|step| {
+            let w = std::f64::consts::PI * step as f64 / 48.0;
+            core::array::from_fn(|k| ((w * k as f64).cos(), (w * k as f64).sin()))
+        })
+    });
     let mut peak = 0.0f64;
-    for step in 0..=48 {
-        let w = std::f64::consts::PI * f64::from(step) / 48.0;
+    for row in grid {
         let (mut re, mut im) = (0.0f64, 0.0f64);
-        for (k, &t) in taps_q7.iter().enumerate() {
+        for (&t, &(cos, sin)) in taps_q7.iter().zip(row) {
             let b = f64::from(t) / 128.0;
-            re += b * (w * k as f64).cos();
-            im -= b * (w * k as f64).sin();
+            re += b * cos;
+            im -= b * sin;
         }
         peak = peak.max((re * re + im * im).sqrt());
     }
@@ -181,7 +189,7 @@ pub fn ltp_analysis_capped(
             let mut sub_best = (0u8, f64::MAX);
             for idx in 0..cb_len as u8 {
                 let taps = ltp_filter_taps_q7(p, idx)?;
-                if idx > 0 && peak_loop_gain(&taps) > max_loop_gain {
+                if idx > 0 && max_loop_gain.is_finite() && peak_loop_gain(&taps) > max_loop_gain {
                     continue;
                 }
                 let b: [f64; LTP_FILTER_TAPS] = core::array::from_fn(|k| taps[k] as f64 / 128.0);
