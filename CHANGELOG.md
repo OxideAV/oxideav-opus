@@ -12,6 +12,36 @@ All notable changes to `oxideav-opus` are recorded here.
   gain dip that lands it exactly on full scale instead of a flat-topped
   wave. Output that stays in range is bit-identical. `set_soft_clip(false)`
   restores the hard saturation of the RFC 6716 reference decoder.
+- Float decode straight from the unquantised synthesis:
+  `OpusDecoder::decode_packet_f32`, `decode_self_delimited_packet_f32`,
+  `conceal_loss_f32`, returning `DecodedAudioF32`. No 16-bit rounding,
+  no clipping (values may exceed ±1.0). The registry's F32/F64 layouts
+  use it.
+- Registry decoder option `soft-clip` (`OpusDecoderOptions`, default on).
+- RFC 8251 §10 phase-inversion disable:
+  `OpusDecoder::set_phase_inversion_disabled`, also on `MultistreamDecoder`.
+- RFC 7845 §5.2 comment header: `OpusTags` (`parse`, `compose`, `values`,
+  R128 gain helpers), `OpusTagsError`, `OPUS_TAGS_MAGIC`.
+- `SpeakerPosition` and `OpusHead::speaker_positions`,
+  `OpusHead::is_defined_mapping_family`, `ChannelMappingTable::validate`,
+  `MultistreamDecoder::conceal_loss`.
+- Encoder: DC removal on the SILK input (the RFC 6716 Figure 20
+  high-pass reduced to DC); zero-mean input is unchanged.
+- Tests: framing, decoder and encoder compliance sweeps; a waveform gate
+  against the RFC 8251-patched Appendix A reference decoder; a
+  `packet_framing` fuzz target.
+
+### Changed
+
+- Hard CBR packets are now exactly bitrate × duration in every
+  configuration. A frame that cannot fit first drops to coarser SILK
+  coding, then sheds in-band FEC, then transition redundancy, and as a
+  last resort is sent as a padded zero-length frame (concealed).
+- `set_bitrate` / `set_frame_tenths_ms` accept every bitrate × duration
+  combination (they failed at e.g. 6 kb/s × 2.5 ms and left the rate
+  controller stale).
+- The `OpusHead` output gain is applied before the 16-bit clip.
+- `pad_packet_to` accepts a TOC-only packet.
 
 ### Fixed
 
@@ -19,6 +49,24 @@ All notable changes to `oxideav-opus` are recorded here.
   by `OpusPacket::parse`, `parse_self_delimited` and every decode path.
   The frame count was only capped at 48 regardless of frame size, so
   `[0x1b, 0x30]` (48 × 60 ms) decoded to 2.88 s of audio from 2 bytes.
+- `decode_packet_fec` continues the decode state instead of starting
+  from a fresh SILK decoder: the recovered frame went from 1 dB to
+  30 dB SNR against the loss-free decode on `fec-on.opus`.
+- Multistream: a stereo packet in a mono stream is averaged (it kept
+  only the left channel); every sub-packet is parsed and the equal-
+  duration rule checked before any stream decoder changes state; an
+  invalid hand-built mapping table returns an error instead of
+  panicking; empty multistream packets in the registry are concealed
+  instead of dropped.
+- RFC 8251 §4: the padding-length chain is bounded as it is read (no
+  overflow on 32-bit targets); the composers return `MalformedPacket`
+  for unallocatable padding instead of aborting.
+- RFC 8251 §6: SILK LPC step-down saturates before the 32-bit range
+  test.
+- Encoder: SILK 40/60 ms frames (with redundancy) stay within 1275
+  bytes (R2); forced mode/bandwidth changes apply immediately instead
+  of after the 1.5 s signal-analysis hold; DC input no longer runs SILK
+  far over budget into `MalformedPacket`.
 
 ## [0.1.0](https://github.com/OxideAV/oxideav-opus/compare/v0.0.17...v0.1.0) - 2026-12-07
 

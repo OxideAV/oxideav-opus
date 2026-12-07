@@ -47,8 +47,10 @@
 //! * the result and record structs [`DecodedAudio`], [`FecRecovered`],
 //!   [`FrameOutcome`], [`MultistreamAudio`], [`OpusFrameRouting`],
 //!   [`OpusTocByte`], [`OpusHead`], [`ChannelMappingTable`],
-//!   [`StreamPacket`], [`SelfDelimitedParse`] and `OpusEncoderOptions`
+//!   [`StreamPacket`], [`SelfDelimitedParse`], [`DecodedAudioF32`],
+//!   [`OpusTags`], `OpusEncoderOptions` and `OpusDecoderOptions`
 //!   (`#[non_exhaustive]`: build them through their constructors);
+//! * [`OpusTagsError`] and [`SpeakerPosition`] (`#[non_exhaustive]`);
 //! * methods on every type.
 //!
 //! Fixed on purpose: [`Mode`], [`Bandwidth`], [`ChannelMapping`],

@@ -40,19 +40,24 @@ oxideav-opus = { version = "0.1", default-features = false }
 - Output at 48 kHz or any §4.2.9 rate (8 / 12 / 16 / 24 kHz).
 - In-band FEC (`decode_packet_fec`), loss concealment (`conceal_loss`),
   DTX, and the §4.5 mode-transition machinery.
-- RFC 7845 multichannel: `OpusHead` parse/compose, channel mapping
-  families 0 / 1 / 255, `MultistreamDecoder`, pre-skip and output gain.
+- RFC 7845: `OpusHead` and `OpusTags` parse/compose, channel mapping
+  families 0 / 1 / 255 (reserved families read as 255), speaker
+  positions, `MultistreamDecoder`, pre-skip and output gain.
+- Float output straight from the synthesis (`decode_packet_f32`): no
+  16-bit rounding, no clipping.
 - Output formats via the registry: S16 (default), S32, F32, F64, packed
   or planar.
-- Soft clipping of output beyond full scale (on by default;
-  `set_soft_clip(false)` gives the reference decoder's hard saturation).
+- Soft clipping of 16-bit output beyond full scale (on by default;
+  `set_soft_clip(false)`, or the registry option `soft-clip=false`, gives
+  the reference decoder's hard saturation).
+- RFC 8251 updates, including the optional phase-inversion disable.
 
 **Encoder**
 - One streaming `OpusEncoder` over SILK-only, Hybrid and CELT-only
   arms. Mode and bandwidth are chosen automatically from bitrate,
   application and a speech/music signal analyser, or forced.
-- 6–510 kb/s; 2.5–60 ms packets; VBR, constrained VBR and exact hard
-  CBR; in-band FEC with a packet-loss knob; DTX; complexity 0–10.
+- 6–510 kb/s at any packet duration from 2.5 to 60 ms; VBR, constrained
+  VBR and hard CBR (every packet exactly bitrate × duration); in-band FEC with a packet-loss knob; DTX; complexity 0–10.
 - RFC 6716 Figure 18 mode transitions with redundant CELT frames.
 - Input S16 or float (`encode_frame_f32`). The registry encoder also
   accepts S8/U8/S24/S32/F64 and planar layouts at 8–48 kHz.
@@ -79,10 +84,15 @@ Validation uses only black-box tool runs (`opusdec`, `opusenc`,
 | … and decoded identically by the reference (`Q ≥ 0`, SNR ≥ 40 dB) | 1 707 / 1 840 |
 
 Most mismatches come from concealed audio, which no specification
-defines (empty frames, DTX comfort noise). Fifteen are a real
-disagreement with the reference decoder on a pure sine sweep at
-6–16 kb/s. An independent decoder (`ffmpeg -c:a opus`) matches this
-crate to one LSB on those, so the cause is still open.
+defines (empty frames, DTX comfort noise). Fifteen are a pure sine
+sweep at 6–16 kb/s whose decode exceeds 16-bit full scale: decoders
+clip it differently (the RFC leaves clipping open). With hard clipping
+this crate matches the RFC 8251 reference decoder at about 100 dB on
+those streams.
+
+Every packet the encoder emits passes RFC 6716 §3 (R1–R7) across the
+mode × bandwidth × duration × rate matrix, and the Appendix A reference
+decoder agrees on the final range of 4 800 sampled packets.
 
 Encoder quality against the source, in hard CBR next to `opusenc` at
 equal rate (mean of ten 10 s synthetic clips, decoded by `opusdec`):
