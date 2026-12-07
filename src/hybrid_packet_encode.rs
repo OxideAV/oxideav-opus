@@ -468,6 +468,17 @@ fn finish_hybrid_celt<S: PcmSample>(
             (red_bytes - HYBRID_REDUNDANCY_SIZE_BASELINE_BYTES) as u32,
             256,
         );
+        // §4.5.1.3: the decoder shrinks its buffer by the redundant
+        // bytes, and a main layer whose (shrunk) size no longer holds
+        // what was already read (SILK plus these symbols) is invalid
+        // — the Appendix A listing drops the redundancy and decodes
+        // nothing past it. The 37-bit window is measured against the
+        // whole frame, so it does not guarantee this; refuse the plan
+        // (the CELT state is still untouched) rather than emit a
+        // frame whose budgets disagree.
+        if re.tell() > (payload_bytes - red_bytes) as u32 * 8 {
+            return Err(Error::MalformedPacket);
+        }
         plan
     } else {
         if window_open {
@@ -1812,8 +1823,10 @@ mod tests {
 
     /// §4.5.1.1: a planned redundant frame whose SILK layer leaves
     /// fewer than 37 bits is refused (the decoder could not read its
-    /// flag), never silently dropped; with the window open the same
-    /// plan is carried.
+    /// flag), never silently dropped; so is one whose flag fits but
+    /// whose main layer, shrunk by the redundant bytes (§4.5.1.3),
+    /// cannot hold the SILK layer plus the redundancy symbols. With
+    /// room for both the same plan is carried.
     #[test]
     fn redundancy_without_the_37_bit_window_is_refused() {
         let pcm: Vec<i16> = (0..960)
@@ -1824,7 +1837,19 @@ mod tests {
         let (toc, re) = enc.encode_silk_layer(&pcm16).unwrap();
         let silk_bytes = (re.tell() as usize).div_ceil(8);
         let red = REDUNDANT_FRAME_MIN_BYTES + 8;
-        // 2 bytes past SILK + redundancy: < 37 bits for the flag.
+        // 2 bytes past SILK: < 37 bits for the flag.
+        let mut closed = enc.clone();
+        let r = closed.finish_with_celt(
+            &pcm,
+            toc,
+            re.clone(),
+            silk_bytes + 2,
+            RedundancyPlan::End { bytes: red },
+        );
+        assert!(r.is_err(), "closed window must refuse the plan");
+        // 2 bytes past SILK + redundancy: the window (measured on the
+        // whole frame) is open, but the ~21 bits of redundancy
+        // symbols overrun the shrunk main layer.
         let mut tight = enc.clone();
         let r = tight.finish_with_celt(
             &pcm,
@@ -1833,7 +1858,7 @@ mod tests {
             silk_bytes + red + 2,
             RedundancyPlan::End { bytes: red },
         );
-        assert!(r.is_err(), "closed window must refuse the plan");
+        assert!(r.is_err(), "main-layer overrun must refuse the plan");
         let r = enc.finish_with_celt(
             &pcm,
             toc,
@@ -1851,6 +1876,112 @@ mod tests {
         let redundant = enc.celt.redundant_rng();
         assert_ne!(redundant, 0);
         assert_eq!(dec.final_range(), main ^ redundant);
+    }
+
+    /// A tight-budget test signal: a tone, LCG noise and (on odd
+    /// frames) a click, so frames go transient and non-transient.
+    fn tight_budget_frame(frame: usize, n: usize, channels: usize) -> Vec<i16> {
+        let mut seed = 0x1234_5678u32 ^ (frame as u32).wrapping_mul(0x9e37_79b9);
+        (0..n * channels)
+            .map(|k| {
+                let i = (frame * n + k / channels) as f64;
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = f64::from((seed >> 16) as i16) * 0.25;
+                let tone = 9_000.0 * (i * (0.03 + 0.01 * (k % channels) as f64)).sin();
+                let click = if frame % 2 == 1 && (k / channels) == n / 2 {
+                    20_000.0
+                } else {
+                    0.0
+                };
+                (tone + noise + click).clamp(-32_768.0, 32_767.0) as i16
+            })
+            .collect()
+    }
+
+    /// Every way the CELT layer is finished at a tight budget —
+    /// payloads from SILK + redundancy up through a few dozen bytes,
+    /// with and without end-position redundancy, mono and stereo,
+    /// 10 and 20 ms — stays inside the main layer (the
+    /// `hybrid CELT layer bust` debug assertion) or is refused, and
+    /// each carried frame decodes to the encoder's final range.
+    #[test]
+    fn tight_hybrid_budgets_never_overrun_the_main_layer() {
+        let plans = [
+            0usize,
+            REDUNDANT_FRAME_MIN_BYTES,
+            REDUNDANT_FRAME_MIN_BYTES + 8,
+        ];
+        let mut carried = 0usize;
+        for &(bw, tenths) in &[(Bandwidth::Fb, 200u16), (Bandwidth::Swb, 100)] {
+            for stereo in [false, true] {
+                let channels = 1 + usize::from(stereo);
+                let mut mono = HybridEncoderMono::new(bw, tenths).unwrap();
+                let mut st = HybridEncoderStereo::new(bw, tenths).unwrap();
+                let n = usize::from(tenths) * 48 / 10;
+                let mut dec = crate::decoder::OpusDecoder::new();
+                for frame in 0..3 {
+                    let pcm = tight_budget_frame(frame, n, channels);
+                    let (toc, re) = if stereo {
+                        let (l, r) = st.decimate(&pcm);
+                        st.encode_silk_layer(&l, &r).unwrap()
+                    } else {
+                        let p16 = mono.decimate(&pcm);
+                        mono.encode_silk_layer(&p16).unwrap()
+                    };
+                    let silk_bytes = (re.tell() as usize).div_ceil(8);
+                    for &red in &plans {
+                        for extra in (0..24).chain([32, 48, 80]) {
+                            let payload = silk_bytes + red + extra;
+                            if payload > MAX_FRAME_BYTES {
+                                continue;
+                            }
+                            let plan = if red == 0 {
+                                RedundancyPlan::None
+                            } else {
+                                RedundancyPlan::End { bytes: red }
+                            };
+                            let (r, celt) = if stereo {
+                                let mut e = st.clone();
+                                let r = e.finish_with_celt(&pcm, toc, re.clone(), payload, plan);
+                                (r, e.celt)
+                            } else {
+                                let mut e = mono.clone();
+                                let r = e.finish_with_celt(&pcm, toc, re.clone(), payload, plan);
+                                (r, e.celt)
+                            };
+                            let Ok(packet) = r else {
+                                assert!(red > 0, "a plain frame is never refused");
+                                continue;
+                            };
+                            assert_eq!(packet.len(), 1 + payload);
+                            let mut d = dec.clone();
+                            d.decode_packet(&packet).unwrap();
+                            let want = if red == 0 {
+                                celt.frame_rng()
+                            } else {
+                                celt.frame_rng() ^ celt.redundant_rng()
+                            };
+                            assert_eq!(
+                                d.final_range(),
+                                want,
+                                "stereo={stereo} bw={bw:?} frame={frame} red={red} payload={payload}"
+                            );
+                            carried += 1;
+                        }
+                    }
+                    // Commit a plain mid-rate frame to move the stream on.
+                    let payload = silk_bytes + 40;
+                    let packet = if stereo {
+                        st.finish_with_celt(&pcm, toc, re, payload, RedundancyPlan::None)
+                    } else {
+                        mono.finish_with_celt(&pcm, toc, re, payload, RedundancyPlan::None)
+                    }
+                    .unwrap();
+                    dec.decode_packet(&packet).unwrap();
+                }
+            }
+        }
+        assert!(carried > 300, "only {carried} frames carried");
     }
 
     #[test]

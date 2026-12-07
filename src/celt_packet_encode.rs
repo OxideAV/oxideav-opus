@@ -441,6 +441,48 @@ mod tests {
         assert!(e.encode_packet(&pcm[..100], 100).is_err());
     }
 
+    /// Every CELT-only frame size and channel count at budgets from
+    /// the 2-byte minimum up stays within its payload (the
+    /// `budget bust` debug assertion) and decodes, across tonal,
+    /// noisy and transient frames.
+    #[test]
+    fn tight_celt_budgets_never_overrun_the_payload() {
+        for tenths in [25u16, 50, 100, 200] {
+            for stereo in [false, true] {
+                let channels = 1 + usize::from(stereo);
+                let mut e = CeltEncoder::new(Bandwidth::Fb, tenths, stereo).unwrap();
+                let mut dec = crate::decoder::OpusDecoder::new();
+                let n = e.frame_samples();
+                let mut seed = 0x2545_f491u32;
+                let mut frame = 0usize;
+                for payload in (2..40).chain([60, 100, 160]) {
+                    for _ in 0..2 {
+                        let pcm: Vec<i16> = (0..n * channels)
+                            .map(|k| {
+                                let i = (frame * n + k / channels) as f64;
+                                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                                let noise = f64::from((seed >> 16) as i16) * 0.2;
+                                let w = 0.02 + 0.015 * (k % channels) as f64;
+                                let tone = 8_000.0 * (i * w).sin();
+                                let click = if frame % 3 == 2 && k / channels == n / 3 {
+                                    24_000.0
+                                } else {
+                                    0.0
+                                };
+                                (tone + noise + click).clamp(-32_768.0, 32_767.0) as i16
+                            })
+                            .collect();
+                        let (packet, _) = e.encode_packet(&pcm, payload).unwrap();
+                        assert_eq!(packet.len(), 1 + payload);
+                        let out = dec.decode_packet(&packet).unwrap();
+                        assert_eq!(out.samples_per_channel(), n);
+                        frame += 1;
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn digital_silence_encodes_and_decodes_as_celt_silence() {
         let mut e = CeltEncoder::new(Bandwidth::Fb, 200, false).unwrap();
