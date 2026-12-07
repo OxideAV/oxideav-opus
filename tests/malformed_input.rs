@@ -30,8 +30,8 @@
 //!   length) rejected.
 //! * **R4** — code-2 packets with various length-byte truncations
 //!   plus the length-exceeds-remaining edge.
-//! * **R5** — code-3 packets with `M = 0` rejected; `M > 48`
-//!   rejected by the high-bits constraint.
+//! * **R5** — code-3 packets with `M = 0` or more than 120 ms of
+//!   audio (`M` × the TOC frame size) rejected, for all 32 configs.
 //! * **R6** — CBR code-3 packets where `R` (the post-header,
 //!   post-padding budget) is not a non-negative integer multiple of
 //!   `M`.
@@ -177,31 +177,60 @@ fn r4_code2_length_byte_truncations_rejected() {
     assert_eq!(parsed.frames()[1].len(), 0);
 }
 
-/// RFC 6716 §3.4 [R5]: code-3 packets contain at least one frame
-/// (`M ≥ 1`) but no more than 48 frames worth of audio (per the
-/// §3.2.5 cap, since 120 ms / 2.5 ms = 48).
-///
-/// We probe `M = 0` (R5 violation: zero frames) and confirm that
-/// every `M ∈ 1..=MAX_FRAMES_PER_PACKET` produces a parser that
-/// either succeeds or fails on a downstream R6 / R7 constraint, but
-/// never on R5 alone.
-#[test]
-fn r5_code3_frame_count_zero_rejected() {
-    // M = 0: frame-count byte = 0x00 ⇒ v=0, p=0, M=0.
-    let p = [3u8, 0x00];
-    assert!(OpusPacket::parse(&p).is_err(), "R5: M=0");
+/// Largest code-3 frame count R5 allows at `toc`'s frame size:
+/// 120 ms of audio (48 frames of 2.5 ms, 2 frames of 60 ms).
+fn max_code3_frames(toc: u8) -> u8 {
+    (1200 / OpusTocByte::from_byte(toc).frame_size_tenths_ms) as u8
+}
 
-    // M = 1..=48 with CBR R=0 (body of just the frame-count byte +
-    // zero frames of zero bytes each ⇒ R=0, R%M=0, accepted).
-    for m in 1u8..=MAX_FRAMES_PER_PACKET {
-        let p = [3u8, m]; // v=0, p=0, M=m
-        let parsed = OpusPacket::parse(&p)
-            .unwrap_or_else(|e| panic!("R5: M={m} should be accepted (got {e})"));
-        assert_eq!(parsed.frames().len(), m as usize);
-        for f in parsed.frames() {
-            assert_eq!(f.len(), 0, "R=0 ⇒ each frame is 0 bytes");
+/// RFC 6716 §3.4 [R5]: code-3 packets contain at least one frame
+/// (`M ≥ 1`) and no more than 120 ms of audio, so the frame-count cap
+/// depends on the TOC's frame size.
+///
+/// For every one of the 32 configurations: `M = 0` is rejected, every
+/// `M` up to 120 ms is accepted (CBR, R = 0, zero-length frames), and
+/// every larger `M` is rejected.
+#[test]
+fn r5_code3_frame_count_bounded_by_duration() {
+    for config in 0u8..32 {
+        let toc = (config << 3) | 3; // mono, code 3
+        let max = max_code3_frames(toc);
+        assert!(
+            OpusPacket::parse(&[toc, 0x00]).is_err(),
+            "R5: config {config} M=0"
+        );
+        for m in 1u8..=63 {
+            let packet = [toc, m]; // v=0, p=0, M=m
+            let result = OpusPacket::parse(&packet);
+            if m <= max {
+                let parsed = result.unwrap_or_else(|e| {
+                    panic!("R5: config {config} M={m} should be accepted (got {e})")
+                });
+                assert_eq!(parsed.frames().len(), m as usize);
+                assert!(parsed.frames().iter().all(|f| f.is_empty()));
+            } else {
+                assert!(result.is_err(), "R5: config {config} M={m} exceeds 120 ms");
+            }
         }
     }
+    assert_eq!(max_code3_frames(0x1b), 2); // 60 ms SILK frames
+    assert_eq!(max_code3_frames(0x83), MAX_FRAMES_PER_PACKET); // 2.5 ms CELT frames
+}
+
+/// A 2-byte code-3 packet claiming 48 frames of 60 ms (2.88 s) is
+/// rejected by every decode entry point instead of producing audio.
+#[test]
+fn r5_overlong_packet_rejected_by_decoder() {
+    let packet = [0x1b, 0x30];
+    assert!(OpusPacket::parse(&packet).is_err());
+    assert!(OpusDecoder::new().decode_packet(&packet).is_err());
+    assert!(OpusDecoder::new().decode_packet_fec(&packet).is_err());
+    assert!(oxideav_opus::parse_self_delimited(&[0x1b, 0x30, 0x00]).is_err());
+    // 2 × 60 ms = 120 ms is the limit and still decodes.
+    let audio = OpusDecoder::new()
+        .decode_packet(&[0x1b, 0x02])
+        .expect("120 ms");
+    assert_eq!(audio.pcm.len() / audio.channels as usize, 5760);
 }
 
 /// RFC 6716 §3.4 [R6]: a CBR code-3 packet has `R = N - 2 - P` as a
@@ -460,14 +489,12 @@ fn code3_minimal_two_byte_packet_sweep_no_panic() {
         let pp = fc & 0x40 != 0;
         let m = fc & 0x3F;
         let result = OpusPacket::parse(&p);
-        // Acceptance precondition: M in 1..=48 per R5 (the §3.2.5
-        // frame-count field is 6 bits ⇒ 0..=63 raw, but values
-        // 49..=63 violate R5's "no more than 120 ms total" cap and
-        // are rejected by `MAX_FRAMES_PER_PACKET`), no padding (no
+        // Acceptance precondition: M within R5's 120 ms (TOC 3 is
+        // 10 ms SILK frames, so M in 1..=12), no padding (no
         // padding-length byte fits in zero-body), and not VBR with
         // M>=2 (no length bytes fit either). VBR M=1 is also OK
         // because no length sequences are needed when M=1.
-        let must_accept = (1..=MAX_FRAMES_PER_PACKET).contains(&m) && !pp && (!v || m == 1);
+        let must_accept = (1..=max_code3_frames(3)).contains(&m) && !pp && (!v || m == 1);
         if must_accept {
             let parsed = result.unwrap_or_else(|e| {
                 panic!("fc=0x{fc:02X} v={v} p={pp} M={m}: expected accept ({e})")

@@ -55,7 +55,7 @@
 //! are the only inputs.
 
 use crate::Error;
-use crate::frames::{MAX_FRAME_BYTES, MAX_FRAMES_PER_PACKET, OpusPacket, decode_length};
+use crate::frames::{MAX_FRAME_BYTES, OpusPacket, code3_frame_count_valid, decode_length};
 use crate::toc::{FrameCountCode, OpusTocByte};
 
 /// Result of parsing one self-delimited Opus packet from a buffer.
@@ -114,7 +114,7 @@ pub fn parse_self_delimited(buffer: &[u8]) -> Result<SelfDelimitedParse<'_>, Err
         FrameCountCode::One => parse_sd_code0(buffer, &mut cursor)?,
         FrameCountCode::TwoEqual => parse_sd_code1(buffer, &mut cursor)?,
         FrameCountCode::TwoUnequal => parse_sd_code2(buffer, &mut cursor)?,
-        FrameCountCode::Arbitrary => parse_sd_code3(buffer, &mut cursor)?,
+        FrameCountCode::Arbitrary => parse_sd_code3(buffer, &mut cursor, toc.frame_size_tenths_ms)?,
     };
 
     let packet = OpusPacket::new_self_delim(toc, frames, padding);
@@ -182,6 +182,7 @@ fn parse_sd_code2<'a>(
 fn parse_sd_code3<'a>(
     buffer: &'a [u8],
     cursor: &mut usize,
+    frame_size_tenths_ms: u16,
 ) -> Result<(Vec<&'a [u8]>, usize), Error> {
     let fc = *buffer.get(*cursor).ok_or(Error::MalformedPacket)?;
     *cursor += 1;
@@ -190,7 +191,7 @@ fn parse_sd_code3<'a>(
     let v_bit = fc & 0x80 != 0;
     let p_bit = fc & 0x40 != 0;
     let m = fc & 0x3F;
-    if m == 0 || m > MAX_FRAMES_PER_PACKET {
+    if !code3_frame_count_valid(m, frame_size_tenths_ms) {
         return Err(Error::MalformedPacket);
     }
     let m = m as usize;

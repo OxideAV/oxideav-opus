@@ -34,6 +34,13 @@ pub const MAX_FRAME_BYTES: usize = 1275;
 /// maximum frame count for any frame size to 48 (for 2.5 ms frames)".
 pub const MAX_FRAMES_PER_PACKET: u8 = 48;
 
+/// RFC 6716 §3.2.5 [R5] for a code-3 frame count `m`: at least one
+/// frame, and no more than 120 ms of audio at the TOC's frame size.
+/// (48 frames is only legal for 2.5 ms frames; 60 ms frames allow 2.)
+pub(crate) fn code3_frame_count_valid(m: u8, frame_size_tenths_ms: u16) -> bool {
+    m != 0 && u32::from(m) * u32::from(frame_size_tenths_ms) <= 1200
+}
+
 /// A fully-parsed Opus packet: TOC byte plus the per-frame slices
 /// recovered by walking the §3.2 frame-packing layer.
 ///
@@ -67,7 +74,7 @@ impl<'a> OpusPacket<'a> {
             FrameCountCode::One => parse_code0(body)?,
             FrameCountCode::TwoEqual => parse_code1(body)?,
             FrameCountCode::TwoUnequal => parse_code2(body)?,
-            FrameCountCode::Arbitrary => parse_code3(body)?,
+            FrameCountCode::Arbitrary => parse_code3(body, toc.frame_size_tenths_ms)?,
         };
 
         Ok(Self {
@@ -193,7 +200,7 @@ fn parse_code2(body: &[u8]) -> Result<(Vec<&[u8]>, usize), Error> {
 ///    padding.
 /// 4. Otherwise (CBR): every frame is `R / M` bytes where
 ///    `R = N - 2 - P` (R6: R must be a non-negative multiple of M).
-fn parse_code3(body: &[u8]) -> Result<(Vec<&[u8]>, usize), Error> {
+fn parse_code3(body: &[u8], frame_size_tenths_ms: u16) -> Result<(Vec<&[u8]>, usize), Error> {
     // R6/R7: a code-3 packet has at least the frame-count byte.
     // §3.2.5 Figure 5 (RFC bit diagrams are MSB-first): bit 0 = `v`
     // is the MSB (0x80), bit 1 = `p` is 0x40, and `M` is the low six
@@ -202,7 +209,7 @@ fn parse_code3(body: &[u8]) -> Result<(Vec<&[u8]>, usize), Error> {
     let v_bit = fc & 0x80 != 0;
     let p_bit = fc & 0x40 != 0;
     let m = fc & 0x3F;
-    if m == 0 || m > MAX_FRAMES_PER_PACKET {
+    if !code3_frame_count_valid(m, frame_size_tenths_ms) {
         return Err(Error::MalformedPacket);
     }
     let mut cursor = 1usize;

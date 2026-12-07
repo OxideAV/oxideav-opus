@@ -4,6 +4,13 @@ All notable changes to `oxideav-opus` are recorded here.
 
 ## [Unreleased]
 
+### Fixed
+
+- Code-3 packets longer than 120 ms (RFC 6716 §3.2.5 R5) are rejected
+  by `OpusPacket::parse`, `parse_self_delimited` and every decode path.
+  The frame count was only capped at 48 regardless of frame size, so
+  `[0x1b, 0x30]` (48 × 60 ms) decoded to 2.88 s of audio from 2 bytes.
+
 ## [0.1.0](https://github.com/OxideAV/oxideav-opus/compare/v0.0.17...v0.1.0) - 2026-12-07
 
 First stable release line. No code changes from 0.0.17. From here on,
