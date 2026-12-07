@@ -376,7 +376,9 @@ pub enum FecDecodeStatus {
     /// and they were decoded in Table-5 order and synthesized through the
     /// §4.2.7.9 LTP / LPC filters into real recovered audio at 48 kHz. For
     /// a stereo packet the recovered mid/side LBRR frames were unmixed via
-    /// §4.2.8.
+    /// §4.2.8. The 20 ms intervals (and Opus frames) of the packet
+    /// without LBRR data are concealed in place, as in the RFC 6716
+    /// Appendix A decoder's FEC decode.
     Recovered,
     /// The packet has no LBRR frame for the requested channel(s) (the
     /// §4.2.4 LBRR flags are clear), so no FEC data is available. Silence
@@ -626,8 +628,9 @@ pub struct OpusDecoder {
     /// The concealment that stands in for the recovery (the next
     /// [`Self::conceal_loss`]) is then the Appendix A decoder's own
     /// FEC decode of that carrier (see [`Self::conceal_fec_carrier`]).
-    /// Cleared by any decode.
-    fec_carrier: Option<OpusFrameRouting>,
+    /// Cleared by any decode. Carries the packet's frame count: the
+    /// FEC decode covers every frame of the carrier.
+    fec_carrier: Option<(OpusFrameRouting, usize)>,
 }
 
 impl OpusDecoder {
@@ -1116,24 +1119,30 @@ impl OpusDecoder {
     /// all this emits 20 ms of silence. Right after a
     /// [`Self::decode_packet_fec`] that found no LBRR data (or a
     /// CELT-only packet), the loss is concealed as that packet's FEC
-    /// decode instead, with the packet's frame duration and channel
-    /// count (see [`FecDecodeStatus::NoLbrr`]). Per §4.5 the concealment is
-    /// for *actual loss*: normative mode transitions in a fully
-    /// received stream must not route through PLC (they either need no
-    /// treatment or carry §4.5.1 redundancy).
+    /// decode instead, with the packet's duration (every frame of it)
+    /// and channel count (see [`FecDecodeStatus::NoLbrr`]). Per §4.5 the
+    /// concealment is for *actual loss*: normative mode transitions in a
+    /// fully received stream must not route through PLC (they either
+    /// need no treatment or carry §4.5.1 redundancy).
     pub fn conceal_loss(&mut self) -> DecodedAudio {
         self.final_range = 0;
-        if let Some(carrier) = self.fec_carrier.take() {
-            let chunk = self.conceal_fec_carrier(&carrier);
-            self.flt_extend(&chunk);
-            return DecodedAudio {
-                pcm: chunk.pcm,
-                channels: self.out_ch(carrier.channel_count()),
-                sample_rate_hz: self.output_rate_hz(),
-                frame_outcomes: vec![FrameOutcome {
+        if let Some((carrier, frames)) = self.fec_carrier.take() {
+            let mut pcm = Vec::new();
+            let mut frame_outcomes = Vec::with_capacity(frames);
+            for _ in 0..frames {
+                let chunk = self.conceal_fec_carrier(&carrier);
+                self.flt_extend(&chunk);
+                pcm.extend_from_slice(&chunk.pcm);
+                frame_outcomes.push(FrameOutcome {
                     samples_per_channel: self.out_samples(carrier.frame_size_tenths_ms),
                     status: FrameDecodeStatus::Concealed,
-                }],
+                });
+            }
+            return DecodedAudio {
+                pcm,
+                channels: self.out_ch(carrier.channel_count()),
+                sample_rate_hz: self.output_rate_hz(),
+                frame_outcomes,
             };
         }
         let tenths = self.last_frame_tenths_ms.unwrap_or(200);
@@ -2180,7 +2189,7 @@ impl OpusDecoder {
             }
         }
         if internal == 2 {
-            let mid_only = self.silk_prev_mid_only;
+            let mut mid_only = self.silk_prev_mid_only;
             let mid_only_out = self.silk_mid_only_output();
             let (Some((mid_synth, side_synth)), Some(unmix)) = (
                 self.silk_synth_stereo.as_mut(),
@@ -2207,6 +2216,14 @@ impl OpusDecoder {
                 };
                 left.extend_from_slice(&stereo.left);
                 right.extend_from_slice(&stereo.right);
+                // The LBRR path records each interval's (never set)
+                // mid-only flag, so from the second interval of a
+                // 40 / 60 ms frame on the side channel is concealed
+                // too, from the state the reset after a mid-only run
+                // left (a plain loss keeps the flag it found).
+                if fec_plc.is_some() {
+                    mid_only = false;
+                }
             }
             self.emit_silk_stereo(&left, &right, bandwidth, out);
             if fec_plc.is_none() {
@@ -2793,7 +2810,7 @@ impl OpusDecoder {
         }
     }
 
-    /// Recover the audio of a **lost** Opus frame from the in-band FEC
+    /// Recover the audio of a **lost** Opus packet from the in-band FEC
     /// (§4.2.5 LBRR) data carried in the *next* successfully received
     /// packet (RFC 6716 §2.1.7).
     ///
@@ -2808,6 +2825,12 @@ impl OpusDecoder {
     /// passed here is the one *after* the loss; only its §4.2.5 LBRR
     /// frames are decoded and synthesized (the packet's own regular frames
     /// are decoded later by an ordinary [`Self::decode_packet`] call).
+    /// As in the RFC 6716 Appendix A decoder's FEC decode, every Opus
+    /// frame of the packet stands for one recovered frame (the recovery
+    /// spans the packet's duration), and within a frame every 20 ms
+    /// SILK interval without LBRR data is concealed in place; a frame
+    /// with no LBRR data at all is concealed as described for
+    /// [`FecDecodeStatus::NoLbrr`] below.
     ///
     /// The lost frame directly follows the last decoded (or concealed)
     /// one, so the recovery continues the carried SILK history (LTP /
@@ -2819,12 +2842,12 @@ impl OpusDecoder {
     /// the same packet continues smoothly from it. When the packet carries no LBRR data
     /// ([`FecDecodeStatus::NoLbrr`]), is CELT-only
     /// ([`FecDecodeStatus::NotSilk`]), or is malformed
-    /// ([`FecDecodeStatus::DecodeError`]), silence of the lost frame's
+    /// ([`FecDecodeStatus::DecodeError`]), silence of the packet's
     /// duration is returned and the caller falls back to its own
     /// concealment. After `NoLbrr` / `NotSilk` the next
     /// [`Self::conceal_loss`] (with no decode in between) conceals the
     /// lost frame as the RFC 6716 Appendix A decoder's FEC decode of the
-    /// same packet does: as a frame of the carrier's mode, channel
+    /// same packet does: as frames of the carrier's mode, channel
     /// count, bandwidth and duration whose layers are all concealed,
     /// including the §4.5 transition handling into that mode.
     ///
@@ -2842,12 +2865,18 @@ impl OpusDecoder {
         let routing = OpusFrameRouting::from_toc(parsed.toc);
         let stream_channels = routing.channel_count();
         let channels = self.out_ch(stream_channels);
+        let frames = parsed.frames();
         // §4.2.5: an LBRR frame has the same frame size / bandwidth /
         // channel count as the carrier packet's regular frames, and covers
-        // the equivalent prior interval(s); the recovered duration matches
-        // the carrier's per-frame duration.
-        let per_channel = self.out_samples(routing.frame_size_tenths_ms);
-        let mut pcm = vec![0i16; per_channel * channels as usize];
+        // the equivalent prior interval(s); the recovery covers one frame
+        // of the carrier's duration per Opus frame of it.
+        let per_frame = self.out_samples(routing.frame_size_tenths_ms) * channels as usize;
+        let silence = |this: &Self, status| FecRecovered {
+            pcm: vec![0i16; per_frame * frames.len().max(1)],
+            channels,
+            sample_rate_hz: this.output_rate_hz(),
+            status,
+        };
 
         // FEC only exists for SILK-bearing modes (§2.1.7 re-encodes the
         // SILK speech layer); a CELT-only packet carries no LBRR.
@@ -2856,129 +2885,142 @@ impl OpusDecoder {
             OperatingMode::SilkOnly | OperatingMode::Hybrid
         ) {
             // The Appendix A decoder still runs this carrier's FEC
-            // decode (CELT concealment as a frame of the carrier's
+            // decode (CELT concealment as frames of the carrier's
             // mode): the fallback concealment follows it.
-            if parsed.frames().first().is_some_and(|f| f.len() > 1) {
-                self.fec_carrier = Some(routing);
+            if frames.first().is_some_and(|f| f.len() > 1) {
+                self.fec_carrier = Some((routing, frames.len()));
             }
-            return Ok(FecRecovered {
-                pcm,
-                channels,
-                sample_rate_hz: self.output_rate_hz(),
-                status: FecDecodeStatus::NotSilk,
-            });
+            return Ok(silence(self, FecDecodeStatus::NotSilk));
         }
-
-        // The first Opus frame of the packet carries the §4.2.5 LBRR
-        // frames (LBRR frames precede the regular frames within a single
-        // SILK-bearing Opus frame; a code-1/2/3 packet's later frames have
-        // their own LBRR, but those cover intervals already adjacent to
-        // received audio, so the canonical "previous packet was lost"
-        // recovery uses the leading Opus frame's LBRR).
-        let Some(&frame) = parsed.frames().first() else {
-            return Ok(FecRecovered {
-                pcm,
-                channels,
-                sample_rate_hz: self.output_rate_hz(),
-                status: FecDecodeStatus::DecodeError,
-            });
+        let Some(head) = frames.first() else {
+            return Ok(silence(self, FecDecodeStatus::DecodeError));
         };
-        if frame.len() <= 1 {
-            return Ok(FecRecovered {
-                pcm,
-                channels,
-                sample_rate_hz: self.output_rate_hz(),
-                status: FecDecodeStatus::NoLbrr,
-            });
+        if head.len() <= 1 {
+            return Ok(silence(self, FecDecodeStatus::NoLbrr));
         }
 
-        // The recovered frame takes its place in the decode timeline
-        // as a frame of the carrier's mode: the §4.5.2 resets of that
-        // transition apply before it (no redundant frame to defer to).
-        // Run on a copy first: a carrier without LBRR must leave the
-        // state untouched.
-        let probe_ok = {
-            let mut rd = crate::range_decoder::RangeDecoder::new(frame);
-            routing
-                .silk_frames_per_channel
-                .and_then(|n| {
-                    crate::silk_header::SilkHeaderBits::decode(&mut rd, n, stream_channels == 2)
-                        .ok()
-                })
-                .is_some_and(|h| {
-                    let n = routing.silk_frames_per_channel.unwrap_or(0);
-                    (0..n)
-                        .any(|i| h.mid_has_lbrr(i) || (stream_channels == 2 && h.side_has_lbrr(i)))
-                })
-        };
-        // The §4.5 seam handling of a coded frame of the carrier's mode
-        // applies too (transition fill, Hybrid → SILK flush).
-        let mut fill = None;
-        if probe_ok {
-            self.arm_seam(&routing, channels, true);
-            self.apply_boundary_resets(routing.operating_mode, false);
-            fill = self.take_transition_fill(channels as usize);
+        // Which frames carry LBRR data (probed without touching the
+        // state: a carrier without any must leave it untouched).
+        let with_lbrr: Vec<bool> = frames
+            .iter()
+            .map(|f| f.len() > 1 && Self::frame_has_lbrr(f, &routing))
+            .collect();
+        if !with_lbrr.contains(&true) {
+            // No LBRR in the carrier: the fallback concealment is the
+            // carrier's FEC decode (see `fec_carrier`).
+            self.fec_carrier = Some((routing, frames.len()));
+            return Ok(silence(self, FecDecodeStatus::NoLbrr));
         }
 
-        let status = if stream_channels == 2 {
-            match self.decode_silk_fec_stereo(frame, &routing) {
-                Ok(Some((left, right, bandwidth))) => {
-                    self.emit_silk_stereo(&left, &right, bandwidth, &mut pcm);
-                    FecDecodeStatus::Recovered
-                }
-                Ok(None) => FecDecodeStatus::NoLbrr,
-                Err(_) => FecDecodeStatus::DecodeError,
+        let mut pcm: Vec<i16> = Vec::with_capacity(per_frame * frames.len());
+        let mut recovered = false;
+        for (frame, &lbrr) in frames.iter().zip(&with_lbrr) {
+            if frame.len() <= 1 {
+                // The listing's concealment of an empty frame (not a
+                // FEC decode).
+                self.decode_one_frame(frame, &routing, &mut pcm);
+                self.last_channels = Some(stream_channels);
+                self.prev_mode = Some(routing.operating_mode);
+                self.last_frame_tenths_ms = Some(routing.frame_size_tenths_ms);
+            } else if lbrr {
+                let (out, ok) = self.fec_recover_frame(frame, &routing);
+                recovered |= ok;
+                pcm.extend_from_slice(&out);
+            } else {
+                let chunk = self.conceal_fec_carrier(&routing);
+                pcm.extend_from_slice(&chunk.pcm);
             }
-        } else {
-            match self.decode_silk_fec_mono(frame, &routing) {
-                Ok(Some((internal, bandwidth))) => {
-                    let silk_frames = routing.silk_frames_per_channel.unwrap_or(1);
-                    self.emit_silk_mono(&internal, bandwidth, silk_frames, &mut pcm);
-                    FecDecodeStatus::Recovered
-                }
-                Ok(None) => FecDecodeStatus::NoLbrr,
-                Err(_) => FecDecodeStatus::DecodeError,
-            }
-        };
-
-        // No LBRR in the carrier: the fallback concealment is the
-        // carrier's FEC decode (see `fec_carrier`).
-        if status == FecDecodeStatus::NoLbrr {
-            self.fec_carrier = Some(routing);
         }
-
-        // A real recovery is stream audio: record it as §4.4
-        // concealment history (and clear the consecutive-loss counter)
-        // so a further loss immediately after the recovered frame
-        // extrapolates from the recovered signal, not from before it.
-        if status == FecDecodeStatus::Recovered {
-            // The Appendix A decoder's FEC decode conceals the carrier's
-            // CELT layer (and joins the seam) around the recovered SILK
-            // layer.
-            self.fec_finish_frame(&routing, fill, &mut pcm, None);
-            // A pending concealment tail joins the recovered frame (the
-            // first real audio after the concealment run), as it would
-            // a decoded one.
-            self.plc.apply_tail(&mut pcm, channels as usize);
-            self.plc.feed_decoded(&pcm, channels as usize);
-            self.celt_loss_count = 0;
-            // The recovered frame is now the previous frame: the
-            // carrier's own decode continues from it with no further
-            // transition handling (SILK state, §4.5 fill / flush).
-            self.prev_mode = Some(routing.operating_mode);
-            self.last_redundancy = crate::celt_redundancy::RedundancyDecision::NotPresent;
-            self.last_channels = Some(stream_channels);
-            self.last_frame_tenths_ms = Some(routing.frame_size_tenths_ms);
-            self.soft_clip.reset();
-            self.final_range = 0;
-        }
-
         Ok(FecRecovered {
             pcm,
             channels,
             sample_rate_hz: self.output_rate_hz(),
-            status,
+            status: if recovered {
+                FecDecodeStatus::Recovered
+            } else {
+                FecDecodeStatus::DecodeError
+            },
         })
+    }
+
+    /// Whether a SILK-bearing Opus `frame` of `routing` carries §4.2.5
+    /// LBRR data to recover from (header bits only, no state touched):
+    /// a mid-channel LBRR frame in some interval (a side-only
+    /// redundancy set has no mid signal to unmix against).
+    fn frame_has_lbrr(frame: &[u8], routing: &OpusFrameRouting) -> bool {
+        let Some(n) = routing.silk_frames_per_channel else {
+            return false;
+        };
+        let mut rd = crate::range_decoder::RangeDecoder::new(frame);
+        crate::silk_header::SilkHeaderBits::decode(&mut rd, n, routing.channel_count() == 2)
+            .is_ok_and(|h| (0..n).any(|i| h.mid_has_lbrr(i)))
+    }
+
+    /// The Appendix A decoder's FEC decode of one Opus frame of a
+    /// carrier that has LBRR data: its §4.2.5 LBRR frames recovered
+    /// (intervals without one concealed), as a frame of the carrier's
+    /// mode with the §4.5 seam handling and (for Hybrid) the CELT
+    /// layer concealed. Returns the frame's output and whether the
+    /// recovery succeeded (silence of the frame's length otherwise).
+    fn fec_recover_frame(&mut self, frame: &[u8], routing: &OpusFrameRouting) -> (Vec<i16>, bool) {
+        let stream_channels = routing.channel_count();
+        let channels = self.out_ch(stream_channels);
+        let per_channel = self.out_samples(routing.frame_size_tenths_ms);
+        let mut pcm = vec![0i16; per_channel * channels as usize];
+
+        // The recovered frame takes its place in the decode timeline
+        // as a frame of the carrier's mode: the §4.5.2 resets of that
+        // transition apply before it (no redundant frame to defer to),
+        // and so does the §4.5 seam handling of a coded frame of that
+        // mode (transition fill, Hybrid → SILK flush).
+        self.arm_seam(routing, channels, true);
+        self.apply_boundary_resets(routing.operating_mode, false);
+        let fill = self.take_transition_fill(channels as usize);
+
+        let ok = if stream_channels == 2 {
+            match self.decode_silk_fec_stereo(frame, routing) {
+                Ok(Some((left, right, bandwidth))) => {
+                    self.emit_silk_stereo(&left, &right, bandwidth, &mut pcm);
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            match self.decode_silk_fec_mono(frame, routing) {
+                Ok(Some((internal, bandwidth))) => {
+                    let silk_frames = routing.silk_frames_per_channel.unwrap_or(1);
+                    self.emit_silk_mono(&internal, bandwidth, silk_frames, &mut pcm);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !ok {
+            return (pcm, false);
+        }
+
+        // The Appendix A decoder's FEC decode conceals the carrier's
+        // CELT layer (and joins the seam) around the recovered SILK
+        // layer; that concealment counts in the CELT layer's loss run
+        // (the next FEC frame of a multi-frame carrier continues it).
+        self.fec_finish_frame(routing, fill, &mut pcm, None);
+        // A real recovery is stream audio: a pending concealment tail
+        // joins the recovered frame (the first real audio after the
+        // concealment run), as it would a decoded one, and the frame
+        // is recorded as §4.4 concealment history so a further loss
+        // extrapolates from the recovered signal, not from before it.
+        self.plc.apply_tail(&mut pcm, channels as usize);
+        self.plc.feed_decoded(&pcm, channels as usize);
+        // The recovered frame is now the previous frame: the carrier's
+        // own decode continues from it with no further transition
+        // handling (SILK state, §4.5 fill / flush).
+        self.prev_mode = Some(routing.operating_mode);
+        self.last_redundancy = crate::celt_redundancy::RedundancyDecision::NotPresent;
+        self.last_channels = Some(stream_channels);
+        self.last_frame_tenths_ms = Some(routing.frame_size_tenths_ms);
+        self.soft_clip.reset();
+        self.final_range = 0;
+        (pcm, true)
     }
 
     /// Decode and synthesize the §4.2.5 mono LBRR frame(s) of one
@@ -2993,8 +3035,16 @@ impl OpusDecoder {
     /// LBRR bits to keep the range coder aligned, this path actually runs
     /// the §4.2.7.9 synthesis on the LBRR parameters, continuing the
     /// carried synthesis history (fresh only when none of this bandwidth
-    /// is carried). On success
-    /// the decoder's carried mono synthesis state is replaced with the
+    /// is carried). As in the RFC 6716 Appendix A decoder's FEC decode,
+    /// the recovered signal spans every 20 ms interval of the Opus frame:
+    /// an interval whose LBRR flag is clear is concealed in place (the
+    /// SILK loss extrapolation, with the gain clamp kept), and the LBRR
+    /// frames are decoded as frames of the channel's own sequence — the
+    /// §4.2.7.4 gain clamp and the §4.2.7.5.5 interpolation base carry
+    /// over from the last decoded frame (a concealed interval leaves
+    /// them as they were), only the first subframe's gain and the lag
+    /// being coded independently after a clear flag. On success the
+    /// decoder's carried mono synthesis state is replaced with the
     /// recovered-frame history so the next real packet continues smoothly.
     fn decode_silk_fec_mono(
         &mut self,
@@ -3029,41 +3079,28 @@ impl OpusDecoder {
             return Ok(None);
         }
 
-        // §4.2.5 LBRR frames are always active-coded and form their own
-        // inter-frame sequence; decode every present LBRR frame in
-        // interval order, threading the LBRR-local previous gain / lag /
-        // NLSF state (the same Table-5 inter-frame dependencies as regular
-        // frames, but over the LBRR sub-sequence).
-        let mut lbrr_chan = ChannelDecodeState::new();
-        let mut lbrr_frames: Vec<SilkFrameDecoded> = Vec::new();
+        // §4.2.5 LBRR frames are always active-coded; decode every
+        // present one in interval order (`None` for an interval without
+        // one), threading the channel's inter-frame state.
+        let mut chan = ChannelDecodeState::resume(&self.silk_carry_mono, bandwidth);
+        let mut lbrr_frames: Vec<Option<SilkFrameDecoded>> =
+            Vec::with_capacity(usize::from(num_silk_frames));
         for idx in 0..num_silk_frames {
             if !header.mid_has_lbrr(idx) {
-                // §4.2.4 LBRR-flag gap: fresh start for the next coded
-                // LBRR frame (§4.2.7.4 / §4.2.7.5.5 / §4.2.7.6.1 /
-                // §4.2.7.6.3).
-                lbrr_chan.mark_interval_uncoded(true);
+                chan.mark_lbrr_gap();
+                lbrr_frames.push(None);
                 continue;
             }
-            // §4.2.5: all LBRR frames are active.
             let decoded =
-                decode_silk_frame(&mut rd, lbrr_chan.config(bandwidth, frame_size, true, None))?;
-            lbrr_chan.advance(&decoded);
-            lbrr_frames.push(decoded);
+                decode_silk_frame(&mut rd, chan.config(bandwidth, frame_size, true, None))?;
+            chan.advance(&decoded);
+            lbrr_frames.push(Some(decoded));
         }
 
         if rd.has_error() {
             return Err(Error::MalformedPacket);
         }
-        if lbrr_frames.is_empty() {
-            return Ok(None);
-        }
-        // The recovered interval becomes "the most recent coded frame"
-        // in this channel: seed the cross-Opus-frame §4.2.7.4 /
-        // §4.2.7.5.5 bases from the LBRR reconstruction (the RFC's
-        // packet-loss latitude — the true regular-frame bases were lost
-        // with the packet, and the LBRR frames are the re-encode of the
-        // same interval).
-        self.silk_carry_mono = lbrr_chan.to_carry(bandwidth);
+        self.silk_carry_mono = chan.to_carry(bandwidth);
 
         // §4.2.7.9 synthesis continuing the carried history: the lost
         // frame directly follows the last decoded one, and its LBRR
@@ -3078,7 +3115,10 @@ impl OpusDecoder {
         };
         let mut internal: Vec<i16> = Vec::new();
         for decoded in &lbrr_frames {
-            let frame_out = synthesize_silk_frame_i16(bandwidth, frame_size, decoded, &mut state)?;
+            let frame_out = match decoded {
+                Some(d) => synthesize_silk_frame_i16(bandwidth, frame_size, d, &mut state)?,
+                None => state.conceal_frame_i16(frame_size),
+            };
             internal.extend_from_slice(&frame_out);
         }
         self.silk_synth_mono = Some(state);
@@ -3102,13 +3142,17 @@ impl OpusDecoder {
     /// Mirrors [`Self::decode_silk_fec_mono`] for stereo: the §4.2.5 LBRR
     /// frames are interleaved (mid then side per 20 ms interval), each
     /// channel continues its carried synthesis history, and the pair is
-    /// unmixed to left/right via §4.2.8 on the carried unmix history. The §4.2.7.1
-    /// stereo prediction weights ride on the mid LBRR frame; the §4.2.7.2
-    /// mid-only flag governs whether a side LBRR frame is present for the
-    /// interval (mirroring the regular stereo path).
+    /// unmixed to left/right via §4.2.8 on the carried unmix history. The
+    /// §4.2.7.1 stereo prediction weights ride on the mid LBRR frame (an
+    /// interval without one keeps the previous weights); the §4.2.7.2
+    /// mid-only flag is present on it iff the interval has no side LBRR
+    /// frame. As in the RFC 6716 Appendix A decoder's FEC decode, a
+    /// channel without an LBRR frame for an interval is concealed there,
+    /// and the side channel runs whenever the previous interval coded
+    /// one or the interval has a side LBRR frame.
     ///
     /// Returns `Ok(Some((left, right, bandwidth)))` on recovery,
-    /// `Ok(None)` when neither channel carries LBRR, or `Err` on a
+    /// `Ok(None)` when no interval has a mid LBRR frame, or `Err` on a
     /// malformed bitstream. On success the carried stereo synthesis +
     /// unmix state is replaced with the recovered-frame state.
     #[allow(clippy::type_complexity)]
@@ -3123,6 +3167,16 @@ impl OpusDecoder {
         use crate::silk_header::SilkHeaderBits;
         use crate::silk_stereo::StereoWeightsQ13;
         use crate::silk_synthesis::{SilkSynthState, synthesize_silk_frame_i16};
+
+        /// One 20 ms interval of the LBRR pass.
+        struct Interval {
+            mid: Option<SilkFrameDecoded>,
+            side: Option<SilkFrameDecoded>,
+            /// The mid LBRR frame's §4.2.7.1 weights.
+            weights: Option<StereoWeightsQ13>,
+            /// The interval decodes the mid channel only.
+            mid_only: bool,
+        }
 
         self.silk_adopt_channel_count(2);
         let mid_only_out = self.silk_mid_only_output();
@@ -3142,83 +3196,72 @@ impl OpusDecoder {
         let mut rd = RangeDecoder::new(frame);
         let header = SilkHeaderBits::decode(&mut rd, num_silk_frames, true)?;
 
-        let any_lbrr =
-            (0..num_silk_frames).any(|i| header.mid_has_lbrr(i) || header.side_has_lbrr(i));
-        if !any_lbrr {
+        // A side-only redundancy set has no mid signal to unmix
+        // against: no recovery.
+        if !(0..num_silk_frames).any(|i| header.mid_has_lbrr(i)) {
             return Ok(None);
         }
 
         // §4.2.5 interleaved LBRR decode: per 20 ms interval the mid LBRR
         // frame (if present, carrying the §4.2.7.1 weights + §4.2.7.2
         // mid-only flag) then the side LBRR frame (if present). Each
-        // channel threads its own LBRR-local inter-frame state.
-        let mut mid_state = ChannelDecodeState::new();
-        let mut side_state = ChannelDecodeState::new();
-        let mut mid_frames: Vec<SilkFrameDecoded> = Vec::new();
-        let mut side_frames: Vec<Option<SilkFrameDecoded>> = Vec::new();
-        let mut interval_weights: Vec<StereoWeightsQ13> = Vec::new();
-
+        // channel threads its own inter-frame state, as in the mono
+        // path; a side channel resuming after a mid-only interval starts
+        // afresh (as after an uncoded regular side frame).
+        let mut mid_state = ChannelDecodeState::resume(&self.silk_carry_mid, bandwidth);
+        let mut side_state = ChannelDecodeState::resume(&self.silk_carry_side, bandwidth);
+        let mut intervals: Vec<Interval> = Vec::with_capacity(usize::from(num_silk_frames));
+        let mut prev_mid_only = self.silk_prev_mid_only;
         for idx in 0..num_silk_frames {
             let mid_lbrr = header.mid_has_lbrr(idx);
             let side_lbrr = header.side_has_lbrr(idx);
-            if !mid_lbrr {
-                // §4.2.4 LBRR-flag gap for the mid channel.
-                mid_state.mark_interval_uncoded(true);
-                // §4.2.5 / §4.2.7.1: a side LBRR frame without a mid LBRR
-                // frame carries no stereo weights; record a zero-weight
-                // interval with the mid channel treated as silent.
-                if side_lbrr {
-                    let side_decoded = decode_silk_frame(
-                        &mut rd,
-                        side_state.config(bandwidth, frame_size, true, None),
-                    )?;
-                    side_state.advance(&side_decoded);
-                    // Without a mid LBRR frame there is no mid signal for
-                    // this interval; the unmixer treats the missing mid as
-                    // a hole (handled by skipping the interval in synthesis
-                    // below — we still consume the bits for alignment).
-                    let _ = side_decoded;
-                } else {
-                    side_state.mark_interval_uncoded(true);
-                }
-                continue;
-            }
-            // §4.2.7.2: the mid-only flag is present on the mid LBRR frame
-            // iff the side LBRR frame for this interval is absent.
-            let stereo_ctx = StereoHeaderContext {
-                has_mid_only_flag: !side_lbrr,
+            let (mid, weights, mid_only) = if mid_lbrr {
+                // §4.2.7.2: the mid-only flag is present on the mid LBRR
+                // frame iff the side LBRR frame for this interval is
+                // absent.
+                let stereo_ctx = StereoHeaderContext {
+                    has_mid_only_flag: !side_lbrr,
+                };
+                let decoded = decode_silk_frame(
+                    &mut rd,
+                    mid_state.config(bandwidth, frame_size, true, Some(stereo_ctx)),
+                )?;
+                mid_state.advance(&decoded);
+                let w = decoded.stereo_pred.map(|p| StereoWeightsQ13 {
+                    w0_q13: p.w0_q13,
+                    w1_q13: p.w1_q13,
+                });
+                let mid_only = decoded.mid_only_flag == Some(true);
+                (Some(decoded), Some(w.unwrap_or_default()), mid_only)
+            } else {
+                mid_state.mark_lbrr_gap();
+                (None, None, false)
             };
-            let mid_decoded = decode_silk_frame(
-                &mut rd,
-                mid_state.config(bandwidth, frame_size, true, Some(stereo_ctx)),
-            )?;
-            let w = mid_decoded.stereo_pred.map(|p| StereoWeightsQ13 {
-                w0_q13: p.w0_q13,
-                w1_q13: p.w1_q13,
-            });
-            interval_weights.push(w.unwrap_or_default());
-            let side_coded = side_lbrr || mid_decoded.mid_only_flag == Some(false);
-            mid_state.advance(&mid_decoded);
-            mid_frames.push(mid_decoded);
-
-            if side_coded {
-                let side_decoded = decode_silk_frame(
+            if !mid_only && prev_mid_only {
+                side_state.mark_interval_uncoded(true);
+            }
+            let side = if side_lbrr {
+                let decoded = decode_silk_frame(
                     &mut rd,
                     side_state.config(bandwidth, frame_size, true, None),
                 )?;
-                side_state.advance(&side_decoded);
-                side_frames.push(Some(side_decoded));
+                side_state.advance(&decoded);
+                Some(decoded)
             } else {
-                side_state.mark_interval_uncoded(true);
-                side_frames.push(None);
-            }
+                side_state.mark_lbrr_gap();
+                None
+            };
+            intervals.push(Interval {
+                mid,
+                side,
+                weights,
+                mid_only,
+            });
+            prev_mid_only = mid_only;
         }
 
         if rd.has_error() {
             return Err(Error::MalformedPacket);
-        }
-        if mid_frames.is_empty() {
-            return Ok(None);
         }
 
         // §4.2.7.9 synthesis + §4.2.8 unmix continuing the carried
@@ -3244,34 +3287,33 @@ impl OpusDecoder {
         let mut left: Vec<i16> = Vec::new();
         let mut right: Vec<i16> = Vec::new();
         // The LBRR pass runs the side channel whenever the previous
-        // interval coded one (the Appendix A decoder's `has_side`
-        // outside regular decoding): a side channel without LBRR data
-        // is then concealed, not muted, even when the mid LBRR frame
-        // says mid-only.
+        // interval coded one or this one has a side LBRR frame (the
+        // Appendix A decoder's `has_side` outside regular decoding): a
+        // side channel without LBRR data is then concealed, not muted,
+        // even when the mid LBRR frame says mid-only.
         let mut prev_mid_only = self.silk_prev_mid_only;
-        for (idx, mid_frame) in mid_frames.iter().enumerate() {
-            let mid_out =
-                synthesize_silk_frame_i16(bandwidth, frame_size, mid_frame, &mut mid_synth)?;
-            let weights = interval_weights[idx];
-            let side_out = match &side_frames[idx] {
-                Some(side_frame) => Some(synthesize_silk_frame_i16(
+        for iv in &intervals {
+            let mid_out = match &iv.mid {
+                Some(d) => synthesize_silk_frame_i16(bandwidth, frame_size, d, &mut mid_synth)?,
+                None => mid_synth.conceal_frame_i16(frame_size),
+            };
+            let has_side = !prev_mid_only || iv.side.is_some();
+            let side_out = match &iv.side {
+                Some(d) => Some(synthesize_silk_frame_i16(
                     bandwidth,
                     frame_size,
-                    side_frame,
+                    d,
                     &mut side_synth,
                 )?),
-                None if !prev_mid_only => {
-                    let side = side_synth.conceal_frame_i16(frame_size);
-                    // The interval is mid-only from here on: the side
-                    // channel restarts at its next coded frame.
-                    side_synth.reset_prediction_memory();
-                    Some(side)
-                }
-                None => {
-                    side_synth.reset_prediction_memory();
-                    None
-                }
+                None if has_side => Some(side_synth.conceal_frame_i16(frame_size)),
+                None => None,
             };
+            if iv.mid_only {
+                // The interval is mid-only from here on: the side
+                // channel restarts at its next coded frame.
+                side_synth.reset_prediction_memory();
+            }
+            let weights = iv.weights.unwrap_or_else(|| unmix.prev_weights());
             let stereo = silk_unmix(
                 mid_only_out,
                 fs_khz,
@@ -3280,7 +3322,7 @@ impl OpusDecoder {
                 weights,
                 &mut unmix,
             )?;
-            prev_mid_only = mid_frame.mid_only_flag == Some(true);
+            prev_mid_only = iv.mid_only;
             left.extend_from_slice(&stereo.left);
             right.extend_from_slice(&stereo.right);
         }
@@ -3289,8 +3331,7 @@ impl OpusDecoder {
         self.silk_synth_stereo = Some((mid_synth, side_synth));
         self.silk_stereo_unmix = Some(unmix);
         // As in the mono FEC path: the recovered interval seeds the
-        // cross-Opus-frame §4.2.7.4 / §4.2.7.5.5 bases for both channels
-        // (the §4.2.7.4 packet-loss latitude).
+        // cross-Opus-frame §4.2.7.4 / §4.2.7.5.5 bases for both channels.
         self.silk_carry_mid = mid_state.to_carry(bandwidth);
         self.silk_carry_side = side_state.to_carry(bandwidth);
         Ok(Some((left, right, bandwidth)))
@@ -4088,6 +4129,17 @@ impl ChannelDecodeState {
     /// same channel is not coded"), so `first` is re-armed; for
     /// regular frames that field only ever rides the first time
     /// interval of the Opus frame, so `first` is cleared.
+    /// Fold an LBRR-flag gap into an LBRR pass that synthesizes (the
+    /// FEC decode): the interval is concealed, which leaves the
+    /// §4.2.7.4 clamp base and the §4.2.7.5.5 interpolation base as
+    /// they were; only the next LBRR frame's coding restarts (its first
+    /// gain coded independently, its lag absolutely, its §4.2.7.6.3
+    /// scaling present).
+    pub(crate) fn mark_lbrr_gap(&mut self) {
+        self.prev_lag = None;
+        self.first = true;
+    }
+
     pub(crate) fn mark_interval_uncoded(&mut self, lbrr: bool) {
         self.prev_gain = None;
         self.prev_lag = None;

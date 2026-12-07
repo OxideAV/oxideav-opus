@@ -276,3 +276,31 @@ redundancy:
 §A reference listing decoder's decode with `-inbandfec` (RFC 8251
 patches applied) at NN kHz, mono or stereo as the capture name says.
 Drives `tests/fec_mode_seams.rs`.
+
+## FEC carriers with partial redundancy
+
+Captures (demo capture format, lost packets as zero-length entries)
+cut from streams of this crate's encoder with FEC on (10 % expected
+loss); `*.expectedNN.pcm` are the whole §A reference listing decode
+with `-inbandfec` (RFC 8251 patches applied) at NN kHz:
+
+| capture | source | lost (capture index) | carriers |
+| --- | --- | --- | --- |
+| `fec-lbrr-partial-mono.bits` | SILK MB 60 ms mono, 20 kb/s, packets 0-19 | 3, 14, 17 | LBRR in intervals 2 / 1 / 2+3 |
+| `fec-lbrr-partial-stereo.bits` | SILK WB 60 ms stereo, 40 kb/s, packets 27-33 | 1, 3 | mid LBRR in interval 3 (side LBRR too on the second) |
+| `fec-silk40-stereo-no-lbrr.bits` | SILK MB 40 ms stereo, 28 kb/s, packets 8-14 | 2 | no LBRR |
+| `fec-hybrid-two-frame-carrier.bits` | Hybrid SWB, 2 x 20 ms per packet, 32 kb/s, packets 3-10 and 24-30 | 1, 5, 10 | LBRR in the second / second / first frame |
+
+Drives `tests/fec_partial_lbrr.rs`.
+
+## CELT concealment precision
+
+`celt-plc-lpc-order.bits` (one loss at capture index 8, inside a
+CELT WB run between FB ones) and `celt-plc-burst.bits` (indices 9-12,
+the end of a CELT SWB run before FB) are cut from a capture of this
+crate's encoder on music (automatic mode and bandwidth, FEC on);
+`hybrid-to-celt-fill.bits` (no loss, Hybrid SWB -> CELT WB at index 5)
+from the §A reference encoder's `r-mix-fec-hc` segments (`voip` SWB /
+`audio` WB coded separately, so the switch carries no redundancy).
+`*.expectedNN.pcm` are the whole §A reference listing decode (no FEC)
+at NN kHz, mono. Drives `tests/celt_plc_precision.rs`.
