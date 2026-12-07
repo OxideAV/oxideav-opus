@@ -89,13 +89,15 @@ All notable changes to `oxideav-opus` are recorded here.
   between; `set_force_channels` overrides). At 6–8 kb/s stereo CELT had
   almost no bits left for the waveform. Direct decodes return mono for
   those packets; use `into_channels(2)` (the registry already does).
-- Mode and bandwidth decisions: `Application::Voip` keeps every signal
-  on SILK/Hybrid below 28 kb/s (the signal analyser's music verdict was
-  overriding it, and misreads speech); mono SILK uses MB up to 20 kb/s,
-  stereo SILK stays MB up to its Hybrid row, Hybrid is fullband unless
-  the content stops at SWB; `Application::Audio` codes detected mono
-  speech in CELT from 16 kb/s. Music coded with `Voip` below 28 kb/s
-  is worse than before (it no longer goes to CELT); speech improves.
+- Speech/music analyser: decides on level-relative syllable-rate
+  modulation (2.4–8 Hz), measured on the mid, left and right channels,
+  instead of level spread over active blocks only. Speech is recognised
+  on 99.6% of decided blocks (was 64.5%; low-level speech 0% → 100%)
+  and music on 100% (was 91.6%), from −40 to 0 dBFS.
+- Mode and bandwidth decisions: mono SILK uses MB up to 20 kb/s, stereo
+  SILK stays MB up to its Hybrid row, Hybrid is fullband unless the
+  content stops at SWB; `Application::Audio` codes detected mono speech
+  in CELT from 16 kb/s; `Application::Voip` codes detected music in CELT.
 - SILK input decimators are phase-equalised against the decoder's
   resampler, so SILK-only streams land within 0.5 samples of the
   declared 120-sample delay (was up to 1.5).
