@@ -211,6 +211,84 @@ fn final_range_matches_on_the_legacy_captures() {
     assert!(checked > 100);
 }
 
+/// 48 kHz stereo decode with the reference decoder's hard saturation
+/// (no soft clipping), for waveform comparison against its output.
+fn decode_hard_clipped(packets: &[Captured]) -> Vec<i16> {
+    let mut dec = OpusDecoder::new();
+    dec.set_soft_clip(false);
+    let mut pcm = Vec::new();
+    for p in packets {
+        let audio = dec.decode_packet(&p.payload).expect("decodes");
+        pcm.extend_from_slice(&audio.into_channels(2).pcm);
+    }
+    pcm
+}
+
+fn snr_db(reference: &[i16], got: &[i16]) -> f64 {
+    assert_eq!(reference.len(), got.len(), "length");
+    let (mut sig, mut noise) = (0.0f64, 0.0f64);
+    for (r, g) in reference.iter().zip(got) {
+        let d = f64::from(*r) - f64::from(*g);
+        sig += f64::from(*r) * f64::from(*r);
+        noise += d * d;
+    }
+    if noise == 0.0 {
+        f64::INFINITY
+    } else {
+        10.0 * (sig / noise).log10()
+    }
+}
+
+/// Waveform agreement with the reference decodes, which come from the
+/// Appendix A listing with the RFC 8251 updates applied. SILK-only
+/// vectors are bit-exact; the rest sit at the float noise floor
+/// (88 dB and up). Two RFC 8251 changes show here:
+///
+/// * §9 (hybrid folding): the Hybrid vectors `cv06` / `cv07` agree to
+///   about 105 dB; decoded without the update they drop to 31 / 43 dB.
+/// * §3 (SILK stereo state reset on a mode switch):
+///   `rfc8251-stereo-switch.bits` (stereo SILK → CELT → SILK → Hybrid →
+///   CELT → Hybrid, every switch carrying §4.5.1 redundancy) agrees to
+///   about 95 dB; without the reset the decode is 30 dB away, the
+///   difference sitting in the first SILK / Hybrid frame after CELT.
+#[test]
+fn waveform_matches_the_rfc8251_reference() {
+    const SILK_ONLY: [&str; 5] = [
+        "cv03-silk-nb-modes",
+        "cv04-silk-mb-modes",
+        "cv05-silk-wb-modes",
+        "cv10-voip-mono-fec-dtx",
+        "cv11-audio-cbr-lowrate",
+    ];
+    for name in VECTORS {
+        let (Some(raw), Some(dec)) = (fixture(name, "bit"), fixture(name, "dec")) else {
+            eprintln!("skip {name}: capture or reference decode not present");
+            continue;
+        };
+        let reference = pcm_from_bytes(&dec);
+        let pcm = decode_hard_clipped(&parse_capture(&raw));
+        let snr = snr_db(&reference, &pcm);
+        eprintln!("{name}: {snr:.1} dB");
+        if SILK_ONLY.contains(&name) {
+            assert!(pcm == reference, "{name}: SILK-only decode not bit-exact");
+        } else {
+            assert!(snr >= 80.0, "{name}: {snr:.1} dB against the reference");
+        }
+    }
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let raw = std::fs::read(dir.join("rfc8251-stereo-switch.bits")).unwrap();
+    let reference =
+        pcm_from_bytes(&std::fs::read(dir.join("rfc8251-stereo-switch.expected48.pcm")).unwrap());
+    let pcm = decode_hard_clipped(&parse_capture(&raw));
+    let snr = snr_db(&reference, &pcm);
+    eprintln!("rfc8251-stereo-switch: {snr:.1} dB");
+    assert!(
+        snr >= 80.0,
+        "stereo switch: {snr:.1} dB against the reference"
+    );
+}
+
 /// The §6.1 matrix: every vector × output rate × channel count.
 ///
 /// Debug builds (the default `cargo test`) run the 48 kHz stereo

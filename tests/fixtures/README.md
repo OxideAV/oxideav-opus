@@ -167,3 +167,16 @@ absent.
 | `cv12-lowdelay-cvbr` | `restricted-lowdelay 48000 2 96000 -cvbr -framesize 5` |
 
 They drive `tests/conformance_vectors.rs`.
+
+## RFC 8251 §3 stereo mode-switch capture
+
+`rfc8251-stereo-switch.bits` (demo capture format, recorded final
+ranges) is this crate's encoder on a two-tone stereo source at
+16 kb/s, 20 ms packets, modes forced through stereo SILK NB → CELT FB
+→ SILK NB → Hybrid SWB → CELT FB → Hybrid SWB, three packets each,
+with §4.5.1 transition redundancy on. Every CELT → SILK / Hybrid
+switch resets the SILK state, which RFC 8251 §3 extends to the stereo
+unmixing state. `rfc8251-stereo-switch.expected48.pcm` is the §A
+reference listing decoder's 48 kHz stereo decode with the RFC 8251
+patches applied; without the §3 patch that decoder's output differs
+from it by 30 dB. Drives `tests/conformance_vectors.rs`.
