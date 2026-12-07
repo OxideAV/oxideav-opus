@@ -114,51 +114,66 @@ decoder agrees on the final range of all 4 118 range-coded packets of
 Encoder quality against the source, in hard CBR next to `libopus`
 (`ffmpeg -c:a libopus -vbr off`, standing in for `opusenc --hard-cbr`)
 at equal rate. Each cell is the mean of ten 10 s synthetic clips (five
-signals × mono / stereo), decoded by `libopus`:
+signals × mono / stereo), each encoded at four input gains (×0.992 to
+×1.004, which moves single cells by 0.1–0.3 dB) and decoded by
+`libopus`. Noise-to-mask is a waveform-error proxy (lower is better):
 
-| kb/s | segmental SNR (dB) ours / libopus | log-spectral distortion (dB) ours / libopus |
-| --- | --- | --- |
-| 8 | 4.7 / 6.4 | 9.8 / 13.8 |
-| 16 | 9.8 / 8.1 | 3.8 / 5.0 |
-| 32 | 16.4 / 13.4 | 2.2 / 3.9 |
-| 64 | 20.4 / 16.5 | 1.5 / 2.8 |
-| 128 | 25.6 / 19.1 | 1.1 / 2.3 |
+| kb/s | segmental SNR (dB) ours / libopus | log-spectral distortion (dB) ours / libopus | noise-to-mask (dB) ours / libopus |
+| --- | --- | --- | --- |
+| 8 | 5.7 / 6.3 | 9.5 / 13.7 | 12.9 / 12.1 |
+| 16 | 12.1 / 8.1 | 3.3 / 5.0 | 10.5 / 11.5 |
+| 32 | 16.5 / 13.4 | 2.2 / 3.9 | 6.4 / 8.8 |
+| 64 | 20.5 / 16.4 | 1.5 / 2.8 | 1.3 / 4.5 |
+| 128 | 25.7 / 19.1 | 1.1 / 2.2 | -4.5 / 0.0 |
 
 These are objective measures, not listening tests. `libopus` is
 perceptually tuned, so a better number here does not mean better sound.
 This crate is behind at 8 kb/s on segmental SNR and on noise-to-mask
-(13.9 against 12.1 dB), and on noise-to-mask for stereo music at
-12–16 kb/s (11.4 / 10.3 dB against 11.0 / 7.6 dB). Per signal it is
-also behind on one-channel speech at 12–24 kb/s (log-spectral
-distortion 7.2–4.4 dB against 5.1–2.7 dB) and on the one-channel click
-signal at 8–24 kb/s (segmental SNR 11–14 dB against 17–27 dB).
+(12.9 against 12.1 dB), and on noise-to-mask for stereo music at
+12–16 kb/s (11.4 / 10.2 dB against 10.9 / 7.6 dB). Per signal it is
+also behind on one-channel speech at 8–12 kb/s, which it codes in SILK
+(segmental SNR 6.9 / 10.1 dB against 11.7 / 13.9 dB, log-spectral
+distortion 9.7 / 7.1 dB against 9.3 / 5.1 dB), and on the one-channel
+click signal at 8–12 kb/s (segmental SNR 11.3 / 13.5 dB against
+15.9 / 21.5 dB). From 16 kb/s both encoders code one-channel speech in
+CELT; there this crate leads on segmental SNR (16.6–20.4 against
+11.2–13.5 dB) and stays within 0.3 dB on log-spectral distortion.
 
 The stereo cells above are all CELT-only. For SILK / Hybrid, the same
-setup runs with `application=voip` and `signal-adaptive=false` (with
-the analyser on, `Voip` still codes music and noise in CELT) against
-`-application voip`. Above 24 kb/s `libopus` codes most frames in CELT,
-so the table stops there. Segmental SNR / log-spectral distortion
-(dB), ours / libopus:
+setup runs with `application=voip` (the signal analyser on, the
+default) against `-application voip`. Above 24 kb/s both encoders code
+music in CELT, so the table stops there. Segmental SNR, log-spectral
+distortion and noise-to-mask (dB) over all ten clips, then segmental
+SNR per clip, ours / libopus:
 
-| kb/s | seg-SNR, all ten | LSD, all ten | speech 1 ch | speech 2 ch | music 1 ch | music 2 ch |
-| --- | --- | --- | --- | --- | --- | --- |
-| 8 | 2.6 / 3.4 | 15.2 / 13.6 | 6.4 / 9.6 | 1.1 / 4.5 | 1.7 / -0.3 | 0.9 / -0.2 |
-| 12 | 5.5 / 4.6 | 12.8 / 9.0 | 9.3 / 10.9 | 4.1 / 5.3 | 4.2 / 1.8 | 5.7 / 1.7 |
-| 16 | 6.8 / 4.4 | 11.6 / 5.5 | 10.1 / 10.8 | 6.4 / 5.3 | 5.5 / 2.0 | 9.5 / 2.0 |
-| 20 | 7.5 / 4.9 | 10.2 / 5.2 | 11.9 / 11.2 | 6.4 / 6.3 | 8.2 / 2.6 | 9.3 / 2.4 |
-| 24 | 7.6 / 5.0 | 7.6 / 4.9 | 12.6 / 11.4 | 5.5 / 7.5 | 9.9 / 2.7 | 9.5 / 0.6 |
+| kb/s | seg-SNR, all ten | LSD, all ten | NMR, all ten | speech 1 ch | speech 2 ch | music 1 ch | music 2 ch |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 8 | 3.8 / 3.6 | 14.6 / 13.6 | 12.3 / 12.0 | 6.4 / 9.5 | 2.8 / 4.5 | 1.7 / 0.0 | 1.7 / 0.1 |
+| 12 | 5.4 / 4.6 | 12.8 / 9.0 | 11.7 / 12.5 | 9.3 / 10.9 | 4.0 / 5.3 | 4.2 / 1.8 | 5.6 / 1.6 |
+| 16 | 7.4 / 4.4 | 12.3 / 5.5 | 10.4 / 13.0 | 12.1 / 10.8 | 6.4 / 5.4 | 7.4 / 2.1 | 9.5 / 1.9 |
+| 20 | 7.6 / 4.9 | 10.0 / 5.1 | 10.2 / 13.0 | 11.8 / 11.2 | 6.3 / 6.3 | 8.2 / 2.5 | 9.3 / 2.3 |
+| 24 | 8.2 / 5.0 | 7.9 / 4.9 | 10.1 / 12.8 | 12.8 / 11.4 | 7.1 / 7.4 | 9.9 / 2.7 | 11.8 / 0.3 |
 
 The packet TOCs differ. Both are NB SILK at 8 kb/s. Above that
-`libopus` codes WB SILK at 12 kb/s and FB Hybrid at 16–24 kb/s, with
-stereo input coded as one channel up to 16 kb/s. This crate stays in
-SILK (NB to WB, two coded channels) except mono at 24 kb/s (SWB
-Hybrid). It leads on segmental SNR from 12 kb/s, most on music (stereo
-9.3–9.5 against 0.6–2.4 dB at 16–24 kb/s), and on noise-to-mask at
-12–24 kb/s (10.5–11.8 against 12.5–13.1 dB). It is behind on
-log-spectral distortion at every rate, which tracks its narrower
-coded band, at 8 kb/s on segmental SNR (2.6 against 3.4 dB), on mono
-speech at 8–16 kb/s (6.4–10.1 against 9.6–10.9 dB) and on stereo
-speech at 8, 12 and 24 kb/s.
+`libopus` codes WB SILK at 12 kb/s and FB Hybrid at 16–24 kb/s (SWB
+Hybrid for most of the low-level clip), with stereo input coded as one
+channel up to 16 kb/s. This crate codes every signal on the same
+SILK / Hybrid ladder up to 24 kb/s (in `Voip` the analyser's music
+verdict only takes effect from 28 kb/s): one channel NB at 8 kb/s, MB
+at 12–16 kb/s, WB at 20 kb/s and FB Hybrid at 24 kb/s (SWB once the
+analyser finds no content above 12 kHz); two coded channels NB at
+12–16 kb/s and MB at 20–24 kb/s, Hybrid from 36 kb/s. It leads on
+segmental SNR from 8 kb/s, most on music (stereo 9.3–11.8 against
+0.3–2.3 dB at 16–24 kb/s), and on noise-to-mask at 12–24 kb/s
+(10.1–11.7 against 12.5–13.0 dB). It is behind on log-spectral
+distortion at every rate, which tracks its narrower coded band (the
+noise clip in two-channel SILK keeps 22–28 dB against `libopus`'s
+3–4 dB at 16–24 kb/s), on mono speech at 8–12 kb/s (6.4 / 9.3 against
+9.5 / 10.9 dB) and on stereo speech at 8, 12 and 24 kb/s. On this
+matrix a wider SILK band trades more segmental SNR and noise-to-mask
+than it gains in log-spectral distortion, so the ladder stays narrow;
+stereo speech now gains from 20 to 24 kb/s (6.3 → 7.1 dB) where it
+used to lose.
 
 Speed (`cargo bench --bench codec_speed`, single thread, × real time;
 x86-64 Linux, median of three runs on a shared machine, which spread by

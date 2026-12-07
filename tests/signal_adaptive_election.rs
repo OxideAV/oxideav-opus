@@ -1086,6 +1086,26 @@ fn voip_holds_music_on_the_lp_layer_below_28k() {
     }
 }
 
+/// Under `Application::Audio`, one-channel speech the analyser detects
+/// keeps the SILK layer below 16 kb/s and settles on CELT-only from it.
+#[test]
+fn audio_mono_speech_takes_celt_from_16k() {
+    let speech = speech_like(5.0, 7, 1);
+    for (rate, want) in [
+        (12_000u32, Mode::SilkOnly),
+        (16_000, Mode::CeltOnly),
+        (24_000, Mode::CeltOnly),
+    ] {
+        let r = run(&speech, 1, Application::Audio, rate, None, true);
+        assert_eq!(
+            r.configs.last().expect("packets").0,
+            want,
+            "{rate}: {}",
+            mode_tag(&r.configs)
+        );
+    }
+}
+
 /// Black-box capture dump: with `OPUS_DUMP_DIR` set, write every
 /// corpus class's adaptive encode (mono + stereo, alternating
 /// speech/music included) in the reference demo program's capture

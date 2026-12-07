@@ -113,6 +113,11 @@ const STEREO_FROM_BPS: u32 = 12_000;
 /// (see [`OpusEncoder::rate_ladder`]).
 const VOIP_MUSIC_CELT_FROM_BPS: u32 = 28_000;
 
+/// Under [`Application::Audio`], one-channel speech the analyser
+/// detects takes CELT-only from this bitrate (SILK-only below; see
+/// [`OpusEncoder::rate_ladder`]).
+const AUDIO_MONO_SPEECH_MDCT_FROM_BPS: u32 = 16_000;
+
 /// SILK-only bandwidth ladder, `(MB from, WB from)` on the effective
 /// per-stream rate of [`OpusEncoder::decide`] (two-thirds of the
 /// bitrate for stereo packets). Measured with the configuration forced
@@ -969,10 +974,19 @@ impl OpusEncoder {
     /// With the analyser switched off the configuration follows the
     /// knobs alone, on the speech ladder.
     ///
-    /// One-channel speech keeps the LP layer: there the noise-to-mask
-    /// figure favours it by 1.3–2.1 dB at 12–16 kb/s while the
-    /// log-spectral distance favours the MDCT layer, and the LP layer
-    /// is what carries FEC and comfort noise.
+    /// One-channel speech under the Audio profile keeps the LP layer
+    /// below [`AUDIO_MONO_SPEECH_MDCT_FROM_BPS`] and takes the MDCT
+    /// layer from it. Measured on the README's matrix (mono speech,
+    /// configuration forced, mean of four input gains), the MDCT layer
+    /// against the best LP row: at 16 kb/s segmental SNR 16.2 vs. 12.1
+    /// dB and LSD 2.1 vs. 7.4 dB for 0.9 dB more noise-to-mask (8.9 vs.
+    /// 8.0); at 20 / 24 kb/s it leads on all three (18.2 / 20.2 dB
+    /// segmental SNR, 1.7 / 1.5 dB LSD, 7.8 / 6.7 dB noise-to-mask
+    /// against Hybrid's 11.4 / 12.7, 3.3 / 3.1 and 8.6 / 8.0 dB), and
+    /// the click-train signal the analyser also calls speech gains
+    /// 12–16 dB of segmental SNR. At 8–12 kb/s the noise-to-mask figure
+    /// favours the LP layer by 2.1 dB, so it stays there. In-band
+    /// FEC and DTX still keep the LP ladder (above).
     ///
     /// Two-channel speech sent as mono packets (below 11 kb/s, see
     /// [`Self::decide_stereo`]) stays on the two-channel ladder: on the
@@ -991,7 +1005,10 @@ impl OpusEncoder {
             (Application::Voip, _) => lp_speech,
             (_, SignalClass::Unknown) => (0, 0),
             _ if self.channels == 2 => (0, 0),
-            _ => lp_speech,
+            _ => (
+                AUDIO_MONO_SPEECH_MDCT_FROM_BPS,
+                AUDIO_MONO_SPEECH_MDCT_FROM_BPS,
+            ),
         }
     }
 
