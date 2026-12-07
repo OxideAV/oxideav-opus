@@ -14,11 +14,13 @@
 //!
 //! ## What is validated
 //!
-//! RFC 6716 §4.2.9 makes the SILK→48 kHz resampler non-normative, so a
-//! bit-exact PCM comparison is not a meaningful conformance target (the
-//! crate uses linear interpolation while the reference uses a polyphase
-//! kernel). These tests therefore validate the FEC machinery
-//! structurally:
+//! The fixture's reference decode (`fec-on.expected.wav`) is a
+//! loss-free decode of the main path, which `silk_reference_waveform.rs`
+//! already checks against our own. An LBRR recovery has no reference
+//! output to match: it reconstructs the lost frame from its lower-rate
+//! redundant copy, so it only approximates the frame that was lost.
+//! These tests therefore validate the FEC machinery structurally, and
+//! measure the recovery against our own loss-free decode:
 //!
 //! 1. **LBRR presence** — at least one packet of the FEC fixture reports
 //!    [`FecDecodeStatus::Recovered`] (the encoder did emit LBRR data).
@@ -26,8 +28,11 @@
 //!    packet's per-frame 48 kHz sample count.
 //! 3. **Signal content** — the recovered 440 Hz fixture audio is
 //!    non-silent (a real reconstruction, not the silence floor).
-//! 4. **No-FEC fallback** — a CELT-only / LBRR-absent packet reports a
-//!    non-`Recovered` status and silence, never an error or a panic.
+//! 4. **No-FEC fallback** — an LBRR-absent packet (mono or stereo)
+//!    reports a non-`Recovered` status and silence, never an error or a
+//!    panic.
+//! 5. **Timeline continuity** — a recovered frame, and the carrier
+//!    packet decoded after it, track the loss-free decode (SNR gate).
 //!
 //! No external library source is consulted.
 
