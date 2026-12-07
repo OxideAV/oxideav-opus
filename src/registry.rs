@@ -56,7 +56,7 @@ use oxideav_core::{
 
 use crate::decoder::{DecodedAudio, OUTPUT_SAMPLE_RATE_HZ, OpusDecoder};
 use crate::multistream::MultistreamDecoder;
-use crate::opus_head::{OpusHead, PreSkip, apply_output_gain};
+use crate::opus_head::{OpusHead, PreSkip};
 
 /// The registry codec id this crate claims.
 pub(crate) const CODEC_ID: &str = "opus";
@@ -104,6 +104,12 @@ pub struct OpusStreamDecoder {
     /// Output sample layout (interleaved S16 unless the stream
     /// parameters asked for another one).
     format: SampleFormat,
+    /// The `soft-clip` option ([`OpusDecoderOptions::soft_clip`]).
+    soft_clip_on: bool,
+    /// Soft clipper state for the integer layouts when an output gain
+    /// applies (the gain runs before the 16-bit conversion, so the
+    /// conversion happens here rather than inside the decoder).
+    out_clip: crate::soft_clip::SoftClip,
 }
 
 /// Typed decoder options, parsed from [`CodecParameters::options`]
@@ -411,6 +417,8 @@ impl OpusStreamDecoder {
             eof: false,
             rate,
             format,
+            soft_clip_on: opts.soft_clip,
+            out_clip: crate::soft_clip::SoftClip::default(),
         })
     }
 
@@ -425,9 +433,9 @@ impl OpusStreamDecoder {
                 let mut pcm = remix_channels(pcm, from, ch, |a, b| {
                     ((i32::from(a) + i32::from(b)) / 2) as i16
                 });
-                if self.gain_q7_8 != 0 {
-                    apply_output_gain(&mut pcm, self.gain_q7_8);
-                }
+                // (An output gain routes through the float path, so the
+                // integer path only ever sees unity gain.)
+                debug_assert_eq!(self.gain_q7_8, 0);
                 let samples = pcm.len() / ch;
                 let dropped = self.pre_skip.consume(samples);
                 pcm.drain(..dropped * ch);
@@ -446,7 +454,32 @@ impl OpusStreamDecoder {
                 let samples = pcm.len() / ch;
                 let dropped = self.pre_skip.consume(samples);
                 pcm.drain(..dropped * ch);
-                (planes_from_f32(&pcm, ch, self.format), samples - dropped)
+                let data = if is_float_format(self.format) {
+                    planes_from_f32(&pcm, ch, self.format)
+                } else {
+                    // Integer layout with an output gain: convert the
+                    // gained signal to 16 bits only now, through the
+                    // soft clipper unless it is off.
+                    let wide: Vec<i32> = pcm
+                        .iter()
+                        .map(|&v| {
+                            (f64::from(v) * 32768.0)
+                                .round()
+                                .clamp(-1_073_741_824.0, 1_073_741_823.0)
+                                as i32
+                        })
+                        .collect();
+                    let mut out = vec![0i16; wide.len()];
+                    if self.soft_clip_on {
+                        self.out_clip.process(&wide, &mut out, ch, self.rate);
+                    } else {
+                        for (o, &x) in out.iter_mut().zip(&wide) {
+                            *o = x.clamp(-32768, 32767) as i16;
+                        }
+                    }
+                    planes_from_s16(&out, ch, self.format)
+                };
+                (data, samples - dropped)
             }
         };
         if kept == 0 {
@@ -469,23 +502,41 @@ impl oxideav_core::Decoder for OpusStreamDecoder {
     }
 
     fn send_packet(&mut self, packet: &Packet) -> oxideav_core::Result<()> {
+        // The float path feeds the float layouts, and also the integer
+        // ones when an RFC 7845 §5.1 output gain applies: the gain then
+        // scales the unclipped signal and the 16-bit conversion (soft
+        // clipper or saturation) comes after it.
+        let float = is_float_format(self.format) || self.gain_q7_8 != 0;
+        let to_float =
+            |pcm: &[i16]| -> Vec<f32> { pcm.iter().map(|&s| f32::from(s) / 32768.0).collect() };
         if packet.data.is_empty() {
-            // A missing payload is a lost packet: run the §4.4
-            // concealment instead of erroring (RFC 7845 §4.1 semantics
-            // of "no audio to decode here").
-            if let DecodeEngine::Single(dec) = &mut self.engine {
-                let (pcm, ch) = if is_float_format(self.format) {
+            // RFC 7845 §3 calls a zero-octet audio packet malformed;
+            // this adapter deliberately conceals it as a lost packet
+            // (RFC 6716 §4.4) instead of refusing it, so the output
+            // timeline keeps its length (demuxers also hand over empty
+            // payloads for packets lost in transit).
+            let (pcm, ch) = match &mut self.engine {
+                DecodeEngine::Single(dec) if float => {
                     let concealed = dec.conceal_loss_f32();
                     (PacketPcm::Float(concealed.pcm), concealed.channels)
-                } else {
+                }
+                DecodeEngine::Single(dec) => {
                     let concealed = dec.conceal_loss();
                     (PacketPcm::Int(concealed.pcm), concealed.channels)
-                };
-                self.queue_decoded(pcm, ch, packet.pts);
-            }
+                }
+                DecodeEngine::Multi(dec) => {
+                    let concealed = dec.conceal_loss();
+                    let pcm = if float {
+                        PacketPcm::Float(to_float(&concealed.pcm))
+                    } else {
+                        PacketPcm::Int(concealed.pcm)
+                    };
+                    (pcm, concealed.channels)
+                }
+            };
+            self.queue_decoded(pcm, ch, packet.pts);
             return Ok(());
         }
-        let float = is_float_format(self.format);
         let (pcm, ch) = match &mut self.engine {
             DecodeEngine::Single(dec) if float => {
                 let audio = dec.decode_packet_f32(&packet.data).map_err(map_err)?;
@@ -498,10 +549,10 @@ impl oxideav_core::Decoder for OpusStreamDecoder {
             }
             DecodeEngine::Multi(dec) => {
                 // The multistream assembly delivers 16-bit PCM; the
-                // float layouts carry its exact conversion.
+                // float path carries its exact conversion.
                 let audio = dec.decode_packet(&packet.data).map_err(map_err)?;
                 let pcm = if float {
-                    PacketPcm::Float(audio.pcm.iter().map(|&s| f32::from(s) / 32768.0).collect())
+                    PacketPcm::Float(to_float(&audio.pcm))
                 } else {
                     PacketPcm::Int(audio.pcm)
                 };
@@ -544,6 +595,7 @@ impl oxideav_core::Decoder for OpusStreamDecoder {
         }
         self.queue.clear();
         self.eof = false;
+        self.out_clip.reset();
         // The RFC 7845 §5.1 pre-skip applies once at stream start; a
         // seek resumes mid-stream, so it is NOT re-armed here (the
         // player discards its §4.6 pre-roll instead).

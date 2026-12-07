@@ -680,7 +680,12 @@ fn foreign_namespaced_options_are_not_this_encoders_business() {
 
 /// The clipping Hybrid fixture as registry packets plus its `OpusHead`.
 fn loud_fixture() -> (Vec<Packet>, Vec<u8>) {
-    let data: &[u8] = include_bytes!("fixtures/hybrid-fb-mono-28kbps.opus");
+    ogg_fixture(include_bytes!("fixtures/hybrid-fb-mono-28kbps.opus"))
+}
+
+/// An Ogg Opus file's audio packets (as registry packets) and its
+/// `OpusHead`.
+fn ogg_fixture(data: &[u8]) -> (Vec<Packet>, Vec<u8>) {
     let mut off = 0usize;
     let mut raw: Vec<Vec<u8>> = Vec::new();
     let mut cur: Vec<u8> = Vec::new();
@@ -806,4 +811,89 @@ fn soft_clip_decoder_option() {
     assert!(schema.iter().any(|f| f.name == "soft-clip"));
     let typed = oxideav_opus::OpusDecoderOptions::default().with_soft_clip(false);
     assert!(!typed.soft_clip);
+}
+
+/// RFC 7845 §5.1 output gain runs before the 16-bit conversion: on the
+/// clipping fixture a +6 dB gain leaves no flat-topped run with the
+/// soft clipper on, the integer output is the conversion of the gained
+/// float output, and the float output is the ungained one scaled.
+#[test]
+fn output_gain_applies_before_clipping() {
+    let (packets, head) = loud_fixture();
+    let mut gained = head.clone();
+    let gain: i16 = 6 * 256;
+    gained[16..18].copy_from_slice(&gain.to_le_bytes());
+    let scale = 10f64.powf(f64::from(gain) / (20.0 * 256.0));
+
+    let f32s = |b: Vec<u8>| -> Vec<f32> {
+        b.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect()
+    };
+    let plain = f32s(decode_with(
+        &packets,
+        &head,
+        SampleFormat::F32,
+        CodecOptions::new(),
+    ));
+    let loud = f32s(decode_with(
+        &packets,
+        &gained,
+        SampleFormat::F32,
+        CodecOptions::new(),
+    ));
+    assert_eq!(plain.len(), loud.len());
+    for (&a, &b) in plain.iter().zip(&loud) {
+        assert!(
+            (f64::from(a) * scale - f64::from(b)).abs() < 1e-5,
+            "{a} {b}"
+        );
+    }
+
+    let hard = s16(&decode_with(
+        &packets,
+        &gained,
+        SampleFormat::S16,
+        CodecOptions::new().set("soft-clip", "false"),
+    ));
+    let want: Vec<i16> = loud
+        .iter()
+        .map(|&v| (f64::from(v) * 32768.0).round().clamp(-32768.0, 32767.0) as i16)
+        .collect();
+    assert_eq!(hard, want, "hard saturation of the gained signal");
+
+    let soft = s16(&decode_with(
+        &packets,
+        &gained,
+        SampleFormat::S16,
+        CodecOptions::new(),
+    ));
+    let flat = |pcm: &[i16]| {
+        pcm.windows(3)
+            .filter(|w| w.iter().all(|&s| s == i16::MAX) || w.iter().all(|&s| s == i16::MIN))
+            .count()
+    };
+    assert!(flat(&hard) > 100);
+    assert_eq!(flat(&soft), 0, "soft clipping after the gain");
+}
+
+/// An empty packet on a multistream (mapped) stream is concealed and
+/// queued like on a single stream, so the output timeline keeps its
+/// length.
+#[test]
+fn empty_packet_on_multistream_keeps_the_timeline() {
+    let (packets, head) = ogg_fixture(include_bytes!("fixtures/multistream-5.1.opus"));
+    let full = decode_with(&packets, &head, SampleFormat::S16, CodecOptions::new());
+    let mut lossy = packets.clone();
+    lossy[5] = Packet::new(0, TimeBase::new(1, 48_000), Vec::new());
+    for format in [SampleFormat::S16, SampleFormat::F32] {
+        let got = decode_with(&lossy, &head, format, CodecOptions::new());
+        assert_eq!(
+            got.len() / format.bytes_per_sample(),
+            full.len() / 2,
+            "{format:?}: one concealed packet's worth of samples, not a gap"
+        );
+    }
 }
