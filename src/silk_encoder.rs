@@ -212,6 +212,23 @@ pub(crate) fn side_worth_coding(side_rms: f64, mid_rms: f64, pulse_target: f64) 
     side_rms > MID_ONLY_SIDE_RMS.max(relative * mid_rms)
 }
 
+/// Time constant of each of the two cascaded one-pole low-passes that
+/// estimate the input's DC offset ([`ChannelAnalyzer::dc_block`]).
+const DC_ESTIMATE_TAU_S: f64 = 0.2;
+
+/// DC offset (in full-scale units) above which the estimate starts
+/// being removed; at twice this it is removed in full.
+const DC_REMOVE_THRESHOLD: f64 = 1.0e-3;
+
+/// The SILK internal sample rate of a bandwidth (§4.2.9 Table 54).
+fn internal_rate_hz(bandwidth: Bandwidth) -> f64 {
+    match bandwidth {
+        Bandwidth::Nb => 8_000.0,
+        Bandwidth::Mb => 12_000.0,
+        _ => 16_000.0,
+    }
+}
+
 /// Frame RMS below which a frame is coded INACTIVE (§4.2.7.3 frame
 /// type 0, VAD flag clear) — the signal-derived §4.2.3 VAD decision.
 pub(crate) const ACTIVITY_RMS: f64 = 1.0e-3;
@@ -253,6 +270,9 @@ pub(crate) struct DtxState {
     /// the next coded packet is a DTX *resume* (see
     /// [`Self::take_resume`]).
     resumed: bool,
+    /// One-shot: suppress the next packet whatever its activity (see
+    /// [`Self::force_suppress_next`]).
+    force_suppress: bool,
 }
 
 impl DtxState {
@@ -265,6 +285,10 @@ impl DtxState {
         lbrr_pending_active: bool,
         packet_tenths_ms: u32,
     ) -> bool {
+        if std::mem::take(&mut self.force_suppress) {
+            self.resumed = true;
+            return true;
+        }
         if !self.enabled {
             return false;
         }
@@ -308,6 +332,16 @@ impl DtxState {
         self.inactive_run = 0;
         self.suppressed_tenths = 0;
         self.resumed = false;
+        self.force_suppress = false;
+    }
+
+    /// Suppress the next packet (one zero-length §3.2.1 frame, the
+    /// decoder conceals it) even with DTX off: the last resort of a
+    /// hard-CBR packet whose coarsest coding cannot fit its fixed size
+    /// (§2.1.8 — the size of a CBR packet must not depend on the
+    /// signal). The next coded packet gets the usual resume treatment.
+    pub(crate) fn force_suppress_next(&mut self) {
+        self.force_suppress = true;
     }
 }
 
@@ -425,6 +459,12 @@ pub struct ChannelAnalyzer {
     d_lpc: usize,
     /// Input history (internal rate) for whitening + pitch lookback.
     hist: Vec<f64>,
+    /// RFC 6716 Figure 20 "optional high-pass filter" state: the
+    /// two-stage DC estimate of [`Self::dc_block`] and its smoothing
+    /// coefficient.
+    dc_lp1: f64,
+    dc_lp2: f64,
+    dc_coef: f64,
     /// Running hash of the samples that entered `hist`.
     hist_chain: u64,
     /// Memo of the rate-independent analysis, shared by clones.
@@ -495,6 +535,9 @@ impl ChannelAnalyzer {
             bandwidth,
             d_lpc,
             hist: vec![0.0; hist_len],
+            dc_lp1: 0.0,
+            dc_lp2: 0.0,
+            dc_coef: 1.0 - (-1.0 / (DC_ESTIMATE_TAU_S * internal_rate_hz(bandwidth))).exp(),
             hist_chain: 0,
             front_cache: Arc::new(Mutex::new(Vec::new())),
             ltp_state: LtpSynthState::new(bandwidth)?,
@@ -556,6 +599,8 @@ impl ChannelAnalyzer {
     /// first coded frame after a DTX run therefore reconstructs
     /// bit-exactly on both sides.
     pub fn skip_frame_untransmitted(&mut self, pcm: &[f32]) {
+        let filtered = self.dc_block(pcm);
+        let pcm = &filtered[..];
         let keep = self.hist.len();
         self.hist.extend(pcm.iter().map(|&v| f64::from(v)));
         let cut = self.hist.len() - keep;
@@ -573,6 +618,38 @@ impl ChannelAnalyzer {
             let _ = crate::silk_decode_core::conceal_core(&mut self.core, frame_size);
             self.resync_from_core();
         }
+    }
+
+    /// RFC 6716 Figure 20's optional input high-pass, reduced to DC
+    /// removal. The LP layer cannot code a DC offset economically:
+    /// every sample of the LPC residual carries it, so a constant (or
+    /// DC-dominated) input turns into a dense pulse train several times
+    /// the rate target, which can outgrow the §3.2.1 frame limit —
+    /// while nothing audible lives there.
+    ///
+    /// The offset is estimated by two cascaded one-pole low-passes
+    /// (time constant [`DC_ESTIMATE_TAU_S`] each) and subtracted once
+    /// it exceeds [`DC_REMOVE_THRESHOLD`] (faded in up to twice that).
+    /// Zero-mean content leaves the estimate far below the threshold,
+    /// so it passes bit-exactly unchanged; a frame below the activity
+    /// floor always passes unchanged (subtracting a decaying estimate
+    /// from digital silence would create a signal to code).
+    fn dc_block(&mut self, pcm: &[f32]) -> Vec<f32> {
+        let bypass = interval_rms(pcm) < ACTIVITY_RMS;
+        pcm.iter()
+            .map(|&v| {
+                let x = f64::from(v);
+                self.dc_lp1 += self.dc_coef * (x - self.dc_lp1);
+                self.dc_lp2 += self.dc_coef * (self.dc_lp1 - self.dc_lp2);
+                let d = self.dc_lp2;
+                let g = (d.abs() / DC_REMOVE_THRESHOLD - 1.0).clamp(0.0, 1.0);
+                if bypass || g == 0.0 {
+                    v
+                } else {
+                    (x - g * d) as f32
+                }
+            })
+            .collect()
     }
 
     /// Force the next analysed frame(s) to code UNVOICED (no LTP) —
@@ -911,6 +988,8 @@ impl ChannelAnalyzer {
         first_in_packet: bool,
         frame_size: SilkFrameSize,
     ) -> Result<AnalyzedFrame, Error> {
+        let filtered = self.dc_block(pcm);
+        let pcm = &filtered[..];
         let n = subframe_samples(self.bandwidth)?;
         let num_subframes = match frame_size {
             SilkFrameSize::TenMs => 2usize,
@@ -932,7 +1011,15 @@ impl ChannelAnalyzer {
         // not depend on the quantisation-rate knob beyond one switch,
         // so the trial encodes of a packet's rate election share them.
         let ltp_capped = self.rate_control && self.pulse_rms < TARGET_PULSE_RMS;
-        let front = self.front_analysis(pcm, frame_size, ltp_capped)?;
+        // The floor encoding (a hard ceiling every ordinary attempt
+        // overshot) codes the frame unvoiced: no §4.2.7.6 pitch lag,
+        // contour or LTP filter bits, the costliest side information
+        // a pulse-less frame would otherwise carry.
+        let saved_force_unvoiced = self.force_unvoiced;
+        self.force_unvoiced |= self.floor_encoding;
+        let front = self.front_analysis(pcm, frame_size, ltp_capped);
+        self.force_unvoiced = saved_force_unvoiced;
+        let front = front?;
         let FrontAnalysis {
             active,
             input_energy,
@@ -1735,10 +1822,26 @@ impl SilkEncoderMono {
     ) -> Result<EncodedSilkPacket, Error> {
         let start = self.channel.pulse_target();
         let hard = self.channel.hard_ceiling;
-        let (adopted, pkt) = elect_packet_encode(self, start, elected_bytes, hard, |enc, q| {
+        // Hard ceiling with §4.2.5 LBRR pending: keep the pre-packet
+        // state for the LBRR-less retry below.
+        let retry = (hard && self.pending_fec.is_some()).then(|| self.clone());
+        let encode = |enc: &mut Self, q: f64| {
             enc.channel.set_pulse_target(q);
             enc.encode_packet(pcm)
-        })?;
+        };
+        let (mut adopted, mut pkt) = elect_packet_encode(self, start, elected_bytes, hard, encode)?;
+        if let Some(mut base) = retry
+            && pkt.packet.len() > elected_bytes
+        {
+            // §2.1.7 FEC is best effort: when the packet cannot hold
+            // the redundancy under a hard ceiling (§2.1.8 CBR), this
+            // packet goes without it (LBRR flag 0) rather than bust.
+            base.pending_fec = None;
+            let (a2, p2) = elect_packet_encode(&base, start, elected_bytes, hard, encode)?;
+            if p2.packet.len() < pkt.packet.len() {
+                (adopted, pkt) = (a2, p2);
+            }
+        }
         *self = adopted;
         Ok(pkt)
     }
@@ -2284,11 +2387,23 @@ impl SilkEncoderStereo {
     ) -> Result<EncodedSilkPacket, Error> {
         let start = self.mid.pulse_target();
         let hard = self.mid.hard_ceiling;
-        let (adopted, pkt) = elect_packet_encode(self, start, elected_bytes, hard, |enc, q| {
+        // See the mono encoder: LBRR yields to a hard ceiling.
+        let retry = (hard && self.pending_fec.is_some()).then(|| self.clone());
+        let encode = |enc: &mut Self, q: f64| {
             enc.mid.set_pulse_target(q);
             enc.side.set_pulse_target(q);
             enc.encode_packet(left, right, next_lr)
-        })?;
+        };
+        let (mut adopted, mut pkt) = elect_packet_encode(self, start, elected_bytes, hard, encode)?;
+        if let Some(mut base) = retry
+            && pkt.packet.len() > elected_bytes
+        {
+            base.pending_fec = None;
+            let (a2, p2) = elect_packet_encode(&base, start, elected_bytes, hard, encode)?;
+            if p2.packet.len() < pkt.packet.len() {
+                (adopted, pkt) = (a2, p2);
+            }
+        }
         *self = adopted;
         Ok(pkt)
     }
@@ -2483,6 +2598,20 @@ fn quantize_log_gain(want_gain_q16: f64) -> u8 {
         }
     }
     best.0
+}
+
+impl SilkEncoderMono {
+    /// Suppress the next packet (see [`DtxState::force_suppress_next`]).
+    pub(crate) fn suppress_next_packet(&mut self) {
+        self.dtx.force_suppress_next();
+    }
+}
+
+impl SilkEncoderStereo {
+    /// Suppress the next packet (see [`DtxState::force_suppress_next`]).
+    pub(crate) fn suppress_next_packet(&mut self) {
+        self.dtx.force_suppress_next();
+    }
 }
 
 #[cfg(test)]

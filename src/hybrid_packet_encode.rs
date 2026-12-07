@@ -557,7 +557,26 @@ impl HybridEncoderMono {
             return Ok(marker);
         }
         let silk_target = silk_share_target(elected_payload_bytes, plan.bytes(), self.silk_share);
-        let (toc, re) = self.elect_silk_layer(&pcm16, silk_target)?;
+        let retry =
+            (self.analyzer.hard_ceiling() && self.pending_fec.is_some()).then(|| self.clone());
+        let (mut toc, mut re) = self.elect_silk_layer(&pcm16, silk_target)?;
+        let over = |re: &RangeEncoder| {
+            (re.tell() as usize).div_ceil(8) + HYBRID_MIN_CELT_TAIL_BYTES + plan.bytes()
+                > elected_payload_bytes
+        };
+        if let Some(mut base) = retry
+            && over(&re)
+        {
+            // §2.1.7 FEC is best effort: under a hard ceiling (§2.1.8
+            // CBR) a packet that cannot hold its LBRR frame goes
+            // without it rather than bust the budget.
+            base.pending_fec = None;
+            let (t2, re2) = base.elect_silk_layer(&pcm16, silk_target)?;
+            if re2.tell() < re.tell() {
+                *self = base;
+                (toc, re) = (t2, re2);
+            }
+        }
         let silk_bytes = (re.tell() as usize).div_ceil(8);
         let floor = silk_bytes + HYBRID_MIN_CELT_TAIL_BYTES + plan.bytes();
         if floor > MAX_FRAME_BYTES {
@@ -1013,7 +1032,23 @@ impl HybridEncoderStereo {
             return Ok(marker);
         }
         let silk_target = silk_share_target(elected_payload_bytes, plan.bytes(), self.silk_share);
-        let (toc, re) = self.elect_silk_layer(&l16, &r16, silk_target)?;
+        let retry = (self.mid.hard_ceiling() && self.pending_fec.is_some()).then(|| self.clone());
+        let (mut toc, mut re) = self.elect_silk_layer(&l16, &r16, silk_target)?;
+        let over = |re: &RangeEncoder| {
+            (re.tell() as usize).div_ceil(8) + HYBRID_MIN_CELT_TAIL_BYTES + plan.bytes()
+                > elected_payload_bytes
+        };
+        if let Some(mut base) = retry
+            && over(&re)
+        {
+            // See the mono arm: LBRR yields to a hard ceiling.
+            base.pending_fec = None;
+            let (t2, re2) = base.elect_silk_layer(&l16, &r16, silk_target)?;
+            if re2.tell() < re.tell() {
+                *self = base;
+                (toc, re) = (t2, re2);
+            }
+        }
         let silk_bytes = (re.tell() as usize).div_ceil(8);
         let floor = silk_bytes + HYBRID_MIN_CELT_TAIL_BYTES + plan.bytes();
         if floor > MAX_FRAME_BYTES {
@@ -1397,6 +1432,22 @@ impl HybridEncoderStereo {
             self.bandwidth,
             plan,
         )
+    }
+}
+
+impl HybridEncoderMono {
+    /// Suppress the next packet (see
+    /// [`crate::silk_encoder::DtxState::force_suppress_next`]).
+    pub(crate) fn suppress_next_packet(&mut self) {
+        self.dtx.force_suppress_next();
+    }
+}
+
+impl HybridEncoderStereo {
+    /// Suppress the next packet (see
+    /// [`crate::silk_encoder::DtxState::force_suppress_next`]).
+    pub(crate) fn suppress_next_packet(&mut self) {
+        self.dtx.force_suppress_next();
     }
 }
 
