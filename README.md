@@ -177,7 +177,10 @@ log-spectral distortion minus noise-to-mask) WB SILK now scores
 used to score below, but only level with it on one-channel speech; two
 coded channels of speech would gain 0.8–0.9 dB of it in WB at
 20–24 kb/s but lose on the low-level clip, whose noise-to-mask rises,
-so the ladder stays as it is.
+so the ladder stays as it is. Forced CELT would score far higher than
+Hybrid on these objective measures for speech at 24–32 kb/s; `Voip`
+keeps speech on SILK / Hybrid anyway, as `libopus` does, since the
+measures here are not listening tests.
 
 Speed (`cargo bench --bench codec_speed`, single thread, × real time;
 x86-64 Linux, median of three runs on a heavily shared machine, which

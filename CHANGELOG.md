@@ -98,6 +98,13 @@ All notable changes to `oxideav-opus` are recorded here.
   SILK stays MB up to its Hybrid row, Hybrid is fullband unless the
   content stops at SWB; `Application::Audio` codes detected mono speech
   in CELT from 16 kb/s; `Application::Voip` codes detected music in CELT.
+- SILK encoder efficiency: coarse-to-fine pitch search with joint
+  lag/contour scoring (gliding pitch was read as unvoiced or an octave
+  off), rate–distortion gain symbols, a rate-weighted NLSF search for
+  NB/WB, hard-CBR election accepting from 97% of the budget, and
+  ridge-regularised stereo side weights. Default `Voip` segmental SNR
+  rises 1.8–3.9 dB at 8–24 kb/s with lower noise-to-mask. SILK and
+  Hybrid encoding is about 30–40% slower (more trial encodes).
 - SILK input decimators are phase-equalised against the decoder's
   resampler, so SILK-only streams land within 0.5 samples of the
   declared 120-sample delay (was up to 1.5).
@@ -139,6 +146,12 @@ All notable changes to `oxideav-opus` are recorded here.
   redundancy; FEC without LBRR conceals at the carrier's rate. Losses
   around SILK seams went from a 15.5 dB worst case to ≥ 94 dB, and
   Appendix A-encoded streams decode bit-exactly under loss.
+- FEC across mode or channel changes follows the Appendix A listing: a
+  carrier without LBRR, or a CELT-only carrier, gets the reference's
+  FEC decode (transition fill, resets, concealment at the carrier's
+  rate and bands); a stereo side channel without LBRR after one that
+  had it is concealed instead of muted. With `-inbandfec` losses, cases
+  below 60 dB against the reference fell from 2 951 to 28 of 28 760.
 - `decode_packet_fec` continues the decode state instead of starting
   from a fresh SILK decoder: the recovered frame went from 1 dB to
   30 dB SNR against the loss-free decode on `fec-on.opus`.
