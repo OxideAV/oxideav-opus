@@ -321,7 +321,18 @@ impl Stream {
                         _ => bw,
                     },
                 };
-                ensure_eq!(toc.bandwidth, expect, "{ctx}: forced bandwidth");
+                // Hard CBR may narrow SILK below the knob when the
+                // fixed size cannot hold the forced bandwidth's
+                // smallest frame (a 7-byte 10 ms stereo packet).
+                let narrowed = cfg.rate_mode == 2
+                    && toc.mode == Mode::SilkOnly
+                    && cfg.channels == 2
+                    && cfg.tenths == 100
+                    && cfg.bitrate * u32::from(cfg.tenths) / 80_000 <= 7
+                    && toc.bandwidth == Bandwidth::Nb;
+                if !narrowed {
+                    ensure_eq!(toc.bandwidth, expect, "{ctx}: forced bandwidth");
+                }
             }
             if cfg.rate_mode == 2 && !dtx {
                 let target = (cfg.bitrate as usize * usize::from(cfg.tenths) / 80_000).max(3);
@@ -472,6 +483,112 @@ fn full_forced_matrix_cbr() {
             }
         }
     }
+    report(&fails);
+}
+
+/// Forced SILK-only / Hybrid under hard CBR at the smallest budgets
+/// (6–16 kb/s: 7–40 bytes a packet) sends real frames, not the
+/// last-resort zero-length frame the decoder conceals (§2.1.8 CBR,
+/// §4.2 SILK frame floor). Before the floor encoding learnt to
+/// economise on its side information (rate-weighted §4.2.7.5 NLSF,
+/// one gain a frame, the cheapest §4.2.7.3 frame type and §4.2.7.1
+/// weights) and the Hybrid layer to give up its CELT tail under a hard
+/// ceiling, 43% of these frames were concealed — every 10 ms mono SILK
+/// packet at 6 kb/s and every 10 ms Hybrid packet up to 16 kb/s.
+///
+/// The one corner left is a 10 ms stereo Hybrid packet at 6 kb/s
+/// (7 bytes, 48 payload bits): its WB SILK layer needs 48–51 bits at
+/// its cheapest (4 header bits, ~9.3 bits of §4.2.7.1 weights, the
+/// §4.2.7.2 mid-only flag, frame type, gain, NLSF, seed, rate level
+/// and ten empty shell blocks), so loud content does not fit, and
+/// Hybrid has no narrower SILK bandwidth to fall back to. A 10 ms
+/// stereo SILK packet of 7 bytes narrows to NB.
+#[test]
+fn hard_cbr_tiny_budgets_send_real_frames() {
+    let mut concealed_total = 0usize;
+    let mut frames_total = 0usize;
+    let mut fails = Vec::new();
+    for channels in 1..=2usize {
+        for mode in [Mode::SilkOnly, Mode::Hybrid] {
+            let durations: &[u16] = if mode == Mode::Hybrid {
+                &[100, 200]
+            } else {
+                &[100, 200, 400, 600]
+            };
+            let bandwidths: &[Bandwidth] = if mode == Mode::Hybrid {
+                &[Bandwidth::Swb, Bandwidth::Fb]
+            } else {
+                &[Bandwidth::Nb, Bandwidth::Mb, Bandwidth::Wb]
+            };
+            for &bw in bandwidths {
+                for &tenths in durations {
+                    for bitrate in [6_000u32, 8_000, 12_000, 16_000] {
+                        for signal in [Signal::Tones, Signal::Noise, Signal::FullScaleSquare] {
+                            let cfg = Config {
+                                channels,
+                                application: Application::Audio,
+                                bitrate,
+                                tenths,
+                                mode: Some(mode),
+                                bandwidth: Some(bw),
+                                rate_mode: 2,
+                                fec: false,
+                                loss: 0,
+                                dtx: false,
+                                complexity: 10,
+                                redundancy: false,
+                                adaptive: false,
+                                signal,
+                                float_input: false,
+                            };
+                            let mut s = Stream::new(&cfg, u64::from(bitrate) ^ u64::from(tenths));
+                            let mut concealed = 0usize;
+                            let mut frames = 0usize;
+                            for p in 0..6 {
+                                let spf = s.enc.frame_samples();
+                                let pcm = signal_pcm(signal, &mut s.rng, s.t, spf, channels);
+                                s.t += spf;
+                                let packet = s.enc.encode_frame(&to_i16(&pcm)).unwrap();
+                                let parsed = OpusPacket::parse(&packet).unwrap();
+                                assert_eq!(
+                                    packet.len(),
+                                    (bitrate as usize * usize::from(tenths) / 80_000).max(3)
+                                );
+                                s.dec.decode_packet(&packet).unwrap();
+                                assert_eq!(s.dec.final_range(), s.enc.final_range());
+                                if p == 0 {
+                                    continue;
+                                }
+                                frames += parsed.frame_count();
+                                concealed +=
+                                    parsed.frames().iter().filter(|f| f.is_empty()).count();
+                            }
+                            concealed_total += concealed;
+                            frames_total += frames;
+                            let stereo_10ms_7_bytes =
+                                channels == 2 && tenths == 100 && bitrate == 6_000;
+                            let allowed = match (mode, stereo_10ms_7_bytes) {
+                                (_, false) => 0,
+                                (Mode::SilkOnly, true) => 0,
+                                (_, true) => frames,
+                            };
+                            if concealed > allowed {
+                                fails.push(format!(
+                                    "{channels} ch {mode:?} {bw:?} {tenths} {bitrate} b/s {signal:?}: \
+                                     {concealed} of {frames} frames concealed"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("concealed {concealed_total} of {frames_total} frames");
+    assert!(
+        concealed_total * 50 <= frames_total,
+        "concealed {concealed_total} of {frames_total}"
+    );
     report(&fails);
 }
 

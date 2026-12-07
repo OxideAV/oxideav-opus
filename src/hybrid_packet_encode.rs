@@ -320,14 +320,48 @@ fn finish_hybrid_celt<S: PcmSample>(
 }
 
 /// The SILK-layer byte target for an elected payload carrying
-/// `red_bytes` of §4.5.1 redundancy.
-fn silk_share_target(elected_payload_bytes: usize, red_bytes: usize, share: f64) -> usize {
+/// `red_bytes` of §4.5.1 redundancy. Under a hard ceiling the target
+/// never exceeds the primary payload itself (see
+/// [`hybrid_payload_floor`]).
+fn silk_share_target(
+    elected_payload_bytes: usize,
+    red_bytes: usize,
+    share: f64,
+    hard_ceiling: bool,
+) -> usize {
     let primary = elected_payload_bytes.saturating_sub(red_bytes);
     // Never more than what leaves the MDCT layer its minimum tail.
     let room = primary.saturating_sub(HYBRID_MIN_CELT_TAIL_BYTES);
-    ((primary as f64 * share) as usize)
+    let target = ((primary as f64 * share) as usize)
         .min(room)
-        .max(HYBRID_SILK_MIN_BYTES)
+        .max(HYBRID_SILK_MIN_BYTES);
+    if hard_ceiling {
+        target.min(primary)
+    } else {
+        target
+    }
+}
+
+/// The smallest payload a Hybrid frame whose SILK layer took
+/// `silk_bytes` may be sent in. Normally the SILK layer plus a working
+/// CELT tail ([`HYBRID_MIN_CELT_TAIL_BYTES`]); under a hard ceiling
+/// (§2.1.8 CBR) whatever the elected payload leaves past the SILK
+/// layer is enough: every §4.3 symbol is budget-gated, and a CELT
+/// layer with no bits left decodes its bands as decaying energy — the
+/// SILK band still plays, where the alternative (a zero-length frame)
+/// leaves the whole frame to concealment.
+fn hybrid_payload_floor(
+    silk_bytes: usize,
+    red_bytes: usize,
+    elected_payload_bytes: usize,
+    hard_ceiling: bool,
+) -> usize {
+    let tight = silk_bytes + red_bytes;
+    if hard_ceiling && red_bytes == 0 && tight <= elected_payload_bytes {
+        tight
+    } else {
+        tight + HYBRID_MIN_CELT_TAIL_BYTES
+    }
 }
 
 /// A mono Hybrid packet encoder (configs 12–15: SWB/FB × 10/20 ms).
@@ -556,13 +590,18 @@ impl HybridEncoderMono {
         if let Some(marker) = self.dtx_gate(&pcm16)? {
             return Ok(marker);
         }
-        let silk_target = silk_share_target(elected_payload_bytes, plan.bytes(), self.silk_share);
-        let retry =
-            (self.analyzer.hard_ceiling() && self.pending_fec.is_some()).then(|| self.clone());
+        let hard = self.analyzer.hard_ceiling();
+        let silk_target =
+            silk_share_target(elected_payload_bytes, plan.bytes(), self.silk_share, hard);
+        let retry = (hard && self.pending_fec.is_some()).then(|| self.clone());
         let (mut toc, mut re) = self.elect_silk_layer(&pcm16, silk_target)?;
         let over = |re: &RangeEncoder| {
-            (re.tell() as usize).div_ceil(8) + HYBRID_MIN_CELT_TAIL_BYTES + plan.bytes()
-                > elected_payload_bytes
+            hybrid_payload_floor(
+                (re.tell() as usize).div_ceil(8),
+                plan.bytes(),
+                elected_payload_bytes,
+                hard,
+            ) > elected_payload_bytes
         };
         if let Some(mut base) = retry
             && over(&re)
@@ -578,7 +617,7 @@ impl HybridEncoderMono {
             }
         }
         let silk_bytes = (re.tell() as usize).div_ceil(8);
-        let floor = silk_bytes + HYBRID_MIN_CELT_TAIL_BYTES + plan.bytes();
+        let floor = hybrid_payload_floor(silk_bytes, plan.bytes(), elected_payload_bytes, hard);
         if floor > MAX_FRAME_BYTES {
             return Err(Error::MalformedPacket);
         }
@@ -1031,12 +1070,18 @@ impl HybridEncoderStereo {
         if let Some(marker) = self.dtx_gate(&l16, &r16)? {
             return Ok(marker);
         }
-        let silk_target = silk_share_target(elected_payload_bytes, plan.bytes(), self.silk_share);
-        let retry = (self.mid.hard_ceiling() && self.pending_fec.is_some()).then(|| self.clone());
+        let hard = self.mid.hard_ceiling();
+        let silk_target =
+            silk_share_target(elected_payload_bytes, plan.bytes(), self.silk_share, hard);
+        let retry = (hard && self.pending_fec.is_some()).then(|| self.clone());
         let (mut toc, mut re) = self.elect_silk_layer(&l16, &r16, silk_target)?;
         let over = |re: &RangeEncoder| {
-            (re.tell() as usize).div_ceil(8) + HYBRID_MIN_CELT_TAIL_BYTES + plan.bytes()
-                > elected_payload_bytes
+            hybrid_payload_floor(
+                (re.tell() as usize).div_ceil(8),
+                plan.bytes(),
+                elected_payload_bytes,
+                hard,
+            ) > elected_payload_bytes
         };
         if let Some(mut base) = retry
             && over(&re)
@@ -1050,7 +1095,7 @@ impl HybridEncoderStereo {
             }
         }
         let silk_bytes = (re.tell() as usize).div_ceil(8);
-        let floor = silk_bytes + HYBRID_MIN_CELT_TAIL_BYTES + plan.bytes();
+        let floor = hybrid_payload_floor(silk_bytes, plan.bytes(), elected_payload_bytes, hard);
         if floor > MAX_FRAME_BYTES {
             return Err(Error::MalformedPacket);
         }
@@ -1200,7 +1245,7 @@ impl HybridEncoderStereo {
         let side_raw: Vec<f32> = l16.iter().zip(r16).map(|(&a, &b)| (a - b) / 2.0).collect();
         let mid_next = mid_raw[flen - 1];
         let target = estimate_stereo_weights(&mid_raw, &side_raw, self.prev_mid, mid_next)?;
-        let weight_symbols = StereoWeightSymbols::quantize(StereoPredictionWeights {
+        let weight_symbols = self.mid.quantize_stereo_weights(StereoPredictionWeights {
             w0_q13: target.w0_q13,
             w1_q13: target.w1_q13,
         });

@@ -91,6 +91,17 @@ const MAX_FRAME_BYTES: usize = 1275;
 /// Smallest electable code-0 packet (TOC + 2-byte CELT minimum).
 const MIN_PACKET_BYTES: usize = 3;
 
+/// Bits of the smallest mono SILK frame the floor encoding produces
+/// (unvoiced, no pulses, the cheapest §4.2.7.5 index set; §4.2.7.3
+/// frame type, §4.2.7.4 gains, §4.2.7.7 seed and the §4.2.7.8 rate
+/// level plus a zero pulse count per shell block), with a few bits of
+/// margin: `[20 ms, 10 ms] × [NB, MB, WB]`.
+const SILK_FLOOR_BITS: [[usize; 3]; 2] = [[44, 48, 54], [32, 35, 38]];
+
+/// Extra bits a stereo SILK frame interval costs at the floor (the
+/// §4.2.7.1 weights and the §4.2.7.2 mid-only flag).
+const SILK_FLOOR_STEREO_BITS: usize = 13;
+
 /// Minimum spacing of signal-driven configuration changes (the
 /// analyser's hysteresis already delays each decision by ~0.5 s; this
 /// bounds the switch rate on content that keeps hovering at a class
@@ -635,7 +646,7 @@ impl OpusEncoder {
             };
         }
         let bandwidth = match mode {
-            Mode::SilkOnly => match self.forced_bandwidth {
+            Mode::SilkOnly => self.silk_fit_bandwidth(match self.forced_bandwidth {
                 Some(Bandwidth::Nb) => Bandwidth::Nb,
                 Some(Bandwidth::Mb) => Bandwidth::Mb,
                 Some(_) => Bandwidth::Wb,
@@ -653,7 +664,7 @@ impl OpusEncoder {
                         _ => ladder,
                     }
                 }
-            },
+            }),
             Mode::Hybrid => match self.forced_bandwidth {
                 Some(Bandwidth::Fb) => Bandwidth::Fb,
                 Some(_) => Bandwidth::Swb,
@@ -755,6 +766,45 @@ impl OpusEncoder {
             _ if self.channels == 2 => (0, 0),
             _ => lp_speech,
         }
+    }
+
+    /// Under hard CBR, the widest SILK bandwidth up to `bw` whose
+    /// smallest frames (the floor encoding at its cheapest — see
+    /// [`SILK_FLOOR_BITS`]) fit the fixed packet size: a 10 ms stereo
+    /// packet at the lowest rates holds a narrowband frame where a
+    /// wideband one could only be sent as a zero-length frame the
+    /// decoder conceals. The bandwidth knob is honoured otherwise.
+    fn silk_fit_bandwidth(&self, bw: Bandwidth) -> Bandwidth {
+        if self.vbr {
+            return bw;
+        }
+        let packet = self.bitrate_bps as usize * usize::from(self.frame_tenths_ms) / 80_000;
+        let budget_bits = packet.saturating_sub(1) * 8;
+        let frames = usize::from(self.frame_tenths_ms).div_ceil(200);
+        let floor_bits = |b: Bandwidth| {
+            let row = match b {
+                Bandwidth::Nb => 0,
+                Bandwidth::Mb => 1,
+                _ => 2,
+            };
+            let ten_ms = usize::from(self.frame_tenths_ms == 100);
+            let per_frame = SILK_FLOOR_BITS[ten_ms][row]
+                + if self.channels == 2 {
+                    SILK_FLOOR_STEREO_BITS
+                } else {
+                    0
+                };
+            2 * self.channels + frames * per_frame
+        };
+        let mut fit = bw;
+        while floor_bits(fit) > budget_bits {
+            fit = match fit {
+                Bandwidth::Wb => Bandwidth::Mb,
+                Bandwidth::Mb => Bandwidth::Nb,
+                _ => return fit,
+            };
+        }
+        fit
     }
 
     fn bw_rank(bw: Bandwidth) -> u8 {
