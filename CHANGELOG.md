@@ -4,6 +4,34 @@ All notable changes to `oxideav-opus` are recorded here.
 
 ## [Unreleased]
 
+## [0.0.16](https://github.com/OxideAV/oxideav-opus/compare/v0.0.15...v0.0.16) - 2026-12-01
+
+### Other
+
+- mode election paragraph follows the new ladders
+- DTX keeps the LP-layer ladder; README / CHANGELOG — level matrix, source-referenced quality tables, rate accuracy, speed, rebuilt black-box matrices
+- four-lag correlation passes, tabulated NLSF grid, leaf-level DFT shortcut — bit-identical output
+- mode / bandwidth ladders from the source-referenced quality matrix; exact hard CBR; VBR that averages to its target; onset bit boost
+- oggopus_tool gen / measure / info — synthetic test signals and objective measures against the source
+- silk encoder: the rate election's trial encodes share one front analysis; table-driven loop-gain check
+- silk encoder: level guard — a rate-starved frame is requantised until its level matches the input; level matrix test
+- reduced-rate counts as measured
+- measured black-box matrix in both directions, concealment and registry contract
+- iterate the background energy rows directly
+- silk encoder: bound the zero-pulse noise floor on tonal input; decoder-exact frame mirror
+- oggopus_tool, the measurement tool of the black-box matrix; shared RFC 6716 section 6.1 quality measure
+- conceal one-byte frames; SILK / Hybrid concealment at the internal rate per the RFC 6716 Appendix A procedure
+- key-frame flags, sample-exact packet timing, float / planar / 32-bit input, decoder output layouts, option namespaces
+- README / manifest / crate docs no longer describe the crate as a scaffold
+- packet-duration changes mid-stream re-frame the running arm
+- O(N log N) CELT MDCT, table-driven PVQ codebook sizes, allocation-free synthesis; throughput bench
+- CELT bandwidth follows the total rate; quality-vs-bitrate table against a black-box encoder
+- tests + fuzz: packet-level feature matrix, unified-encoder round-trip target
+- OpusEncoder::final_range() — §6 final range of every packet written
+- §6 conformance gates — final range on every packet, quality measure at every rate / channel count; SILK mono<->stereo state hand-over
+- clippy 1.100: iterate energy rows and test tables instead of indexing
+- API hygiene: #[non_exhaustive] on growable enums + outcome / option records, constructors, hide encoder-internal modules
+
 ### Added
 
 - `tests/level_matrix.rs` — the decoded level against the **source** for every packet duration (2.5–60 ms) × mode × bandwidth × mono / stereo on a tone, a sweep, band-limited noise and a speech-like signal (704 cells in an optimised build, 528 in an unoptimised one). Stated tolerance: −3 / +2 dB for tones, −4 / +2 dB for noise and speech, no 40 ms block above 1.6× / 1.8× the source around it; two starved corners (10 ms LP packets below 17 kb/s and LP below 4.5 kb/s per channel: −4.5 dB; 2.5 ms MDCT packets under 12 bytes per channel on speech: −8 dB) may fall further below, never above. Replaces `tests/tonal_stability.rs`.
