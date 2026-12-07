@@ -508,7 +508,7 @@ fn unquant_coarse_energy(
                 -1
             };
             let q = f64::from(qi);
-            let old = row[i].max(-9.0);
+            let old = row[i].max(crate::celt_coarse_energy::PREV_ENERGY_FLOOR);
             row[i] = coef * old + *prev_c + q;
             *prev_c += q - beta * q;
         }
@@ -672,6 +672,35 @@ mod tests {
             assert!(out2.x[..edge17].iter().all(|&v| v == 0.0));
             assert!(out2.band_gain[0][..17].iter().all(|&g| g == 0.0));
         }
+    }
+
+    /// RFC 8251 §8: the log-domain band energy is capped at 32 before
+    /// the conversion to a linear gain, so a runaway energy history
+    /// yields a finite gain of exactly 2^32 instead of overflowing.
+    #[test]
+    fn band_gain_is_capped_at_two_to_the_32() {
+        let mut capped = 0usize;
+        for seed in 0..16u32 {
+            let buf: Vec<u8> = (0..120u32)
+                .map(|i| (i.wrapping_mul(97 + 2 * seed) + 11 * seed + 5) as u8)
+                .collect();
+            let mut rd = RangeDecoder::new(&buf);
+            let mut st = CeltEnergyState::new();
+            for row in st.old_band_e.iter_mut() {
+                row.fill(400.0);
+            }
+            let out = decode_celt_frame(&mut rd, buf.len(), 0, 21, 3, 1, &mut st);
+            if out.silence {
+                continue;
+            }
+            for (i, &g) in out.band_gain[0].iter().enumerate().take(21) {
+                assert!(g.is_finite() && g <= 2f64.powi(32), "band {i}: {g}");
+                if g == 2f64.powi(32) {
+                    capped += 1;
+                }
+            }
+        }
+        assert!(capped > 0, "no frame reached the cap");
     }
 
     #[test]

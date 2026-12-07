@@ -69,22 +69,24 @@
 //! the mean-removed history it threads forward and the
 //! mean-added reported energy for the synthesis backend.
 //!
-//! ## Residual docs gap: the internal clamp
+//! ## The internal clamp
 //!
 //! RFC 6716 §4.3.2.1 (p. 108) states the prediction "is clamped
 //! internally so that fixed-point implementations with limited dynamic
 //! range always remain in the same state as floating point
-//! implementations", but the RFC body does **not** give the numeric
-//! clamp bounds, and they are not present in the staged clean-room
-//! `docs/` material either. This module therefore implements
-//! the spec-derived recurrence exactly (the z-transform is fully
-//! normative) and leaves the clamp as an explicit, documented seam: it
-//! does **not** invent a clamp constant. The recurrence is bit-stable
-//! for all in-range streams; the clamp only ever engages on pathological
-//! dynamic range, which a well-formed bitstream does not exercise. When
-//! the clamp bounds are added to the clean-room `docs/` material they
-//! drop into `CoarseEnergyState::clamp_history` (currently the
-//! identity).
+//! implementations". The prose gives no bounds; the normative
+//! Appendix A listing (`unquant_coarse_energy()`) does: before the
+//! time predictor reads it, the previous frame's mean-removed energy is
+//! floored at `-9.0` (log2 units). A second floor (`-28.0`, on the new
+//! value) exists only in the listing's fixed-point build and is not
+//! part of the floating-point decoder, so it is not applied here.
+//! [`CoarseEnergyState::decode_frame`] applies the `-9.0` floor.
+//!
+//! This module is the standalone recurrence. The decoder's own CELT
+//! path ([`crate::celt_frame_decode`]) runs the same recurrence, with
+//! the same floor, inside its frame decode, where it also handles the
+//! §4.3.2.1 budget fallbacks (the cheaper codes used once fewer than
+//! 15 bits remain).
 //!
 //! Provenance: the §4.3.2.1 narrative and the z-transform are transcribed
 //! from `docs/audio/opus/rfc6716-opus.txt` pp. 108-109 and the clean-room
@@ -118,6 +120,11 @@ pub const E_MEANS_Q4: [i8; 25] = [
 /// One Q4 unit of [`E_MEANS_Q4`] expressed in the base-2 log domain
 /// (`1/16`).
 pub const E_MEANS_Q4_SCALE: f64 = 1.0 / 16.0;
+
+/// Floor applied to the previous frame's mean-removed band energy
+/// before the §4.3.2.1 time predictor reads it (log2 units; the
+/// Appendix A listing's `-9.0` in `unquant_coarse_energy()`).
+pub(crate) const PREV_ENERGY_FLOOR: f64 = -9.0;
 
 /// The §4.3.2.1 base-2-log-domain mean baseline `eMeans[b]` for band
 /// `b`, i.e. `E_MEANS_Q4[b] / 16`. Returns `None` for `b >=
@@ -213,21 +220,13 @@ impl CoarseEnergyState {
         &self.history
     }
 
-    /// Apply the §4.3.2.1 internal prediction clamp to a freshly
-    /// reconstructed mean-removed band energy.
-    ///
-    /// RFC 6716 §4.3.2.1 (p. 108) says the prediction is "clamped
-    /// internally" but does not give the bounds in the normative body;
-    /// they live only in reference *code* and are not yet in the
-    /// clean-room `docs/` material (see the module docs). Until that
-    /// gap is filled this is the identity, which is exact for every
-    /// in-range bitstream (the clamp only engages on pathological
-    /// dynamic range). The seam is centralised here so the constant
-    /// drops into one place when the docs land.
+    /// The §4.3.2.1 internal clamp, as given by the Appendix A
+    /// listing: the previous frame's mean-removed energy is floored at
+    /// [`PREV_ENERGY_FLOOR`] before the time predictor reads it.
     #[inline]
     #[must_use]
     fn clamp_history(value: f64) -> f64 {
-        value
+        value.max(PREV_ENERGY_FLOOR)
     }
 
     /// Decode and reconstruct one CELT frame's coarse energy from the
@@ -292,8 +291,8 @@ impl CoarseEnergyState {
 
             // D[b] = pred_freq[b] + R[b]; E[b][l] = alpha*E[b][l-1] + D[b].
             let d = pred_freq + r;
-            let prev = self.history[band];
-            let recon = Self::clamp_history(alpha * prev + d);
+            let prev = Self::clamp_history(self.history[band]);
+            let recon = alpha * prev + d;
 
             // Reported energy adds back the §4.3 mean baseline.
             let mean = f64::from(E_MEANS_Q4[band]) * E_MEANS_Q4_SCALE;
@@ -429,6 +428,26 @@ mod tests {
                 alpha * hist
             );
         }
+    }
+
+    /// The §4.3.2.1 internal clamp: a previous-frame energy below
+    /// `-9.0` predicts as if it were `-9.0` (the Appendix A floor), so
+    /// histories of `-9.0` and `-30.0` reconstruct identically while
+    /// `-8.0` does not.
+    #[test]
+    fn inter_prediction_floors_history_at_minus_nine() {
+        let buf = [0x12, 0x9f, 0x44, 0xc8, 0x6b, 0x31, 0xaa, 0x05];
+        let run = |h: f64| {
+            let mut st = CoarseEnergyState::new();
+            st.history = [h; CELT_NUM_BANDS];
+            let mut rd = RangeDecoder::new(&buf);
+            st.decode_frame(&mut rd, CeltFrameSize::Ms10, false, 0, CELT_NUM_BANDS)
+                .unwrap()
+                .reported_log2
+        };
+        let at_floor = run(PREV_ENERGY_FLOOR);
+        assert_eq!(run(-30.0), at_floor);
+        assert_ne!(run(-8.0), at_floor);
     }
 
     /// A Hybrid coded range (17..21) decodes only the four high bands and
