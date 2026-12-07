@@ -73,6 +73,12 @@ impl<'a> StreamPacket<'a> {
 /// Returns [`Error::MalformedPacket`] if `stream_count` is zero, if a
 /// self-delimited sub-packet is malformed, or if the self-delimited
 /// prefixes overrun the buffer leaving nothing for the final stream.
+///
+/// This is the framing split only: it does not check the §3
+/// equal-duration rule (nor parse the final stream). The decoder
+/// ([`MultistreamDecoder::decode_packet`]) applies that rule on top —
+/// equal total duration, the same one [`assemble_multistream_packet`]
+/// enforces.
 pub fn split_multistream_packet(
     packet: &[u8],
     stream_count: u8,
@@ -122,10 +128,13 @@ pub fn split_multistream_packet(
 /// Appendix-B self-delimiting framing
 /// ([`crate::packet_compose::compose_self_delimited`]) and packed one
 /// after another; the final packet is appended verbatim with its
-/// regular framing. Each input must parse as a complete Opus packet;
-/// §3's equal-duration constraint ("the duration and TOC sequence …
-/// MUST be exactly the same") is enforced across the inputs (same TOC
-/// `config` and frame count).
+/// regular framing. Each input must parse as a complete Opus packet,
+/// and every input must have the same total duration (frame duration
+/// × frame count): RFC 7845 §3, "All of the Opus packets in a single
+/// Ogg packet MUST be constrained to have the same duration". Their
+/// modes, bandwidths, frame sizes and frame counts may differ (e.g. one
+/// 20 ms CELT frame beside two 10 ms SILK frames) — the same rule
+/// [`MultistreamDecoder::decode_packet`] applies when decoding.
 ///
 /// A code-3 prefix packet is re-framed with its parsed padding
 /// preserved and CBR/VBR chosen from its frame lengths (uniform →
@@ -134,8 +143,8 @@ pub fn split_multistream_packet(
 /// code-3 header is not guaranteed for a VBR packet whose lengths
 /// happen to be uniform, but the parsed content always is identical.
 ///
-/// Returns [`Error::MalformedPacket`] on an empty stream list, any
-/// unparsable input, or a duration/config mismatch.
+/// Returns [`Error::MalformedPacket`] on an empty stream list or a
+/// duration mismatch, and the parse error of any unparsable input.
 pub fn assemble_multistream_packet(packets: &[&[u8]]) -> Result<Vec<u8>, Error> {
     use crate::frames::OpusPacket;
     use crate::packet_compose::compose_self_delimited;
@@ -144,22 +153,14 @@ pub fn assemble_multistream_packet(packets: &[&[u8]]) -> Result<Vec<u8>, Error> 
     if n == 0 {
         return Err(Error::MalformedPacket);
     }
-    // §3: every stream's packet must carry the same duration — pinned
-    // here as "same TOC config and same frame count" (the §3.2 layer
-    // determines the count; the config fixes the per-frame duration).
-    let mut shape: Option<(u8, usize)> = None;
+    // §3: every stream's packet must carry the same total duration.
+    let mut duration_tenths_ms: Option<u32> = None;
     let mut out = Vec::new();
     for (idx, &packet) in packets.iter().enumerate() {
         let parsed = OpusPacket::parse(packet)?;
-        let config = packet[0] >> 3;
-        let count = parsed.frame_count();
-        match shape {
-            None => shape = Some((config, count)),
-            Some(s) => {
-                if s != (config, count) {
-                    return Err(Error::MalformedPacket);
-                }
-            }
+        let d = packet_duration_tenths_ms(&parsed);
+        if *duration_tenths_ms.get_or_insert(d) != d {
+            return Err(Error::MalformedPacket);
         }
         if idx + 1 < n {
             // Prefix stream: re-frame self-delimited. CBR/VBR and
@@ -745,8 +746,70 @@ mod tests {
         assert_eq!(s2.frames(), &[fa, fa]);
     }
 
-    /// assemble rejects an empty stream list, a §3 duration/config
-    /// mismatch, a frame-count mismatch, and unparsable input.
+    /// RFC 7845 §3 only requires equal duration: streams with
+    /// different modes, frame sizes and frame counts assemble as long
+    /// as their totals match, and split back into the same packets.
+    #[test]
+    fn assemble_accepts_equal_duration_different_shapes() {
+        use crate::frames::OpusPacket;
+        use crate::framing_self_delim::parse_self_delimited;
+        use crate::packet_compose::compose_packet;
+        use crate::toc::{Bandwidth, FrameCountCode, Mode};
+
+        // 2 × 10 ms SILK NB (code 1) — 20 ms.
+        let silk_2x10 = OpusTocByte::compose_byte(
+            Mode::SilkOnly,
+            Bandwidth::Nb,
+            100,
+            false,
+            FrameCountCode::TwoEqual,
+        )
+        .unwrap();
+        // 1 × 20 ms CELT FB stereo (code 0) — 20 ms.
+        let celt_20 = OpusTocByte::compose_byte(
+            Mode::CeltOnly,
+            Bandwidth::Fb,
+            200,
+            true,
+            FrameCountCode::One,
+        )
+        .unwrap();
+        // 4 × 5 ms CELT NB (code 3) — 20 ms.
+        let celt_4x5 = OpusTocByte::compose_byte(
+            Mode::CeltOnly,
+            Bandwidth::Nb,
+            50,
+            false,
+            FrameCountCode::Arbitrary,
+        )
+        .unwrap();
+        let f: &[u8] = &[9, 8, 7];
+        let p0 = compose_packet(silk_2x10, &[f, f]).unwrap();
+        let p1 = compose_packet(celt_20, &[f]).unwrap();
+        let p2 =
+            crate::packet_compose::compose_packet_code3(celt_4x5, &[f, f, f, f], false, 0).unwrap();
+
+        for order in [[&p0, &p1, &p2], [&p2, &p0, &p1], [&p1, &p2, &p0]] {
+            let refs: Vec<&[u8]> = order.iter().map(|p| p.as_slice()).collect();
+            let assembled = assemble_multistream_packet(&refs).unwrap();
+            let streams = split_multistream_packet(&assembled, 3).unwrap();
+            for (k, stream) in streams.iter().enumerate() {
+                let original = OpusPacket::parse(refs[k]).unwrap();
+                let got = if stream.self_delimited {
+                    parse_self_delimited(stream.bytes).unwrap().packet
+                } else {
+                    OpusPacket::parse(stream.bytes).unwrap()
+                };
+                assert_eq!(got.toc, original.toc);
+                assert_eq!(got.frames(), original.frames());
+                assert_eq!(packet_duration_tenths_ms(&got), 200);
+            }
+        }
+    }
+
+    /// assemble rejects an empty stream list, a §3 duration mismatch
+    /// (different frame size, or different frame count), and
+    /// unparsable input.
     #[test]
     fn assemble_rejects_mismatch_and_garbage() {
         use crate::packet_compose::compose_packet;
@@ -780,7 +843,8 @@ mod tests {
             assemble_multistream_packet(&[&a, &b]),
             Err(Error::MalformedPacket)
         );
-        // Frame-count mismatch at equal config: code 0 vs code 1.
+        // Frame-count mismatch at equal config: one 20 ms frame vs
+        // two 20 ms frames (40 ms) differs in duration.
         let toc_c1 = OpusTocByte::compose_byte(
             Mode::SilkOnly,
             Bandwidth::Nb,
