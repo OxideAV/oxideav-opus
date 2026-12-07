@@ -14,3 +14,18 @@ jobs:
   ci:
     uses: OxideAV/.github/.github/workflows/crate-ci.yml@master
     secrets: inherit
+
+  # Semver guard: compares the public API against the latest crates.io
+  # release. Skipped while the crate is unpublished.
+  semver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Probe crates.io
+        id: probe
+        run: |
+          name=$(sed -n 's/^name *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+          code=$(curl -s -o /dev/null -w '%{http_code}' -A 'semver-check (github actions)' "https://crates.io/api/v1/crates/$name")
+          echo "published=$([ "$code" = 200 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - uses: obi1kenobi/cargo-semver-checks-action@v2
+        if: steps.probe.outputs.published == 'true'
