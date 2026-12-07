@@ -35,21 +35,20 @@
 //! the final stable Q12 LPC coefficients ready for the §4.2.7.9 synthesis
 //! filters, alongside the LTP parameters and the Q23 excitation.
 //!
-//! ## Scope of this round
+//! ## Scope
 //!
 //! This module produces a fully decoded *parameter set + excitation* for
 //! one regular SILK frame: every symbol of the frame's bitstream is
-//! consumed in Table-5 order, and the LSF → LPC transform is run. The
-//! §4.2.7.9 LTP / LPC synthesis filters (which turn the excitation +
-//! filters into time-domain samples) and the §4.2.9 resample to 48 kHz
-//! are composed in a follow-up; [`SilkFrameDecoded`] is the stable
-//! hand-off point between the bitstream-consuming front half and the
-//! signal-reconstructing back half.
+//! consumed in Table-5 order, and the LSF → LPC transform is run.
+//! [`SilkFrameDecoded`] is the hand-off point to the
+//! signal-reconstructing back half: the §4.2.7.9 LTP / LPC synthesis
+//! ([`crate::silk_synthesis`] / [`crate::silk_decode_core`]), the
+//! §4.2.8 stereo unmixing ([`crate::silk_stereo`]) and the §4.2.9
+//! resampler ([`crate::silk_resampler`]), which the decoder composes.
 //!
-//! The current entry decodes a **mono** regular SILK frame (no stereo
-//! prediction weights / mid-only flag). The stereo mid/side interleave
-//! (§4.2.6) reuses the same per-frame decode with the §4.2.7.1 / §4.2.7.2
-//! symbols enabled and is wired once the stereo unmixing back half lands.
+//! The same entry decodes mono frames and both channels of a stereo
+//! frame: for the mid channel, [`SilkFrameConfig::stereo`] enables the
+//! §4.2.7.1 prediction weights and the §4.2.7.2 mid-only flag.
 
 use crate::Error;
 use crate::range_decoder::RangeDecoder;

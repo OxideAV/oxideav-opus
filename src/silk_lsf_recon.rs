@@ -29,7 +29,8 @@
 //!     ```
 //!
 //! The §4.2.7.5.4 stabilization and §4.2.7.5.5 interpolation steps that
-//! run after this reconstruction are deferred to a later round.
+//! run after this reconstruction live in [`crate::silk_lsf_stabilize`]
+//! and [`crate::silk_lsf_interp`].
 
 use crate::Error;
 use crate::silk_lsf_stage2::{D_LPC_MAX, D_LPC_NB_MB, D_LPC_WB, LsfStage2};

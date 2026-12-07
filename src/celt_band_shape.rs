@@ -25,21 +25,16 @@
 //!
 //! ## What this module does NOT do
 //!
-//! This is the **non-split, single-call** §4.3.4 path. The §4.3.4.4
-//! recursive *split decoding* (codebooks larger than 32 bits split into
-//! two N/2 sub-vectors with an entropy-coded relative gain) is **not**
-//! composed here: its gain-quantization precision is "derived from the
-//! current allocation" and that derivation lives only in the reference
-//! `rate.c` / `bands.c`, absent from the RFC narrative. A band whose
-//! `V(N, K)` exceeds the 32-bit codebook limit therefore cannot be
-//! decoded through this path yet; callers must gate on that.
-//!
-//! Likewise, the per-band `K` itself comes from the §4.3.3 allocation
-//! orchestration (`interp_bits2pulses`), which is not specified in the
-//! RFC narrative — so this orchestrator is exercised here with
-//! caller-supplied `K` values and unit-tested for its composition
-//! semantics, not yet wired into an end-to-end CELT decode against a
-//! real bitstream.
+//! This is a standalone **non-split, single-call** composition of the
+//! three steps for a caller-supplied `K`. It is not on the decoder's
+//! path: the normative band decode — the §4.3.3 allocation that yields
+//! each band's budget, the §4.3.4.4 recursive split (codebooks larger
+//! than 32 bits split into two N/2 halves with an entropy-coded
+//! relative gain), folding, and the stereo coupling — is
+//! [`crate::celt_band_decode::quant_all_bands_decode`], transcribed
+//! from the Appendix A listing. A band whose `V(N, K)` exceeds the
+//! 32-bit codebook limit needs that split and cannot go through this
+//! helper; callers must gate on that.
 //!
 //! ## Block geometry
 //!

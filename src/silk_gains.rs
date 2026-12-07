@@ -25,10 +25,9 @@
 //! `0..=63` for every subframe of the SILK frame. The §4.2.7.4
 //! tail-end conversion
 //! `gain_Q16[k] = silk_log2lin((0x1D1C71*log_gain >> 16) + 2090)` is
-//! part of the gain dequantization path used by the excitation
-//! reconstruction stage and is **not** wired up here; the inner SILK
-//! pipeline only needs the integer `log_gain` index until the LPC /
-//! LTP stages come online in a later round.
+//! [`SubframeGains::dequant_q16`]; the decoder's synthesis
+//! ([`crate::silk_decode_core`]) feeds its output to the §4.2.7.9
+//! LTP / LPC filters.
 
 use crate::Error;
 use crate::range_decoder::RangeDecoder;

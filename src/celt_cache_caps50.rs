@@ -31,8 +31,8 @@
 //! `(LM, stereo, band)` indexing rule and the `init_caps()` convert
 //! rule. The §4.3.3 bit allocation orchestration that consumes
 //! `cap[]` (boost / trim / anti-collapse / skip / dual-stereo
-//! reservations, the Table 57 static allocation search) is gated on
-//! its own follow-up work and runs at the call site of the lookup.
+//! reservations, the Table 57 static allocation search) lives in
+//! [`crate::celt_rate_alloc`] (decode) and its encoder mirror.
 //!
 //! The §4.3.3 narrative is transcribed from RFC 6716,
 //! `docs/audio/opus/rfc6716-opus.txt`, pp. 113–114, plus the §2.2
