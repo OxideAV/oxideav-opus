@@ -256,6 +256,33 @@ impl SilkCoreState {
         self.cng = crate::silk_loss::CngState::new(self.lpc_order);
     }
 
+    /// Move the state to another internal rate (the listing's
+    /// `silk_decoder_set_fs` when the internal rate changes, which a
+    /// SILK bandwidth change implies; RFC 6716 §4.2.9 notes the
+    /// resampler state is not preserved either). The prediction
+    /// memories restart as after a reset, but the loss bookkeeping
+    /// carries on: a gap just before the change still bandwidth-expands
+    /// the first decoded frame's filters and fades it in from the
+    /// concealed energy, and the concealment and comfort-noise states
+    /// re-arm themselves on their next use at the new rate. No-op when
+    /// the bandwidth is unchanged.
+    pub fn set_bandwidth(&mut self, bandwidth: Bandwidth) -> Result<(), Error> {
+        if bandwidth == self.bandwidth {
+            return Ok(());
+        }
+        let (fs_khz, lpc_order) = match bandwidth {
+            Bandwidth::Nb => (8, 10),
+            Bandwidth::Mb => (12, 10),
+            Bandwidth::Wb => (16, 16),
+            _ => return Err(Error::MalformedPacket),
+        };
+        self.bandwidth = bandwidth;
+        self.fs_khz = fs_khz;
+        self.lpc_order = lpc_order;
+        self.reset_prediction_memory();
+        Ok(())
+    }
+
     /// Clear the prediction memories only — the output history, the
     /// Q14 LPC state, the previous pitch lag and signal type — while
     /// **keeping** the previous-subframe gain. This is the reference
@@ -404,7 +431,14 @@ pub fn decode_core_params(
     for (dst, &src) in a_q12[1].iter_mut().zip(second) {
         *dst = src.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
     }
-    match p.a_q12_first {
+    // The first frame after a reset (start, internal-rate change,
+    // side-channel restart) never interpolates, whatever its w_Q2 says
+    // (the listing's `silk_decode_parameters`: "If just reset, e.g.,
+    // because internal Fs changed, do not allow interpolation"). The
+    // state, not the bitstream, decides: after a gap straddling a rate
+    // change the first decoded frame was not the encoder's first.
+    let first_half = p.a_q12_first.filter(|_| !state.first_frame_after_reset);
+    match first_half {
         Some(first) => {
             if first.len() != lpc_order {
                 return Err(Error::MalformedPacket);
@@ -429,7 +463,7 @@ pub fn decode_core_params(
     }
 
     // §4.2.7.5.5: the interpolation split is armed when w_Q2 < 4.
-    let nlsf_interp_flag = p.nlsf_interp_flag;
+    let nlsf_interp_flag = p.nlsf_interp_flag && !state.first_frame_after_reset;
 
     let mut xq = vec![0i16; frame_length];
     let mut s_ltp = [0i16; MAX_FRAME_LENGTH];
@@ -452,20 +486,28 @@ pub fn decode_core_params(
                 *dst = i32::from(src) << 7;
             }
         }
-    } else if state.loss_cnt > 0 && state.prev_signal_type == SignalType::Voiced {
-        // "Avoid abrupt transition from voiced PLC to unvoiced normal
-        // decoding": the normative decoder runs the first half of the
-        // frame through the long-term predictor at the concealment's
-        // lag. With the unvoiced frame's zero state scaling the
-        // prediction itself is zero; what remains is that those
-        // subframes report the concealment lag.
+    }
+    // "Avoid abrupt transition from voiced PLC to unvoiced normal
+    // decoding" (the listing's `silk_decode_core`): the first two
+    // subframes of an unvoiced frame right after a concealed voiced
+    // one run through a single-tap (0.25) long-term predictor at the
+    // concealment's last lag. The unvoiced frame's zero state scaling
+    // silences the re-whitened history, but the predictor's rounding
+    // bias and, in the second subframe, the first subframe's own
+    // residual (when the lag is short enough) still reach the output.
+    let voiced_after_loss =
+        !is_voiced && state.loss_cnt > 0 && state.prev_signal_type == SignalType::Voiced;
+    if voiced_after_loss {
         for l in pitch_l.iter_mut().take(2) {
             *l = state.lag_prev;
         }
     }
+    // The state scaling is zero in an unvoiced frame.
+    let ltp_scaling_q14 = if is_voiced { p.ltp_scaling_q14 } else { 0 };
 
     for k in 0..nb_subfr {
         let a = &a_q12[k >> 1][..lpc_order];
+        let ltp_k = is_voiced || (voiced_after_loss && k < 2);
         let b_q14: [i32; LTP_ORDER] = if is_voiced {
             let taps = taps_q7[k];
             [
@@ -475,6 +517,8 @@ pub fn decode_core_params(
                 i32::from(taps[3]) << 7,
                 i32::from(taps[4]) << 7,
             ]
+        } else if ltp_k {
+            [0, 0, 1 << 12, 0, 0]
         } else {
             [0; LTP_ORDER]
         };
@@ -494,8 +538,12 @@ pub fn decode_core_params(
         };
         state.prev_gain_q16 = gain_q16;
 
-        if is_voiced {
-            lag = pitch_lags[k];
+        if ltp_k {
+            lag = if is_voiced {
+                pitch_lags[k]
+            } else {
+                state.lag_prev
+            };
 
             // §4.2.7.9.1 re-whitening of the output history.
             if k == 0 || (k == 2 && nlsf_interp_flag) {
@@ -526,7 +574,7 @@ pub fn decode_core_params(
                 // unscaled; at k == 0 the LTP scaling reduces
                 // inter-packet dependency.
                 if k == 0 {
-                    inv_gain_q31 = smulwb(inv_gain_q31, i32::from(p.ltp_scaling_q14 as i16)) << 2;
+                    inv_gain_q31 = smulwb(inv_gain_q31, i32::from(ltp_scaling_q14 as i16)) << 2;
                 }
                 for i in 0..(lag as usize + LTP_ORDER / 2) {
                     s_ltp_q15[s_ltp_buf_idx - i - 1] =
@@ -543,7 +591,7 @@ pub fn decode_core_params(
 
         // §4.2.7.9.1 long-term prediction.
         let exc_base = k * subfr_length;
-        if is_voiced {
+        if ltp_k {
             let pred_lag_base = s_ltp_buf_idx - lag as usize + LTP_ORDER / 2;
             for (i, pred_lag_idx) in (pred_lag_base..pred_lag_base + subfr_length).enumerate() {
                 // The +2 bias offsets SMLAWB's truncation toward −∞.
@@ -618,6 +666,7 @@ pub fn decode_core_params(
     state.prev_signal_type = signal_type;
     state.first_frame_after_reset = false;
     state.plc.glue(&mut xq, false);
+    state.cng.follow_rate(state.fs_khz, lpc_order);
     if signal_type == SignalType::Inactive {
         state.cng.track(
             &p.nlsf_q15[..lpc_order],
@@ -663,6 +712,7 @@ pub fn conceal_core(state: &mut SilkCoreState, frame_size: SilkFrameSize) -> Vec
         .copy_within(frame_length..frame_length + mv_len, 0);
     state.out_buf[mv_len..ltp_mem_length].copy_from_slice(&frame);
     state.plc.glue(&mut frame, true);
+    state.cng.follow_rate(state.fs_khz, state.lpc_order);
     state
         .cng
         .add_noise(&mut frame, state.bandwidth, state.lpc_order);

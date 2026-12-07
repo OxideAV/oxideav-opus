@@ -232,3 +232,24 @@ unmixing state. `rfc8251-stereo-switch.expected48.pcm` is the §A
 reference listing decoder's 48 kHz stereo decode with the RFC 8251
 patches applied; without the §3 patch that decoder's output differs
 from it by 30 dB. Drives `tests/conformance_vectors.rs`.
+
+## SILK loss at bandwidth seams
+
+Captures (demo capture format, recorded final ranges, lost packets as
+zero-length entries) cut from longer streams, 16-18 packets each:
+
+| capture | source | lost |
+| --- | --- | --- |
+| `silk-loss-seam-interp.bits` | §A reference encoder, `voip 48000 1 14000 -framesize 20`, NB / MB / WB segments concatenated | first MB packet |
+| `silk-loss-voiced-unvoiced.bits` | same encoder, `voip 48000 1 16000`, NB / WB segments | one voiced NB packet |
+| `silk-loss-gain-clamp.bits` | as `silk-loss-seam-interp` | three MB packets |
+| `silk-loss-to-celt.bits` | a black-box encoder (libopus via ffmpeg, `-application voip`), segments at 8 / 12 / 20 kHz cutoff | first CELT packet after SILK WB |
+| `silk-fec-seam.bits` | §A reference encoder with `-inbandfec`, NB / WB segments | last NB packet |
+
+The loss cases on `switch-silkwb-to-silknb.bits` /
+`switch-silknb-to-silkwb.bits` drop packets in the test itself.
+`silk-*.expected16.pcm` / `silk-loss-to-celt.expected48.pcm` are
+windows (8-10 packets around the gap) of the §A reference listing
+decoder's mono decode, RFC 8251 patches applied; `silk-fec-seam` is
+decoded with that program's `-inbandfec` option (one packet of delay,
+recovery from the next packet). Drives `tests/silk_loss_seams.rs`.

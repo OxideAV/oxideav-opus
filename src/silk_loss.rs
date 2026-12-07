@@ -231,7 +231,8 @@ pub(crate) struct PlcState {
     conc_energy_shift: i32,
     prev_ltp_scale_q14: i16,
     prev_gain_q16: [i32; 2],
-    armed: bool,
+    /// Internal rate (kHz) the state was last reset for (0: never).
+    fs_khz: usize,
     nb_subfr: usize,
     subfr_length: usize,
 }
@@ -249,27 +250,33 @@ impl PlcState {
             conc_energy_shift: 0,
             prev_ltp_scale_q14: 0,
             prev_gain_q16: [1 << 16; 2],
-            armed: false,
+            fs_khz: 0,
             nb_subfr: 2,
             subfr_length: 20,
         }
     }
 
-    /// `silk_PLC_Reset`, run on first use at a sampling rate.
-    fn arm(&mut self, frame_length: usize) {
-        if !self.armed {
+    /// `silk_PLC_Reset`, run by `silk_PLC` on its first call at an
+    /// internal rate — at the start and after every internal-rate
+    /// change, whether that call conceals or updates. Only the pitch
+    /// lag, the two gains and the subframe geometry restart; the
+    /// fade-in bookkeeping of a gap that straddles the change (the
+    /// concealed energy, the "last frame lost" mark) and the noise
+    /// generator carry on.
+    fn arm(&mut self, frame_length: usize, fs_khz: usize) {
+        if self.fs_khz != fs_khz {
             self.pitch_l_q8 = (frame_length as i32) << 7;
             self.prev_gain_q16 = [1 << 16; 2];
             self.subfr_length = 20;
             self.nb_subfr = 2;
-            self.armed = true;
+            self.fs_khz = fs_khz;
         }
     }
 
     /// `silk_PLC_update`: remember the decoded frame's parameters.
     pub(crate) fn update(&mut self, f: &DecodedFrameFacts<'_>, fs_khz: usize) {
         let nb_subfr = f.gains_q16.len();
-        self.arm(nb_subfr * f.subfr_length);
+        self.arm(nb_subfr * f.subfr_length, fs_khz);
         let mut ltp_gain_q14: i32 = 0;
         if f.signal_type == SignalType::Voiced {
             let last_lag = f.pitch_l[nb_subfr - 1];
@@ -331,7 +338,7 @@ impl PlcState {
     ) -> (Vec<i16>, i32) {
         let frame_length = nb_subfr * subfr_length;
         let ltp_mem_length = 20 * fs_khz;
-        self.arm(frame_length);
+        self.arm(frame_length, fs_khz);
 
         let prev_gain_q10 = [self.prev_gain_q16[0] >> 6, self.prev_gain_q16[1] >> 6];
         if first_frame_after_reset {
@@ -507,6 +514,8 @@ pub(crate) struct CngState {
     synth_state: [i32; MAX_LPC_ORDER],
     smth_gain_q16: i32,
     rand_seed: i32,
+    /// Internal rate (kHz) the state was last reset for (0: never).
+    fs_khz: usize,
 }
 
 impl CngState {
@@ -525,6 +534,22 @@ impl CngState {
             synth_state: [0; MAX_LPC_ORDER],
             smth_gain_q16: 0,
             rand_seed: 3_176_576,
+            fs_khz: 0,
+        }
+    }
+
+    /// The rate check at the top of `silk_CNG`, run on every frame
+    /// before tracking or generating: the first frame at a new
+    /// internal rate restarts the smoothed spectrum (evenly spaced for
+    /// the new filter order), the smoothed gain and the noise seed.
+    /// The excitation buffer and the synthesis memory carry on.
+    pub(crate) fn follow_rate(&mut self, fs_khz: usize, lpc_order: usize) {
+        if self.fs_khz != fs_khz {
+            let fresh = Self::new(lpc_order);
+            self.smth_nlsf_q15[..lpc_order].copy_from_slice(&fresh.smth_nlsf_q15[..lpc_order]);
+            self.smth_gain_q16 = 0;
+            self.rand_seed = fresh.rand_seed;
+            self.fs_khz = fs_khz;
         }
     }
 

@@ -618,6 +618,14 @@ pub struct OpusDecoder {
     /// writes its twin here (SILK samples convert exactly; CELT
     /// samples come straight from the synthesis).
     flt: Option<Vec<f32>>,
+    /// The last [`Self::decode_packet_fec`] found no LBRR data in a
+    /// SILK-only / Hybrid carrier of the previous frame's mode: the
+    /// SILK bandwidth of that carrier. The concealment that stands in
+    /// for the recovery (the next [`Self::conceal_loss`]) is then the
+    /// Appendix A decoder's own FEC-without-LBRR path: SILK
+    /// concealment at the carrier's internal rate, with the gain clamp
+    /// kept. Cleared by any decode.
+    fec_plc_bandwidth: Option<crate::toc::Bandwidth>,
 }
 
 impl OpusDecoder {
@@ -978,6 +986,7 @@ impl OpusDecoder {
     /// points: applies the §4.5.2 cross-packet state resets, then runs
     /// the §4.5 multi-frame loop over the already-sliced frames.
     fn decode_parsed_packet(&mut self, parsed: OpusPacket<'_>) -> Result<DecodedAudio, Error> {
+        self.fec_plc_bandwidth = None;
         let routing = OpusFrameRouting::from_toc(parsed.toc);
         let channels = routing.channel_count();
         let out_channels = self.out_ch(channels);
@@ -1101,6 +1110,12 @@ impl OpusDecoder {
         let channels = self.out_ch(self.last_channels.unwrap_or(1));
         let mode = self.prev_mode.unwrap_or(OperatingMode::SilkOnly);
         let chunk = self.conceal_frame(mode, tenths, channels);
+        // A concealed frame carries no §4.5.1 redundant CELT frame: a
+        // mode switch right after the gap takes the full §4.5
+        // transition (fill and CELT reset), whatever the last decoded
+        // frame carried (the listing's `prev_redundancy` follows every
+        // frame, lost ones included).
+        self.last_redundancy = crate::celt_redundancy::RedundancyDecision::NotPresent;
         self.flt_extend(&chunk);
         DecodedAudio {
             pcm: chunk.pcm,
@@ -1707,22 +1722,19 @@ impl OpusDecoder {
 
         // §4.2.7.9 synthesis: turn the decoded SILK frames into
         // internal-rate (8/12/16 kHz) time-domain samples, threading the
-        // cross-Opus-frame §4.2.7.9 histories. The state is (re)created if
-        // absent or if the SILK bandwidth changed (a §4.5.2 reset).
-        let need_fresh = match &self.silk_synth_mono {
-            Some(s) => s.bandwidth() != bandwidth,
-            None => true,
-        };
-        if need_fresh {
-            self.silk_synth_mono = Some(SilkSynthState::new(bandwidth)?);
-            // The carried §4.2.8 delay sample is NOT cleared here: it
-            // is part of the stereo/mono output buffering (the reference
-            // decoder's two-sample `sMid` history), which only a §4.5.2
-            // SILK reset zeroes — a bandwidth change re-creates the
-            // synthesis and resampler states but emits the previous
-            // frame's final sample first, exactly as at any other frame
-            // boundary.
+        // cross-Opus-frame §4.2.7.9 histories. The state is created if
+        // absent; a SILK bandwidth change moves it to the new internal
+        // rate (prediction memories restart, loss bookkeeping carries).
+        match self.silk_synth_mono.as_mut() {
+            Some(s) => s.set_bandwidth(bandwidth)?,
+            None => self.silk_synth_mono = Some(SilkSynthState::new(bandwidth)?),
         }
+        // The carried §4.2.8 delay sample is NOT cleared on a bandwidth
+        // change: it is part of the stereo/mono output buffering (the
+        // reference decoder's two-sample `sMid` history), which only a
+        // §4.5.2 SILK reset zeroes — a bandwidth change restarts the
+        // synthesis and resampler states but emits the previous frame's
+        // final sample first, exactly as at any other frame boundary.
         let state = self
             .silk_synth_mono
             .as_mut()
@@ -1984,16 +1996,19 @@ impl OpusDecoder {
         self.silk_carry_side = side_state.to_carry(bandwidth);
 
         // §4.2.7.9 synthesis for both channels, threading the cross-Opus-
-        // frame histories. (Re)create the state on a bandwidth change.
-        let need_fresh = match &self.silk_synth_stereo {
-            Some((m, _)) => m.bandwidth() != bandwidth,
-            None => true,
-        };
-        if need_fresh {
-            self.silk_synth_stereo = Some((
-                SilkSynthState::new(bandwidth)?,
-                SilkSynthState::new(bandwidth)?,
-            ));
+        // frame histories. Create the state if absent; follow a
+        // bandwidth change on both channels.
+        match self.silk_synth_stereo.as_mut() {
+            Some((m, sd)) => {
+                m.set_bandwidth(bandwidth)?;
+                sd.set_bandwidth(bandwidth)?;
+            }
+            None => {
+                self.silk_synth_stereo = Some((
+                    SilkSynthState::new(bandwidth)?,
+                    SilkSynthState::new(bandwidth)?,
+                ));
+            }
         }
         let (mid_synth, side_synth) = self
             .silk_synth_stereo
@@ -2093,6 +2108,28 @@ impl OpusDecoder {
         if self.output_channels.is_none() && internal != channels {
             return false;
         }
+        // Standing in for a FEC recovery whose carrier had no LBRR
+        // data: the Appendix A decoder has already moved to the
+        // carrier's internal rate (and so conceals there, from the
+        // states the rate change leaves), and its LBRR path keeps the
+        // gain clamp a plain loss releases.
+        let fec_plc = self.fec_plc_bandwidth.take();
+        if let Some(bw) = fec_plc {
+            let moved = match (
+                internal,
+                self.silk_synth_mono.as_mut(),
+                self.silk_synth_stereo.as_mut(),
+            ) {
+                (1, Some(m), _) => m.set_bandwidth(bw).is_ok(),
+                (2, _, Some((m, sd))) => {
+                    m.set_bandwidth(bw).is_ok() && sd.set_bandwidth(bw).is_ok()
+                }
+                _ => true,
+            };
+            if !moved {
+                return false;
+            }
+        }
         if internal == 2 {
             let mid_only = self.silk_prev_mid_only;
             let mid_only_out = self.silk_mid_only_output();
@@ -2123,6 +2160,13 @@ impl OpusDecoder {
                 right.extend_from_slice(&stereo.right);
             }
             self.emit_silk_stereo(&left, &right, bandwidth, out);
+            if fec_plc.is_none() {
+                self.silk_carry_mid.release_gain_clamp();
+                self.silk_carry_side.release_gain_clamp();
+            } else {
+                // The LBRR path records the (never set) mid-only flag.
+                self.silk_prev_mid_only = false;
+            }
         } else {
             let Some(state) = self.silk_synth_mono.as_mut() else {
                 return false;
@@ -2140,6 +2184,9 @@ impl OpusDecoder {
                 self.silk_mono_prev2 = internal[internal.len() - 1];
             }
             self.emit_silk_mono(&internal, bandwidth, count, out);
+            if fec_plc.is_none() {
+                self.silk_carry_mono.release_gain_clamp();
+            }
         }
         true
     }
@@ -2596,6 +2643,7 @@ impl OpusDecoder {
     /// [`Error::MalformedPacket`] for a §3.2 framing violation in the
     /// carrier packet.
     pub fn decode_packet_fec(&mut self, packet: &[u8]) -> Result<FecRecovered, Error> {
+        self.fec_plc_bandwidth = None;
         let parsed = OpusPacket::parse(packet)?;
         let routing = OpusFrameRouting::from_toc(parsed.toc);
         let stream_channels = routing.channel_count();
@@ -2687,6 +2735,16 @@ impl OpusDecoder {
                 Err(_) => FecDecodeStatus::DecodeError,
             }
         };
+
+        // No LBRR in a carrier of the previous frame's mode and channel
+        // count: the fallback concealment follows the carrier's
+        // internal rate (see `fec_plc_bandwidth`).
+        if status == FecDecodeStatus::NoLbrr
+            && self.prev_mode == Some(routing.operating_mode)
+            && self.silk_internal_channels == Some(stream_channels)
+        {
+            self.fec_plc_bandwidth = routing.silk_bandwidth.map(|b| b.to_bandwidth());
+        }
 
         // A real recovery is stream audio: record it as §4.4
         // concealment history (and clear the consecutive-loss counter)
@@ -2807,8 +2865,11 @@ impl OpusDecoder {
         // re-encode predicts (LTP / LPC) from that same past. A fresh
         // state stands in when none of this bandwidth is carried.
         let mut state = match self.silk_synth_mono.take() {
-            Some(s) if s.bandwidth() == bandwidth => s,
-            _ => SilkSynthState::new(bandwidth)?,
+            Some(mut s) => {
+                s.set_bandwidth(bandwidth)?;
+                s
+            }
+            None => SilkSynthState::new(bandwidth)?,
         };
         let mut internal: Vec<i16> = Vec::new();
         for decoded in &lbrr_frames {
@@ -2959,8 +3020,12 @@ impl OpusDecoder {
         // histories (as in the mono path); fresh when none of this
         // bandwidth is carried.
         let (mut mid_synth, mut side_synth) = match self.silk_synth_stereo.take() {
-            Some((m, sd)) if m.bandwidth() == bandwidth => (m, sd),
-            _ => (
+            Some((mut m, mut sd)) => {
+                m.set_bandwidth(bandwidth)?;
+                sd.set_bandwidth(bandwidth)?;
+                (m, sd)
+            }
+            None => (
                 SilkSynthState::new(bandwidth)?,
                 SilkSynthState::new(bandwidth)?,
             ),
@@ -3674,6 +3739,20 @@ pub(crate) struct SilkChannelCarry {
     nlsf: Option<[i16; crate::silk_lsf_stage2::D_LPC_MAX]>,
     nlsf_len: usize,
     bandwidth: Option<crate::toc::Bandwidth>,
+}
+
+impl SilkChannelCarry {
+    /// After a lost frame the next independently coded gain is not
+    /// clamped against the last decoded one (the listing's
+    /// `silk_Decode` on the loss path: "remove the gain clamping to
+    /// prevent having the energy 'bounce back' if we lose packets when
+    /// the energy is going down" — its base drops to index 10, below
+    /// which no first gain index can fall by more than 16).
+    fn release_gain_clamp(&mut self) {
+        if let Some(g) = self.gain.as_mut() {
+            *g = 10;
+        }
+    }
 }
 
 /// Per-channel inter-frame decode state threaded across the SILK frames

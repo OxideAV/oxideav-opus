@@ -86,6 +86,14 @@ impl SilkSynthState {
         self.core.reset();
     }
 
+    /// Follow a SILK bandwidth (internal-rate) change: the prediction
+    /// memories restart, the loss bookkeeping carries on (see
+    /// [`crate::silk_decode_core::SilkCoreState::set_bandwidth`]).
+    /// No-op when the bandwidth is unchanged; rejects SWB / FB.
+    pub fn set_bandwidth(&mut self, bandwidth: Bandwidth) -> Result<(), Error> {
+        self.core.set_bandwidth(bandwidth)
+    }
+
     /// Clear the prediction memories but keep the previous-subframe
     /// gain — the reference decoder's side-channel reset after a
     /// mid-only interval run (see
