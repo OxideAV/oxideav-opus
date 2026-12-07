@@ -558,6 +558,9 @@ pub struct OpusDecoder {
     /// Carried state of the output soft clipper
     /// ([`crate::soft_clip::SoftClip`]).
     soft_clip: crate::soft_clip::SoftClip,
+    /// RFC 8251 §10: skip the CELT intensity-stereo 180° phase shift
+    /// (see [`Self::set_phase_inversion_disabled`]).
+    phase_inversion_disabled: bool,
     /// §4.5 Hybrid → SILK-only seam: the first SILK-only frame after a
     /// Hybrid frame must add "the final contents of the CELT overlap
     /// buffer" (the Figure 18 `c`, extracted by decoding a 2.5 ms
@@ -673,6 +676,7 @@ impl OpusDecoder {
         *self = Self {
             output_rate_hz: self.output_rate_hz,
             hard_clip: self.hard_clip,
+            phase_inversion_disabled: self.phase_inversion_disabled,
             plc: crate::plc::PlcState::with_rate(self.output_rate_hz()),
             ..Self::default()
         };
@@ -695,6 +699,24 @@ impl OpusDecoder {
     /// Whether the output soft clipper is on (see [`Self::set_soft_clip`]).
     pub fn soft_clip(&self) -> bool {
         !self.hard_clip
+    }
+
+    /// Stop (or resume) applying the CELT intensity-stereo 180° phase
+    /// shift (RFC 8251 §10, a decoder MAY). Opus may code the two
+    /// channels of an intensity-stereo band out of phase; that sounds
+    /// wider in stereo but cancels the band when the output is mixed
+    /// down to mono. With inversion disabled the flags are still
+    /// decoded but both channels come out in phase — the RFC 8251 §11
+    /// `m` test-vector variant. Off (inversion applied) by default;
+    /// the setting survives [`Self::reset`].
+    pub fn set_phase_inversion_disabled(&mut self, disabled: bool) {
+        self.phase_inversion_disabled = disabled;
+    }
+
+    /// Whether the CELT intensity-stereo phase inversion is disabled
+    /// (see [`Self::set_phase_inversion_disabled`]).
+    pub fn phase_inversion_disabled(&self) -> bool {
+        self.phase_inversion_disabled
     }
 
     /// Convert unsaturated interleaved samples to the 16-bit output,
@@ -824,6 +846,9 @@ impl OpusDecoder {
                 // decoder reset, zeros are used instead").
                 self.silk_mono_delay = 0;
                 self.silk_mono_prev2 = 0;
+                // RFC 8251 §3: the decode-only-middle flag goes with
+                // the stereo state ("not strictly needed").
+                self.silk_prev_mid_only = false;
                 if let Some(up) = self.silk_resamp_mono.as_mut() {
                     up.reset();
                 }
@@ -2108,7 +2133,7 @@ impl OpusDecoder {
 
         // §4.3 entropy half.
         let mut rd = crate::range_decoder::RangeDecoder::new(frame);
-        let out = crate::celt_frame_decode::decode_celt_frame(
+        let out = crate::celt_frame_decode::decode_celt_frame_with(
             &mut rd,
             frame.len(),
             0,
@@ -2116,6 +2141,7 @@ impl OpusDecoder {
             lm,
             channels,
             energy,
+            self.phase_inversion_disabled,
         );
         if !rd.has_error() {
             let rise = 0.001 * f64::from(1u32 << lm);
@@ -2586,10 +2612,7 @@ impl OpusDecoder {
                 SilkSynthState::new(bandwidth)?,
             ),
         };
-        let mut unmix = self
-            .silk_stereo_unmix
-            .take()
-            .unwrap_or_default();
+        let mut unmix = self.silk_stereo_unmix.take().unwrap_or_default();
         let fs_khz = match bandwidth {
             crate::toc::Bandwidth::Nb => 8usize,
             crate::toc::Bandwidth::Mb => 12,
@@ -2799,7 +2822,7 @@ impl OpusDecoder {
             }
         }
         let energy = self.celt_energy.get_or_insert_with(Default::default);
-        let out = crate::celt_frame_decode::decode_celt_frame(
+        let out = crate::celt_frame_decode::decode_celt_frame_with(
             &mut rd,
             celt_bytes,
             crate::celt_band_layout::HYBRID_FIRST_CODED_BAND,
@@ -2807,6 +2830,7 @@ impl OpusDecoder {
             lm,
             channels,
             energy,
+            self.phase_inversion_disabled,
         );
         if !rd.has_error() {
             let rise = 0.001 * f64::from(1u32 << lm);
@@ -2972,7 +2996,7 @@ impl OpusDecoder {
 
         let energy = self.celt_energy.as_mut().expect("built above");
         let mut rd = crate::range_decoder::RangeDecoder::new(red);
-        let out = crate::celt_frame_decode::decode_celt_frame(
+        let out = crate::celt_frame_decode::decode_celt_frame_with(
             &mut rd,
             red.len(),
             0,
@@ -2980,6 +3004,7 @@ impl OpusDecoder {
             lm,
             channels,
             energy,
+            self.phase_inversion_disabled,
         );
         if !rd.has_error() {
             let rise = 0.001 * f64::from(1u32 << lm);

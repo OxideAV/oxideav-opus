@@ -273,6 +273,15 @@ impl MultistreamDecoder {
         }
     }
 
+    /// Disable (or re-enable) the CELT intensity-stereo phase inversion
+    /// in every stream's decoder (RFC 8251 §10); see
+    /// [`crate::OpusDecoder::set_phase_inversion_disabled`].
+    pub fn set_phase_inversion_disabled(&mut self, disabled: bool) {
+        for dec in &mut self.decoders {
+            dec.set_phase_inversion_disabled(disabled);
+        }
+    }
+
     /// Number of output channels `C`.
     pub fn output_channels(&self) -> u8 {
         self.mapping.output_channels()

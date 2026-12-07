@@ -363,6 +363,9 @@ struct BandCtx<'a, 'b> {
     intensity: usize,
     spread: u8,
     seed: u32,
+    /// RFC 8251 §10: decode but do not apply the intensity-stereo
+    /// 180° phase inversion.
+    disable_inv: bool,
 }
 
 /// Decoded output of [`quant_all_bands_decode`].
@@ -400,6 +403,48 @@ pub fn quant_all_bands_decode(
     pulses: &[i32; CELT_NUM_BANDS],
     short_blocks: bool,
     spread: u8,
+    dual_stereo: bool,
+    intensity: usize,
+    tf_res: &[i32; CELT_NUM_BANDS],
+    total_bits_q3: i32,
+    balance: i32,
+    lm: i32,
+    coded_bands: usize,
+    channels: usize,
+    seed: u32,
+) -> BandDecodeResult {
+    quant_all_bands_decode_with(
+        rd,
+        start,
+        end,
+        pulses,
+        short_blocks,
+        spread,
+        dual_stereo,
+        intensity,
+        tf_res,
+        total_bits_q3,
+        balance,
+        lm,
+        coded_bands,
+        channels,
+        seed,
+        false,
+    )
+}
+
+/// [`quant_all_bands_decode`] with the RFC 8251 §10 option: when
+/// `disable_inv` is set the intensity-stereo inversion flags are still
+/// decoded (the bitstream is unchanged) but the 180° phase shift is
+/// not applied.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn quant_all_bands_decode_with(
+    rd: &mut RangeDecoder<'_>,
+    start: usize,
+    end: usize,
+    pulses: &[i32; CELT_NUM_BANDS],
+    short_blocks: bool,
+    spread: u8,
     mut dual_stereo: bool,
     intensity: usize,
     tf_res: &[i32; CELT_NUM_BANDS],
@@ -409,6 +454,7 @@ pub fn quant_all_bands_decode(
     coded_bands: usize,
     channels: usize,
     seed: u32,
+    disable_inv: bool,
 ) -> BandDecodeResult {
     let m = 1usize << lm;
     let b_blocks: usize = if short_blocks { m } else { 1 };
@@ -424,6 +470,7 @@ pub fn quant_all_bands_decode(
         intensity,
         spread,
         seed,
+        disable_inv,
     };
 
     let mut lowband_offset = 0usize;
@@ -1045,7 +1092,7 @@ fn quant_band(
             if n != 2 {
                 stereo_merge(x, y_ref, mid);
             }
-            if inv {
+            if inv && !ctx.disable_inv {
                 for v in y_ref.iter_mut() {
                     *v = -*v;
                 }

@@ -45,7 +45,7 @@
 //! RFC 8251 §8 energy cap from `rfc8251-opus-update.txt`. No external
 //! library source was consulted.
 
-use crate::celt_band_decode::{anti_collapse, quant_all_bands_decode};
+use crate::celt_band_decode::{anti_collapse, quant_all_bands_decode_with};
 use crate::celt_band_layout::CELT_NUM_BANDS;
 use crate::celt_cache_caps50::{CacheCapsStereo, cap_for_band_bits};
 use crate::celt_coarse_energy::e_mean;
@@ -192,6 +192,23 @@ pub fn decode_celt_frame(
     lm: i32,
     channels: usize,
     state: &mut CeltEnergyState,
+) -> CeltFrameOutput {
+    decode_celt_frame_with(rd, frame_bytes, start, end, lm, channels, state, false)
+}
+
+/// [`decode_celt_frame`] with the RFC 8251 §10 option: `disable_inv`
+/// decodes the intensity-stereo inversion flags without applying the
+/// 180° phase shift.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_celt_frame_with(
+    rd: &mut RangeDecoder<'_>,
+    frame_bytes: usize,
+    start: usize,
+    end: usize,
+    lm: i32,
+    channels: usize,
+    state: &mut CeltEnergyState,
+    disable_inv: bool,
 ) -> CeltFrameOutput {
     let c = channels;
     let m = 1usize << lm;
@@ -379,7 +396,7 @@ pub fn decode_celt_frame(
     }
 
     // §4.3.4 band shapes.
-    let band_result = quant_all_bands_decode(
+    let band_result = quant_all_bands_decode_with(
         rd,
         start,
         end,
@@ -395,6 +412,7 @@ pub fn decode_celt_frame(
         alloc.coded_bands,
         c,
         state.rng,
+        disable_inv,
     );
 
     if std::env::var("OPUS_DEBUG_HYBRID").is_ok() {
