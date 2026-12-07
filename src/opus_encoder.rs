@@ -108,11 +108,6 @@ const MONO_BELOW_BPS: u32 = 11_000;
 /// stream flap between channel counts).
 const STEREO_FROM_BPS: u32 = 12_000;
 
-/// Under [`Application::Voip`], music the analyser detects keeps the
-/// speech ladder below this stream bitrate and goes CELT-only from it
-/// (see [`OpusEncoder::rate_ladder`]).
-const VOIP_MUSIC_CELT_FROM_BPS: u32 = 28_000;
-
 /// Under [`Application::Audio`], one-channel speech the analyser
 /// detects takes CELT-only from this bitrate (SILK-only below; see
 /// [`OpusEncoder::rate_ladder`]).
@@ -197,8 +192,7 @@ pub enum Application {
     /// Speech-leaning: SILK-only up to wideband speech rates, Hybrid
     /// through the §2.1.1 "28-40 kbit/s FB speech" band, CELT above.
     /// With the signal-adaptive election on, music the analyser
-    /// detects stays on this ladder below 28 kb/s and takes CELT from
-    /// there.
+    /// detects takes CELT at every rate.
     Voip,
     /// Music-leaning (the default): switches to Hybrid and CELT-only
     /// at lower rates than [`Self::Voip`].
@@ -786,7 +780,7 @@ impl OpusEncoder {
             && self.forced_mode.is_none()
             && matches!(cap, Bandwidth::Nb | Bandwidth::Mb | Bandwidth::Wb)
         {
-            mode = if class == SignalClass::Music && !self.voip_holds_lp() {
+            mode = if class == SignalClass::Music {
                 Mode::CeltOnly
             } else {
                 Mode::SilkOnly
@@ -943,29 +937,27 @@ impl OpusEncoder {
     /// concealment every decoder reproduces) keeping that ladder
     /// whatever else is set.
     ///
-    /// Under the Voip profile the analyser biases the decision rather
-    /// than overriding the profile: below [`VOIP_MUSIC_CELT_FROM_BPS`]
-    /// music follows the speech ladder, and from it music takes the
-    /// MDCT layer. Everything a Voip stream is fed is presumed speech
-    /// until the rate makes a wrong music verdict cheap: on the
-    /// README's matrix the analyser calls low-level speech music on
-    /// 100 % of its decided frames and the two-talker stereo speech
-    /// clip on 43 %, and the MDCT layer at 12–24 kb/s is no place for
-    /// speech. The cost on music is real and measured (mono music at
-    /// 16 kb/s, mean of four input gains: segmental SNR 13.5 → 7.4 dB
-    /// and LSD 3.7 → 8.8 dB against the MDCT layer, noise-to-mask 8.4 →
-    /// 7.9 dB). Hybrid for the music verdict at 16–24 kb/s was measured
-    /// too and rejected: it cuts LSD on every clip the analyser calls
-    /// music, but on the combined score (segmental SNR minus LSD minus
-    /// noise-to-mask) it loses 0.8–3.2 dB on the music, low-level
-    /// speech and two-talker clips and wins only on the noise clips.
+    /// Music takes the MDCT layer at every rate under every profile
+    /// (§2: "the MDCT layer should be used for music signals"). The
+    /// Voip profile used to hold music on the speech ladder below 28
+    /// kb/s, because the analyser then called low-level speech music on
+    /// 100 % of its decided frames and the two-talker stereo clip on 43
+    /// %; its level-relative syllabic-modulation measure now calls both
+    /// speech (99.6 % of decided speech frames, 100 % of music frames
+    /// on `tests/signal_classifier_accuracy.rs`), and the hold only
+    /// cost. Measured on the README's matrix (Voip, hard CBR, mean of
+    /// four input gains, combined score B = segmental SNR − LSD −
+    /// noise-to-mask), music on the MDCT layer against the speech
+    /// ladder: mono music 12 / 16 / 24 kb/s B −14.7 / −9.3 / −1.7 →
+    /// −3.2 / 1.6 / 9.1 dB, stereo −15.9 / −10.3 / −2.8 → −9.1 / −3.3 /
+    /// 4.1 dB, the noise clips 4–15 dB and the click trains 13–22 dB
+    /// better from 12 kb/s, 3–12 dB on music at 6–10 kb/s; the speech
+    /// clips are unchanged (the analyser keeps them on the speech
+    /// ladder).
     ///
-    /// Everything else takes the MDCT layer at every rate (§2: "the
-    /// MDCT layer should be used for music signals"). That covers
-    /// music (under the Voip profile from 28 kb/s), and under the
-    /// Audio profile also a signal the analyser has not classified yet and
-    /// two-channel speech from 12 kb/s.
-    /// Measured against the source on the README's quality matrix
+    /// Under the Audio profile a signal the analyser has not
+    /// classified yet and two-channel speech from 12 kb/s take the MDCT
+    /// layer too. Measured against the source on the README's quality matrix
     /// (10 s clips, hard CBR, decoded by a black-box decoder):
     ///
     /// * music at 12 / 16 kb/s stereo: LSD 14.8 / 12.7 dB on the LP
@@ -990,11 +982,17 @@ impl OpusEncoder {
     /// dB and LSD 2.1 vs. 7.4 dB for 0.9 dB more noise-to-mask (8.9 vs.
     /// 8.0); at 20 / 24 kb/s it leads on all three (18.2 / 20.2 dB
     /// segmental SNR, 1.7 / 1.5 dB LSD, 7.8 / 6.7 dB noise-to-mask
-    /// against Hybrid's 11.4 / 12.7, 3.3 / 3.1 and 8.6 / 8.0 dB), and
-    /// the click-train signal the analyser also calls speech gains
-    /// 12–16 dB of segmental SNR. At 8–12 kb/s the noise-to-mask figure
-    /// favours the LP layer by 2.1 dB, so it stays there. In-band
-    /// FEC and DTX still keep the LP ladder (above).
+    /// against Hybrid's 11.4 / 12.7, 3.3 / 3.1 and 8.6 / 8.0 dB). At
+    /// 8–12 kb/s the noise-to-mask figure favours the LP layer by 2.1
+    /// dB, so it stays there. Re-measured with the corrected analyser
+    /// (Audio, analyser driving the choice): the MDCT layer would score
+    /// 5–9 dB more on the combined score B at 6–12 kb/s on mono speech
+    /// (12 / 8 / 6 kb/s: 0.5 / −7.9 / −13.0 dB against −5.8 / −13.1 /
+    /// −21.9 dB) while still losing 1.2–1.8 dB of noise-to-mask at 8–12
+    /// kb/s, so the threshold stays; the low-level speech clip, which
+    /// the analyser used to call music, now follows it onto the LP
+    /// layer at 8–12 kb/s (B −8.9 → −14.1 dB at 12 kb/s). In-band FEC
+    /// and DTX still keep the LP ladder (above).
     ///
     /// Two-channel speech sent as mono packets (below 11 kb/s, see
     /// [`Self::decide_stereo`]) stays on the two-channel ladder: on the
@@ -1008,7 +1006,7 @@ impl OpusEncoder {
         };
         match (self.application, class) {
             (Application::RestrictedLowDelay, _) => (0, 0),
-            (_, SignalClass::Music) if !self.voip_holds_lp() => (0, 0),
+            (_, SignalClass::Music) => (0, 0),
             _ if self.fec || self.dtx || !analysed => lp_speech,
             (Application::Voip, _) => lp_speech,
             (_, SignalClass::Unknown) => (0, 0),
@@ -1018,12 +1016,6 @@ impl OpusEncoder {
                 AUDIO_MONO_SPEECH_MDCT_FROM_BPS,
             ),
         }
-    }
-
-    /// Under [`Application::Voip`], whether the rate is below
-    /// [`VOIP_MUSIC_CELT_FROM_BPS`], where music keeps the LP layer.
-    fn voip_holds_lp(&self) -> bool {
-        self.application == Application::Voip && self.bitrate_bps < VOIP_MUSIC_CELT_FROM_BPS
     }
 
     /// Under hard CBR, the widest SILK bandwidth up to `bw` whose
