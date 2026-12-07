@@ -312,9 +312,14 @@ enum Arm {
 /// better than two starved ones (see [`Self::set_force_channels`],
 /// which also overrides the choice). Decoders that output each
 /// packet's own channel count — [`crate::OpusDecoder::decode_packet`]
-/// does — then return mono audio for those packets;
-/// [`crate::DecodedAudio::into_channels`] restores a fixed layout, and
-/// the registry decoder already outputs the stream's channel count.
+/// does by default — then return mono audio for those packets. For a
+/// fixed layout open the decoder with
+/// [`crate::OpusDecoder::with_channels`] (or call
+/// [`crate::OpusDecoder::set_output_channels`]), which keeps each
+/// output channel's state across the seams and matches the reference
+/// decoder there; [`crate::DecodedAudio::into_channels`] is the
+/// per-packet alternative. The registry decoder already outputs the
+/// stream's channel count.
 #[derive(Debug, Clone)]
 pub struct OpusEncoder {
     channels: usize,
@@ -535,8 +540,11 @@ impl OpusEncoder {
     /// decoding a mono frame in a stereo decoder, the left and right
     /// channels are identical"); a decoder that outputs each packet's
     /// own channel count, like [`crate::OpusDecoder::decode_packet`],
-    /// returns mono audio for mono packets — use
-    /// [`crate::DecodedAudio::into_channels`] for a fixed layout.
+    /// returns mono audio for mono packets. For a fixed layout open the
+    /// decoder with [`crate::OpusDecoder::with_channels`] or call
+    /// [`crate::OpusDecoder::set_output_channels`] (exact at the seams);
+    /// [`crate::DecodedAudio::into_channels`] is the per-packet
+    /// alternative.
     ///
     /// Fails for a count other than 1 or 2, or 2 on mono input.
     pub fn set_force_channels(&mut self, channels: Option<usize>) -> Result<(), Error> {
