@@ -64,6 +64,11 @@ All notable changes to `oxideav-opus` are recorded here.
   56 kb/s. Waveform SNR at 64–96 kb/s gains 3–15 dB on music and tonal
   content and about 6 dB on speech, with equal or better spectral
   distortion.
+- Stereo SILK and Hybrid: the side channel's quantisation target
+  follows its level relative to the mid (it always got about half the
+  bits), and each channel shapes noise for its own share of the bits.
+  Stereo music gains 4–8 dB segmental SNR at 16–96 kb/s and a near-mono
+  sweep now codes within 1 dB of mono; mono output is unchanged.
 - SILK input decimators are phase-equalised against the decoder's
   resampler, so SILK-only streams land within 0.5 samples of the
   declared 120-sample delay (was up to 1.5).
