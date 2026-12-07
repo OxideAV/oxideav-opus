@@ -14,7 +14,10 @@ All notable changes to `oxideav-opus` are recorded here.
 
 ### Added
 
-- `pub use oxideav_core` re-export.
+- `registry` feature (default on) gating `oxideav-core`, `register`,
+  `make_decoder` / `make_encoder` and the `registry` module. With
+  `default-features = false` the crate has no dependencies.
+- `pub use oxideav_core` re-export (with `registry`).
 - `tests/api.rs` pins the promised auto traits and derives.
 
 ## [0.0.16](https://github.com/OxideAV/oxideav-opus/compare/v0.0.15...v0.0.16) - 2026-12-01

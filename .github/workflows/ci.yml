@@ -15,6 +15,21 @@ jobs:
     uses: OxideAV/.github/.github/workflows/crate-ci.yml@master
     secrets: inherit
 
+  # Standalone (no-`registry`) build. Codec-only users depend on the
+  # crate with `default-features = false` to skip the `oxideav-core`
+  # tree; this keeps that configuration compiling and tested.
+  standalone:
+    name: Test (no registry)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: standalone
+      - name: cargo test --no-default-features
+        run: cargo test --release --no-default-features
+
   # Semver guard: compares the public API against the latest crates.io
   # release. Skipped while the crate is unpublished.
   semver:

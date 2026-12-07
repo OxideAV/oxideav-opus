@@ -8,9 +8,11 @@ use oxideav_opus::{
     Application, Bandwidth, ChannelMapping, ChannelMappingTable, DecodedAudio, Error,
     FecDecodeStatus, FecRecovered, FrameCountCode, FrameDecodeStatus, FrameOutcome, Mode,
     MultistreamAudio, MultistreamDecoder, OperatingMode, OpusDecoder, OpusEncoder,
-    OpusEncoderOptions, OpusFrameRouting, OpusHead, OpusHeadError, OpusPacket, OpusStreamDecoder,
-    OpusStreamEncoder, OpusTocByte, PreSkip, SelfDelimitedParse, SilkBandwidth, StreamPacket,
+    OpusFrameRouting, OpusHead, OpusHeadError, OpusPacket, OpusTocByte, PreSkip,
+    SelfDelimitedParse, SilkBandwidth, StreamPacket,
 };
+#[cfg(feature = "registry")]
+use oxideav_opus::{OpusEncoderOptions, OpusStreamDecoder, OpusStreamEncoder};
 
 const fn send_sync<T: Send + Sync>() {}
 const fn unpin<T: Unpin>() {}
@@ -44,13 +46,10 @@ const _: () = {
         MultistreamDecoder,
         OpusDecoder,
         OpusEncoder,
-        OpusEncoderOptions,
         OpusFrameRouting,
         OpusHead,
         OpusHeadError,
         OpusPacket<'static>,
-        OpusStreamDecoder,
-        OpusStreamEncoder,
         OpusTocByte,
         OperatingMode,
         PreSkip,
@@ -93,10 +92,22 @@ const _: () = {
     clone::<FecRecovered>();
     clone::<MultistreamAudio>();
     clone::<OpusHead>();
-    clone::<OpusEncoderOptions>();
 
     // `Default` constructors.
     default::<OpusDecoder>();
     default::<Application>();
+};
+
+// The framework integration, behind the default-on `registry` feature.
+#[cfg(feature = "registry")]
+const _: () = {
+    all_auto!(OpusEncoderOptions, OpusStreamDecoder, OpusStreamEncoder);
+};
+
+// The framework integration, behind the default-on `registry` feature.
+#[cfg(feature = "registry")]
+const _: () = {
+    all_auto!(OpusEncoderOptions, OpusStreamDecoder, OpusStreamEncoder);
+    clone::<OpusEncoderOptions>();
     default::<OpusEncoderOptions>();
 };

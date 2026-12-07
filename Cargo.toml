@@ -17,7 +17,29 @@ categories = ["multimedia::encoding", "multimedia::audio"]
 exclude = ["tests/fixtures/conformance/*.dec"]
 
 [dependencies]
-oxideav-core = "0.1"
+# `oxideav-core` is only needed for the framework integration
+# (`register`, `make_decoder` / `make_encoder`, the `registry` module).
+# Codec-only users can depend on this crate with
+# `default-features = false` and get the standalone decoder / encoder
+# API without the framework dependency tree.
+oxideav-core = { version = "0.1", optional = true }
+
+[features]
+default = ["registry"]
+# The `oxideav-core` codec registry integration.
+registry = ["dep:oxideav-core"]
+
+[[test]]
+name = "registry_resolution"
+required-features = ["registry"]
+
+[[test]]
+name = "registry_stream_contract"
+required-features = ["registry"]
+
+[[example]]
+name = "oggopus_tool"
+required-features = ["registry"]
 
 [[bench]]
 name = "codec_speed"

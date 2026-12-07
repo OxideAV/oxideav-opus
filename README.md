@@ -25,6 +25,13 @@ decoder and encoder factories. The `OpusHead` payload magic is
 registered too, so containers without a codec tag still find Opus
 streams.
 
+The framework integration is the default-on `registry` feature. To use
+the codec on its own, with no dependencies at all:
+
+```toml
+oxideav-opus = { version = "0.0", default-features = false }
+```
+
 ## Features
 
 **Decoder**
@@ -109,8 +116,9 @@ The documented API grows without breaking changes: errors, status
 enums and result structs are `#[non_exhaustive]`. Enums that mirror
 fixed bitstream fields (`Mode`, `Bandwidth`, …) are exhaustive.
 `#[doc(hidden)]` modules (`celt_*`, `silk_*`, …) exist for tests and
-fuzzing and are not part of the API. `oxideav-core` is a public
-dependency (re-exported as `oxideav_opus::oxideav_core`). CI runs
+fuzzing and are not part of the API. With the `registry` feature,
+`oxideav-core` is a public dependency (re-exported as
+`oxideav_opus::oxideav_core`). CI runs
 `cargo-semver-checks` on every change.
 
 ## Clean-room sources

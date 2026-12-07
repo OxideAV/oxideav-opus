@@ -15,8 +15,9 @@
 //! * [`OpusEncoder`] — 48 kHz PCM → packets in every mode, with bitrate,
 //!   bandwidth, frame size, VBR / constrained VBR / CBR, FEC, DTX and
 //!   complexity controls.
-//! * [`register`], [`make_decoder`], [`make_encoder`] — the
-//!   `oxideav-core` codec registry integration.
+//! * `register`, `make_decoder`, `make_encoder` and the `registry`
+//!   module — the `oxideav-core` codec registry integration (feature
+//!   `registry`).
 //! * Packet-level tools: [`OpusTocByte`], [`OpusPacket`],
 //!   [`parse_self_delimited`], [`compose_packet`] and friends.
 //!
@@ -46,7 +47,7 @@
 //! * the result and record structs [`DecodedAudio`], [`FecRecovered`],
 //!   [`FrameOutcome`], [`MultistreamAudio`], [`OpusFrameRouting`],
 //!   [`OpusTocByte`], [`OpusHead`], [`ChannelMappingTable`],
-//!   [`StreamPacket`], [`SelfDelimitedParse`] and [`OpusEncoderOptions`]
+//!   [`StreamPacket`], [`SelfDelimitedParse`] and `OpusEncoderOptions`
 //!   (`#[non_exhaustive]`: build them through their constructors);
 //! * methods on every type.
 //!
@@ -56,18 +57,32 @@
 //! bitstream fields. Every public type is `Send + Sync`;
 //! `tests/api.rs` pins this and the promised derives.
 //!
-//! Public dependency: [`oxideav_core`] (re-exported). Its types appear in
-//! [`register`], [`make_decoder`], [`make_encoder`] and the registry
-//! types, so an incompatible `oxideav-core` upgrade is a breaking
-//! release of this crate.
+//! ## Features
+//!
+//! * `registry` (default) — the `oxideav-core` framework integration:
+//!   `register`, `make_decoder` / `make_encoder`, the `registry` module
+//!   and the `oxideav_core` re-export. Turn it off
+//!   (`default-features = false`) to use the codec on its own: the
+//!   decoder, encoder and packet API above do not depend on
+//!   `oxideav-core`, and without this feature the crate has no
+//!   dependencies at all.
+//!
+//! With `registry` on, `oxideav-core` is a public dependency
+//! (re-exported as `oxideav_opus::oxideav_core`): its types appear in
+//! `register`, `make_decoder`, `make_encoder` and the registry types, so
+//! an incompatible `oxideav-core` upgrade is a breaking release of this
+//! crate.
 
 #![warn(missing_debug_implementations)]
 
+#[cfg(feature = "registry")]
 use oxideav_core::RuntimeContext;
 
 /// The `oxideav-core` version this crate's public signatures use
 /// (`CodecParameters`, `RuntimeContext`, the `Decoder` / `Encoder`
 /// traits), re-exported so callers can name the exact same types.
+/// Only with the default-on `registry` feature.
+#[cfg(feature = "registry")]
 pub use oxideav_core;
 
 /// Crate-local error type.
@@ -233,6 +248,7 @@ pub mod range_decoder;
 pub mod range_encoder;
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
 pub mod redundancy_decode_params;
+#[cfg(feature = "registry")]
 pub mod registry;
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
 pub mod signal_analysis;
@@ -469,6 +485,7 @@ pub use redundancy_decode_params::{
     CrossLapPlacement, REDUNDANT_CROSS_LAP_TENTHS_MS, REDUNDANT_FRAME_TENTHS_MS,
     RedundantFrameParams, apply_mb_to_wb_override, redundant_frame_params,
 };
+#[cfg(feature = "registry")]
 pub use registry::{
     OpusEncoderOptions, OpusStreamDecoder, OpusStreamEncoder, make_decoder, make_encoder,
 };
@@ -574,6 +591,7 @@ pub use toc::{Bandwidth, ChannelMapping, FrameCountCode, Mode, OpusTocByte};
 /// [`oxideav_core::CodecParameters`] (extradata `OpusHead`, channel
 /// count, bit rate). The same factory functions remain directly
 /// callable without a registry — the crate's dual-API convention.
+#[cfg(feature = "registry")]
 pub fn register(ctx: &mut RuntimeContext) {
     let mut caps = oxideav_core::CodecCapabilities::audio("opus_sw");
     caps.lossy = true;
@@ -607,4 +625,5 @@ pub fn register(ctx: &mut RuntimeContext) {
     );
 }
 
+#[cfg(feature = "registry")]
 oxideav_core::register!("opus", register);
