@@ -309,6 +309,7 @@ pub mod silk_resampler;
 pub mod silk_stereo;
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
 pub mod silk_synthesis;
+mod soft_clip;
 pub mod toc;
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
 pub mod vbr;

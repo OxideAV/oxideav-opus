@@ -235,8 +235,40 @@ impl CeltSynthesis {
         pf: Option<CeltPostFilterOut>,
         out: &mut [i16],
     ) {
-        debug_assert_eq!(freq.len(), self.channels * self.n);
         debug_assert_eq!(out.len(), self.channels * self.n);
+        let channels = self.channels;
+        self.synthesize_frame_with(freq, blocks, pf, |j, c, v| {
+            out[j * channels + c] = sig_to_i16(v);
+        });
+    }
+
+    /// [`Self::synthesize_frame`] without the 16-bit saturation: each
+    /// sample is rounded exactly as there but kept in `i32`, so a later
+    /// stage (the Hybrid sum, the output soft clipper) sees the true
+    /// level of samples beyond full scale. In-range samples equal the
+    /// i16 output.
+    pub fn synthesize_frame_wide(
+        &mut self,
+        freq: &[f64],
+        blocks: usize,
+        pf: Option<CeltPostFilterOut>,
+        out: &mut [i32],
+    ) {
+        debug_assert_eq!(out.len(), self.channels * self.n);
+        let channels = self.channels;
+        self.synthesize_frame_with(freq, blocks, pf, |j, c, v| {
+            out[j * channels + c] = sig_to_i32(v);
+        });
+    }
+
+    fn synthesize_frame_with(
+        &mut self,
+        freq: &[f64],
+        blocks: usize,
+        pf: Option<CeltPostFilterOut>,
+        mut emit: impl FnMut(usize, usize, f64),
+    ) {
+        debug_assert_eq!(freq.len(), self.channels * self.n);
         let n = self.n;
         let overlap = CELT_OVERLAP_48K.min(n);
         let window = celt_overlap_window();
@@ -370,7 +402,7 @@ impl CeltSynthesis {
             for j in 0..n {
                 let tmp = planar[c * n + j] + mem;
                 mem = DEEMPH_COEF * tmp;
-                out[j * self.channels + c] = sig_to_i16(tmp);
+                emit(j, c, tmp);
             }
             self.deemph_mem[c] = mem;
         }
@@ -453,6 +485,13 @@ fn imdct_via_rotation(spec: &[f64], out: &mut [f64]) {
 #[inline]
 fn sig_to_i16(v: f64) -> i16 {
     v.round().clamp(-32768.0, 32767.0) as i16
+}
+
+/// [`sig_to_i16`] without the 16-bit saturation (bounded far beyond
+/// anything a valid stream reaches, so the later arithmetic cannot
+/// overflow).
+fn sig_to_i32(v: f64) -> i32 {
+    v.round().clamp(-1_073_741_824.0, 1_073_741_823.0) as i32
 }
 
 #[cfg(test)]

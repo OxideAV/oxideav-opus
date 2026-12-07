@@ -114,6 +114,9 @@ fn fixture_snr(stream: &[u8], expected_wav: &[u8]) -> f64 {
     let pre_skip = u16::from_le_bytes([packets[0][10], packets[0][11]]) as usize;
     packets.drain(..2);
     let mut dec = OpusDecoder::new();
+    // Reference decodes hard-saturate, and some of these streams drive
+    // the output past full scale: compare with the soft clipper off.
+    dec.set_soft_clip(false);
     let mut pcm: Vec<i16> = Vec::new();
     let mut channels = 0usize;
     for (i, pk) in packets.iter().enumerate() {

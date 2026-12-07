@@ -466,6 +466,13 @@ pub struct OpusDecoder {
     /// `0` is the derived-`Default` placeholder and reads as 48 kHz —
     /// use [`Self::output_rate_hz`], never the field.
     output_rate_hz: u32,
+    /// `true` turns the output soft clipper off (plain 16-bit
+    /// saturation, as the RFC 6716 reference listing does). Stored
+    /// inverted so the derived `Default` keeps soft clipping on.
+    hard_clip: bool,
+    /// Carried state of the output soft clipper
+    /// ([`crate::soft_clip::SoftClip`]).
+    soft_clip: crate::soft_clip::SoftClip,
     /// §4.5 Hybrid → SILK-only seam: the first SILK-only frame after a
     /// Hybrid frame must add "the final contents of the CELT overlap
     /// buffer" (the Figure 18 `c`, extracted by decoding a 2.5 ms
@@ -572,9 +579,42 @@ impl OpusDecoder {
     pub fn reset(&mut self) {
         *self = Self {
             output_rate_hz: self.output_rate_hz,
+            hard_clip: self.hard_clip,
             plc: crate::plc::PlcState::with_rate(self.output_rate_hz()),
             ..Self::default()
         };
+    }
+
+    /// Turn the output soft clipper on (the default) or off.
+    ///
+    /// Loud, heavily mastered material can make the CELT layer, or the
+    /// Hybrid sum of both layers, exceed 16-bit full scale. With soft
+    /// clipping on, each such sample gets a smooth gain dip (±2 ms,
+    /// raised cosine) that brings it exactly to full scale instead of
+    /// flattening the wave top. Output that stays within range is
+    /// bit-identical either way. Off reproduces the hard saturation of
+    /// the RFC 6716 reference decoder.
+    pub fn set_soft_clip(&mut self, enabled: bool) {
+        self.hard_clip = !enabled;
+        self.soft_clip.reset();
+    }
+
+    /// Whether the output soft clipper is on (see [`Self::set_soft_clip`]).
+    pub fn soft_clip(&self) -> bool {
+        !self.hard_clip
+    }
+
+    /// Convert unsaturated interleaved samples to the 16-bit output,
+    /// through the soft clipper unless it is off.
+    fn clip_into(&mut self, wide: &[i32], out: &mut [i16], channels: usize) {
+        if self.hard_clip {
+            for (o, &x) in out.iter_mut().zip(wide) {
+                *o = x.clamp(-32768, 32767) as i16;
+            }
+        } else {
+            let rate = self.output_rate_hz();
+            self.soft_clip.process(wide, out, channels, rate);
+        }
     }
 
     /// Decode one complete Opus packet into interleaved 48 kHz PCM.
@@ -836,6 +876,11 @@ impl OpusDecoder {
         });
 
         let start = pcm.len();
+        if routing.operating_mode == OperatingMode::SilkOnly {
+            // SILK-only output is integer and never exceeds full scale;
+            // a dip carried from a clipped CELT frame ends here.
+            self.soft_clip.reset();
+        }
         let outcome = match routing.operating_mode {
             OperatingMode::SilkOnly => self.decode_silk_only_frame(frame, routing, pcm),
             OperatingMode::CeltOnly => self.decode_celt_only_frame(frame, routing, pcm),
@@ -888,14 +933,13 @@ impl OpusDecoder {
         let n = output_samples_per_channel(25);
         synth.set_geometry(channels, n);
         let freq = vec![0.0f64; channels * n];
-        let mut out48 = vec![0i16; channels * n];
-        synth.synthesize_frame(&freq, 1, None, &mut out48);
-        if downsample > 1 {
-            let mut out = vec![0i16; out48.len() / downsample];
-            decimate_interleaved(&out48, &mut out, channels, downsample);
-            return Some(out);
-        }
-        Some(out48)
+        let mut out48 = vec![0i32; channels * n];
+        synth.synthesize_frame_wide(&freq, 1, None, &mut out48);
+        let mut wide = vec![0i32; out48.len() / downsample];
+        decimate_interleaved(&out48, &mut wide, channels, downsample);
+        let mut out = vec![0i16; wide.len()];
+        self.clip_into(&wide, &mut out, channels);
+        Some(out)
     }
 
     /// Decode one SILK-only Opus frame (§4.2).
@@ -1688,16 +1732,18 @@ impl OpusDecoder {
         }
         energy.rng = seed;
         self.celt_loss_count += 1;
-        let mut celt_pcm = vec![0i16; channels * n];
-        synth.synthesize_frame(&freq, 1, None, &mut celt_pcm);
+        let mut celt_pcm = vec![0i32; channels * n];
+        synth.synthesize_frame_wide(&freq, 1, None, &mut celt_pcm);
         let ds = self.downsample();
         let per_channel = out.len() / channels.max(1);
+        let mut sum = vec![0i32; out.len()];
         for i in 0..per_channel {
             for c in 0..channels {
-                let dst = &mut out[i * channels + c];
-                *dst = dst.saturating_add(celt_pcm[i * ds * channels + c]);
+                let k = i * channels + c;
+                sum[k] = i32::from(out[k]) + celt_pcm[i * ds * channels + c];
             }
         }
+        self.clip_into(&sum, out, channels);
     }
 
     /// One concealed frame of `frame_tenths_ms` in the given mode:
@@ -1713,6 +1759,11 @@ impl OpusDecoder {
     ) -> Vec<i16> {
         let per_channel = self.out_samples(frame_tenths_ms);
         let ch = channels as usize;
+        if mode != OperatingMode::Hybrid {
+            // Only the Hybrid CELT layer passes the soft clipper here;
+            // any dip it carried ends with this frame.
+            self.soft_clip.reset();
+        }
         if mode != OperatingMode::CeltOnly {
             let mut out = vec![0i16; per_channel * ch];
             if self.conceal_silk_layer(frame_tenths_ms, channels, &mut out) {
@@ -1851,10 +1902,12 @@ impl OpusDecoder {
         // sample, phase 0 — the reference reduced-rate structure).
         let blocks = if out.transient { m } else { 1 };
         let synth = self.celt_synth.as_mut().expect("state built above");
-        let mut frame_pcm = vec![0i16; channels * n];
-        synth.synthesize_frame(&freq, blocks, out.post_filter, &mut frame_pcm);
+        let mut frame_pcm = vec![0i32; channels * n];
+        synth.synthesize_frame_wide(&freq, blocks, out.post_filter, &mut frame_pcm);
+        let mut wide = vec![0i32; per_channel * channels];
+        decimate_interleaved(&frame_pcm, &mut wide, channels, self.downsample());
         let region = &mut pcm[pcm_start..pcm_start + per_channel * channels];
-        decimate_interleaved(&frame_pcm, region, channels, self.downsample());
+        self.clip_into(&wide, region, channels);
 
         FrameOutcome {
             samples_per_channel: per_channel,
@@ -2494,21 +2547,24 @@ impl OpusDecoder {
         }
         let blocks = if out.transient { m } else { 1 };
         let synth = self.celt_synth.as_mut().expect("state built above");
-        let mut celt_pcm = vec![0i16; channels * n];
-        synth.synthesize_frame(&freq, blocks, out.post_filter, &mut celt_pcm);
+        let mut celt_pcm = vec![0i32; channels * n];
+        synth.synthesize_frame_wide(&freq, blocks, out.post_filter, &mut celt_pcm);
 
-        // §4.4: the layer outputs sum on the output-rate timeline
-        // (saturating at the i16 rails); at a reduced rate the CELT
-        // layer contributes its decimated samples.
+        // §4.4: the layer outputs sum on the output-rate timeline, then
+        // convert to 16 bits through the soft clipper (saturating when
+        // it is off); at a reduced rate the CELT layer contributes its
+        // decimated samples.
         {
             let ds = self.downsample();
             let region = &mut pcm[pcm_start..pcm_start + per_channel * channels];
+            let mut sum = vec![0i32; region.len()];
             for i in 0..per_channel {
                 for c in 0..channels {
-                    let dst = &mut region[i * channels + c];
-                    *dst = dst.saturating_add(celt_pcm[i * ds * channels + c]);
+                    let k = i * channels + c;
+                    sum[k] = i32::from(region[k]) + celt_pcm[i * ds * channels + c];
                 }
             }
+            self.clip_into(&sum, region, channels);
         }
 
         // §4.5.2 / Figure 18 `!R`: an end-position redundant frame
@@ -2636,14 +2692,26 @@ impl OpusDecoder {
         }
         let blocks = if out.transient { m } else { 1 };
         let synth = self.celt_synth.as_mut().expect("built above");
-        let mut red_pcm = vec![0i16; channels * n];
-        synth.synthesize_frame(&freq, blocks, out.post_filter, &mut red_pcm);
-        if self.downsample() > 1 {
-            let mut red_out = vec![0i16; red_pcm.len() / self.downsample()];
-            decimate_interleaved(&red_pcm, &mut red_out, channels, self.downsample());
-            return Some(red_out);
+        let mut red_pcm = vec![0i32; channels * n];
+        synth.synthesize_frame_wide(&freq, blocks, out.post_filter, &mut red_pcm);
+        let mut wide = vec![0i32; red_pcm.len() / self.downsample()];
+        decimate_interleaved(&red_pcm, &mut wide, channels, self.downsample());
+        // The redundant frame is a separate signal cross-lapped into the
+        // main output: clip it on its own, without the carried state.
+        let mut red_out = vec![0i16; wide.len()];
+        if self.hard_clip {
+            for (o, &x) in red_out.iter_mut().zip(&wide) {
+                *o = x.clamp(-32768, 32767) as i16;
+            }
+        } else {
+            crate::soft_clip::SoftClip::default().process(
+                &wide,
+                &mut red_out,
+                channels,
+                self.output_rate_hz(),
+            );
         }
-        Some(red_pcm)
+        Some(red_out)
     }
 }
 
@@ -2774,7 +2842,7 @@ fn apply_transition_fill(region: &mut [i16], fill: &[i16], channels: usize, down
 /// interleaved `src` into interleaved `dst` — the reduced-rate
 /// decimation of the de-emphasized 48 kHz CELT signal. `downsample`
 /// of 1 is a plain copy.
-fn decimate_interleaved(src: &[i16], dst: &mut [i16], channels: usize, downsample: usize) {
+fn decimate_interleaved<T: Copy>(src: &[T], dst: &mut [T], channels: usize, downsample: usize) {
     if downsample <= 1 {
         dst.copy_from_slice(src);
         return;

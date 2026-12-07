@@ -257,6 +257,14 @@ impl MultistreamDecoder {
         &self.mapping
     }
 
+    /// Turn the output soft clipper of every stream's decoder on (the
+    /// default) or off; see [`crate::OpusDecoder::set_soft_clip`].
+    pub fn set_soft_clip(&mut self, enabled: bool) {
+        for dec in &mut self.decoders {
+            dec.set_soft_clip(enabled);
+        }
+    }
+
     /// Number of output channels `C`.
     pub fn output_channels(&self) -> u8 {
         self.mapping.output_channels()

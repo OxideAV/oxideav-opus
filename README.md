@@ -44,6 +44,8 @@ oxideav-opus = { version = "0.1", default-features = false }
   families 0 / 1 / 255, `MultistreamDecoder`, pre-skip and output gain.
 - Output formats via the registry: S16 (default), S32, F32, F64, packed
   or planar.
+- Soft clipping of output beyond full scale (on by default;
+  `set_soft_clip(false)` gives the reference decoder's hard saturation).
 
 **Encoder**
 - One streaming `OpusEncoder` over SILK-only, Hybrid and CELT-only

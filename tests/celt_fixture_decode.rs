@@ -193,6 +193,10 @@ fn hybrid_fb_mono_28kbps_matches_reference_waveform() {
     let pre_skip = opus_head_pre_skip(&packets[0]);
     packets.drain(..2);
     let mut dec = OpusDecoder::new();
+    // This fixture drives the output far past full scale (16 % of the
+    // reference samples sit on the rails), and the reference decoder
+    // hard-saturates: compare like with like.
+    dec.set_soft_clip(false);
     let mut pcm: Vec<i16> = Vec::new();
     let mut hybrid_frames = 0usize;
     for (i, pk) in packets.iter().enumerate() {
@@ -221,4 +225,44 @@ fn hybrid_fb_mono_28kbps_matches_reference_waveform() {
     let expected = wav_pcm_payload(expected_wav);
     let snr = snr_db(&expected, &pcm[pre_skip..]);
     assert!(snr > 60.0, "hybrid waveform SNR {snr:.2} dB < 60");
+}
+
+/// The output soft clipper on a stream that really clips (the Hybrid
+/// fixture above): hard saturation leaves flat-topped runs on the
+/// rails, soft clipping leaves none, and the level stays close.
+#[test]
+fn hybrid_soft_clip_removes_flat_tops() {
+    let stream: &[u8] = include_bytes!("fixtures/hybrid-fb-mono-28kbps.opus");
+    let packets = ogg_packets(stream);
+    let decode = |soft: bool| {
+        let mut dec = OpusDecoder::new();
+        dec.set_soft_clip(soft);
+        assert_eq!(dec.soft_clip(), soft);
+        let mut pcm: Vec<i16> = Vec::new();
+        for pk in &packets[2..] {
+            pcm.extend_from_slice(&dec.decode_packet(pk).expect("decode").pcm);
+        }
+        pcm
+    };
+    let flat_runs = |pcm: &[i16]| {
+        pcm.windows(3)
+            .filter(|w| w.iter().all(|&s| s == 32767) || w.iter().all(|&s| s == -32768))
+            .count()
+    };
+    let rms = |pcm: &[i16]| {
+        (pcm.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / pcm.len() as f64).sqrt()
+    };
+    let hard = decode(false);
+    let soft = decode(true);
+    assert_eq!(hard.len(), soft.len());
+    assert!(
+        flat_runs(&hard) > 1000,
+        "fixture must clip: {}",
+        flat_runs(&hard)
+    );
+    assert_eq!(flat_runs(&soft), 0);
+    let level_db = 20.0 * (rms(&soft) / rms(&hard)).log10();
+    assert!(level_db > -3.0, "soft clip level {level_db:.2} dB");
+    // The default decoder soft-clips.
+    assert!(OpusDecoder::new().soft_clip());
 }

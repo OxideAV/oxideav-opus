@@ -98,6 +98,9 @@ fn decode_at(stream: &[u8], rate: u32) -> (Vec<i16>, usize) {
     assert!(packets.len() > 2);
     let mut dec = OpusDecoder::with_output_rate(rate).expect("supported rate");
     assert_eq!(dec.output_rate_hz(), rate);
+    // Reference decodes hard-saturate, and some of these streams drive
+    // the output past full scale: compare with the soft clipper off.
+    dec.set_soft_clip(false);
     let mut pcm: Vec<i16> = Vec::new();
     let mut channels = 0usize;
     for (i, pk) in packets[2..].iter().enumerate() {

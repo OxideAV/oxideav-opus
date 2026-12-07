@@ -4,6 +4,15 @@ All notable changes to `oxideav-opus` are recorded here.
 
 ## [Unreleased]
 
+### Added
+
+- Output soft clipping, on by default (`OpusDecoder::set_soft_clip`,
+  `MultistreamDecoder::set_soft_clip`). Where the CELT layer or the
+  Hybrid sum exceeds 16-bit full scale, each over gets a smooth ±2 ms
+  gain dip that lands it exactly on full scale instead of a flat-topped
+  wave. Output that stays in range is bit-identical. `set_soft_clip(false)`
+  restores the hard saturation of the RFC 6716 reference decoder.
+
 ### Fixed
 
 - Code-3 packets longer than 120 ms (RFC 6716 §3.2.5 R5) are rejected
