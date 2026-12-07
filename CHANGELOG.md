@@ -4,6 +4,12 @@ All notable changes to `oxideav-opus` are recorded here.
 
 ## [Unreleased]
 
+## [0.1.0](https://github.com/OxideAV/oxideav-opus/compare/v0.0.17...v0.1.0) - 2026-12-07
+
+First stable release line. No code changes from 0.0.17. From here on,
+0.1.x releases only add to the public API; `cargo-semver-checks` runs
+in CI against the latest release.
+
 ## [0.0.17](https://github.com/OxideAV/oxideav-opus/compare/v0.0.16...v0.0.17) - 2026-12-07
 
 ### Other

@@ -29,7 +29,7 @@ The framework integration is the default-on `registry` feature. To use
 the codec on its own, with no dependencies at all:
 
 ```toml
-oxideav-opus = { version = "0.0", default-features = false }
+oxideav-opus = { version = "0.1", default-features = false }
 ```
 
 ## Features
