@@ -486,8 +486,10 @@ pub struct OpusDecoder {
     /// normative decoder's `prev_decode_only_middle`): a concealed
     /// interval then extrapolates the mid channel only.
     silk_prev_mid_only: bool,
-    /// Consecutive concealed CELT-layer frames (the energy decay of
-    /// the noise fill is larger on the first one).
+    /// Consecutive concealed CELT-layer frames: the first one of a run
+    /// searches the pitch, the fifth one on switches a CELT-only stream
+    /// from the pitch extension to noise, and the noise fill's energy
+    /// decay is larger on the first one.
     celt_loss_count: u32,
     /// Slow-rising minimum of the CELT band energies over the
     /// non-transient frames (the normative decoder's background
@@ -575,9 +577,9 @@ pub struct OpusDecoder {
     /// Hybrid) without redundancy: the recommended PLC "fill in the
     /// gap" — 5 ms of the previous mode's concealment, crossfaded
     /// into the head of the new-mode frame unless that frame turns out
-    /// to carry §4.5.1 redundancy. Into CELT-only it is concealed up
-    /// front from the SILK / Hybrid decoder states (before the CELT
-    /// reset drops them); otherwise it holds the flavor to extrapolate
+    /// to carry §4.5.1 redundancy. It is concealed up front from the
+    /// previous mode's decoder states (before the boundary resets drop
+    /// them); without such a state it holds the flavor to extrapolate
     /// the output history with. Consumed by the packet's first frame.
     transition_fill: Option<TransitionFill>,
     /// Range-coder state (`rng`) of the main coder at the end of the
@@ -929,18 +931,22 @@ impl OpusDecoder {
                     OperatingMode::CeltOnly => crate::plc::PlcFlavor::Celt,
                     _ => crate::plc::PlcFlavor::Silk,
                 };
-                // Into CELT-only the fill is the previous SILK-only /
-                // Hybrid mode's own concealment (the Appendix A
-                // decoder's transition path), when its states allow
-                // it and the frame is a coded one (a frame of at most
-                // one byte is concealed outright and takes no fill).
+                // The fill is the previous mode's own concealment (the
+                // Appendix A decoder's transition path), when its
+                // states allow it and the frame is a coded one (a
+                // frame of at most one byte is concealed outright and
+                // takes no fill): into CELT-only the SILK-only /
+                // Hybrid concealment, out of it the CELT one.
                 let coded_head = parsed.frames().first().is_some_and(|f| f.len() > 1);
-                let ready = (to_celt && coded_head)
-                    .then(|| {
-                        let tenths = routing.frame_size_tenths_ms.min(50);
-                        self.conceal_transition_fill(prev, tenths, channels)
-                    })
-                    .flatten();
+                let ready = if !coded_head {
+                    None
+                } else if to_celt {
+                    let tenths = routing.frame_size_tenths_ms.min(50);
+                    self.conceal_transition_fill(prev, tenths, channels)
+                } else {
+                    let end = Self::celt_end_band(routing.toc_bandwidth);
+                    self.celt_transition_fill(channels as usize, end)
+                };
                 self.transition_fill = Some(match ready {
                     Some(fill) => TransitionFill::Ready(fill),
                     None => TransitionFill::Extrapolate(flavor),
@@ -986,14 +992,20 @@ impl OpusDecoder {
     /// recovery is available (when the *next* packet is already in
     /// hand, prefer [`Self::decode_packet_fec`], which reconstructs
     /// the lost audio from real bitstream redundancy). The §4.4
-    /// per-mode guidance is followed: after a SILK-only or Hybrid
-    /// frame the concealment is an LPC extrapolation of the previous
-    /// output ([`crate::plc::conceal_silk`]); after a CELT-only frame
-    /// it repeats the pitch-periodic waveform
-    /// ([`crate::plc::conceal_celt`]). Consecutive concealed frames
-    /// decay in energy to the silence floor, and the first packet
-    /// decoded after a concealment run is cross-lapped with the
-    /// concealment's extrapolation tail so both joins are smooth.
+    /// per-mode guidance is followed, with the concealment of the
+    /// RFC 6716 Appendix A decoder run on the carried decoder states:
+    /// after a SILK-only or Hybrid frame the SILK layer extrapolates
+    /// its LPC / LTP synthesis (plus decaying band noise for the
+    /// Hybrid CELT layer); after a CELT-only frame the CELT layer
+    /// continues its signal history pitch-periodically through an LPC
+    /// filter, folded into the MDCT overlap so the next decoded frame
+    /// joins without a seam, and from the fifth consecutive loss on
+    /// plays noise at the stream's background level. Concealed frames
+    /// decay in energy over a run. Without a decoder state to continue
+    /// the output history is extrapolated instead
+    /// ([`crate::plc::conceal_silk`] / [`crate::plc::conceal_celt`]),
+    /// and the first packet decoded after such a run is cross-lapped
+    /// with the extrapolation's tail.
     ///
     /// The concealed duration is the last decoded packet's §3.1 frame
     /// duration (a loss in a stream is overwhelmingly likely to have
@@ -1953,77 +1965,96 @@ impl OpusDecoder {
         true
     }
 
-    /// Conceal the CELT layer of one lost Hybrid frame and add it to
-    /// `out`: band-shaped noise at the carried band energies, which
-    /// decay with every concealed frame (1.5 on the first, 0.5 on the
-    /// following ones, in the log2 energy domain) — the noise branch
-    /// of the normative decoder's `celt_decode_lost`, which is the
-    /// one a Hybrid stream always takes. The decay is part of the
-    /// energy memory the next decoded frame predicts from.
-    fn conceal_hybrid_celt_layer(
+    /// Conceal the CELT layer of one lost frame of `frame_tenths_ms`
+    /// coding bands `start..end` and add it to `out` (and its float
+    /// twin): the CELT decoder's concealment in the RFC 6716 Appendix A
+    /// listing, on the carried CELT state.
+    ///
+    /// * A CELT-only stream (`start == 0`) on its first four concealed
+    ///   frames continues the synthesis history with its pitch-periodic
+    ///   LPC extension ([`crate::celt_loss`]), folded into the MDCT
+    ///   overlap so the next frame joins without a seam.
+    /// * The Hybrid CELT layer, and a CELT-only stream from its fifth
+    ///   concealed frame on, plays band-shaped noise at the carried band
+    ///   energies, which decay with every concealed frame (1.5 on the
+    ///   first, 0.5 on the following ones, in the log2 energy domain)
+    ///   and from the fifth frame on settle at the background estimate.
+    ///   The decay is part of the energy memory the next decoded frame
+    ///   predicts from.
+    ///
+    /// Returns `false` (nothing added) without a carried CELT state or
+    /// for a length that is not a CELT frame size.
+    fn conceal_celt_layer(
         &mut self,
+        start: usize,
+        end: usize,
         frame_tenths_ms: u16,
         channels: usize,
         out: &mut [i16],
         flt: Option<&mut [f32]>,
-    ) {
+    ) -> bool {
+        let ds = self.downsample();
         let (Some(energy), Some(synth)) = (self.celt_energy.as_mut(), self.celt_synth.as_mut())
         else {
-            return;
+            return false;
         };
         let n = output_samples_per_channel(frame_tenths_ms);
         let m = n / 120;
         if !matches!(m, 1 | 2 | 4 | 8) {
-            return;
+            return false;
         }
         synth.set_geometry(channels, n);
-        let start = crate::celt_band_layout::HYBRID_FIRST_CODED_BAND;
-        let all = crate::celt_band_layout::CELT_NUM_BANDS;
-        let end = self.celt_last_end.clamp(start, all);
-        // From the fifth concealed frame on the level is the
-        // background estimate and the energy memory stands still.
-        let settled = self.celt_loss_count >= 5;
-        let decay = if self.celt_loss_count == 0 { 1.5 } else { 0.5 };
-        let mut freq = vec![0.0f64; channels * n];
-        let mut seed = energy.rng;
-        for c in 0..channels {
-            // The noise generator runs over every band up to the top
-            // of the layout; only the coded ones sound.
-            for band in start..all {
-                let gain = if band >= end {
-                    0.0
-                } else {
-                    let level = if settled {
-                        self.celt_background[c][band]
-                    } else {
-                        energy.old_band_e[c][band] -= decay;
-                        energy.old_band_e[c][band]
-                    };
-                    (level + crate::celt_coarse_energy::e_mean(band).unwrap_or(0.0))
-                        .min(32.0)
-                        .exp2()
-                };
-                let off = m * crate::celt_rate_alloc::band_edge(band) as usize;
-                let len = m * crate::celt_rate_alloc::band_width(band) as usize;
-                let slot = &mut freq[c * n + off..c * n + off + len];
-                let mut norm = 0.0f64;
-                for v in slot.iter_mut() {
-                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    *v = f64::from((seed as i32) >> 20);
-                    norm += *v * *v;
-                }
-                let scale = if norm > 0.0 { gain / norm.sqrt() } else { 0.0 };
-                for v in slot.iter_mut() {
-                    *v *= scale;
-                }
-            }
-        }
-        energy.rng = seed;
-        self.celt_loss_count += 1;
         let mut celt_pcm = vec![0i32; channels * n];
         let mut celt_flt = flt.as_ref().map(|_| vec![0f32; channels * n]);
-        synth.synthesize_frame_dual(&freq, 1, None, &mut celt_pcm, celt_flt.as_deref_mut());
-        let ds = self.downsample();
+        if start == 0 && self.celt_loss_count < 5 {
+            synth.conceal_pitch_dual(
+                self.celt_loss_count == 0,
+                &mut celt_pcm,
+                celt_flt.as_deref_mut(),
+            );
+        } else {
+            let all = crate::celt_band_layout::CELT_NUM_BANDS;
+            let end = end.clamp(start, all);
+            // From the fifth concealed frame on the level is the
+            // background estimate and the energy memory stands still.
+            let settled = self.celt_loss_count >= 5;
+            let decay = if self.celt_loss_count == 0 { 1.5 } else { 0.5 };
+            // Bins above the output Nyquist stay silent at a reduced
+            // output rate.
+            let bound = n / ds;
+            let mut freq = vec![0.0f64; channels * n];
+            let mut seed = energy.rng;
+            for c in 0..channels {
+                // The noise generator runs over every band up to the
+                // top of the layout; only the coded ones sound.
+                for band in start..all {
+                    let gain = if band >= end {
+                        0.0
+                    } else {
+                        let level = if settled {
+                            self.celt_background[c][band]
+                        } else {
+                            energy.old_band_e[c][band] -= decay;
+                            energy.old_band_e[c][band]
+                        };
+                        (level + crate::celt_coarse_energy::e_mean(band).unwrap_or(0.0))
+                            .min(32.0)
+                            .exp2()
+                    };
+                    let off = m * crate::celt_rate_alloc::band_edge(band) as usize;
+                    let len = m * crate::celt_rate_alloc::band_width(band) as usize;
+                    let slot = &mut freq[c * n + off..c * n + off + len];
+                    let norm = crate::celt_loss::noise_band(&mut seed, slot);
+                    let scale = if norm > 0.0 { gain / norm.sqrt() } else { 0.0 };
+                    for (j, v) in slot.iter_mut().enumerate() {
+                        *v = if off + j < bound { *v * scale } else { 0.0 };
+                    }
+                }
+            }
+            energy.rng = seed;
+            synth.synthesize_noise_dual(&freq, &mut celt_pcm, celt_flt.as_deref_mut());
+        }
+        self.celt_loss_count += 1;
         let per_channel = out.len() / channels.max(1);
         if let (Some(flt), Some(celt_flt)) = (flt, celt_flt.as_ref()) {
             for i in 0..per_channel {
@@ -2040,6 +2071,64 @@ impl OpusDecoder {
             }
         }
         self.clip_into(&sum, out, channels);
+        true
+    }
+
+    /// The CELT coded-band end (Table 55) of a frame of `bandwidth`.
+    fn celt_end_band(bandwidth: crate::toc::Bandwidth) -> usize {
+        match bandwidth {
+            crate::toc::Bandwidth::Nb => 13,
+            crate::toc::Bandwidth::Mb | crate::toc::Bandwidth::Wb => 17,
+            crate::toc::Bandwidth::Swb => 19,
+            crate::toc::Bandwidth::Fb => 21,
+        }
+    }
+
+    /// One concealed CELT-only frame of `frame_tenths_ms`
+    /// ([`Self::conceal_celt_layer`] over all bands up to `end`), or
+    /// `None` without a carried CELT state.
+    fn conceal_celt_only(
+        &mut self,
+        frame_tenths_ms: u16,
+        channels: usize,
+        end: usize,
+    ) -> Option<DualPcm> {
+        let mut pcm = vec![0i16; self.out_samples(frame_tenths_ms) * channels];
+        let mut flt = self.flt.is_some().then(|| vec![0f32; pcm.len()]);
+        self.conceal_celt_layer(
+            0,
+            end,
+            frame_tenths_ms,
+            channels,
+            &mut pcm,
+            flt.as_deref_mut(),
+        )
+        .then_some(DualPcm { pcm, flt })
+    }
+
+    /// The §4.5 transition fill out of a CELT-only frame without
+    /// redundancy: 5 ms of CELT-only concealment from the carried CELT
+    /// state, as the Appendix A decoder produces it (with the new
+    /// frame's band end, which only the noise branch reads). Worked out
+    /// on a copy: the listing's concealment advances its CELT state,
+    /// but every path from here resets that state before the next CELT
+    /// frame (or, with a redundant frame, never runs the fill), so the
+    /// carried state stays as it is. `None` without a CELT state.
+    fn celt_transition_fill(&mut self, channels: usize, end: usize) -> Option<DualPcm> {
+        let saved = (
+            self.celt_synth.clone(),
+            self.celt_energy.clone(),
+            self.celt_loss_count,
+            self.soft_clip.clone(),
+        );
+        let fill = self.conceal_celt_only(50, channels, end);
+        (
+            self.celt_synth,
+            self.celt_energy,
+            self.celt_loss_count,
+            self.soft_clip,
+        ) = saved;
+        fill
     }
 
     /// The §4.5 transition fill into a CELT-only frame without
@@ -2074,7 +2163,9 @@ impl OpusDecoder {
             // The fill is not part of the output timeline the soft
             // clipper tracks: leave its carried state untouched.
             let soft_clip = self.soft_clip.clone();
-            self.conceal_hybrid_celt_layer(tenths, ch, &mut out, flt.as_deref_mut());
+            let start = crate::celt_band_layout::HYBRID_FIRST_CODED_BAND;
+            let end = self.celt_last_end;
+            self.conceal_celt_layer(start, end, tenths, ch, &mut out, flt.as_deref_mut());
             self.soft_clip = soft_clip;
         }
         Some(DualPcm { pcm: out, flt })
@@ -2082,9 +2173,10 @@ impl OpusDecoder {
 
     /// One concealed frame of `frame_tenths_ms` in the given mode:
     /// the SILK-bearing modes extrapolate at the internal SILK rate
-    /// (plus the Hybrid CELT layer's decaying noise); CELT-only — and
-    /// any case without SILK state to continue — repeats the output
-    /// history's pitch period on the output-rate timeline.
+    /// (plus the Hybrid CELT layer's decaying noise); CELT-only runs
+    /// the CELT decoder's concealment on its carried state. Any case
+    /// without a state to continue repeats the output history's pitch
+    /// period on the output-rate timeline.
     fn conceal_frame(
         &mut self,
         mode: OperatingMode,
@@ -2094,9 +2186,20 @@ impl OpusDecoder {
         let per_channel = self.out_samples(frame_tenths_ms);
         let ch = channels as usize;
         let want_float = self.flt.is_some();
+        if mode == OperatingMode::CeltOnly {
+            // The CELT decoder's own concealment, on its carried state
+            // (it passes the soft clipper like a decoded CELT frame).
+            let end = self.celt_last_end;
+            if let Some(chunk) = self.conceal_celt_only(frame_tenths_ms, ch, end) {
+                // Keep the output-rate history continuous for a later
+                // output-history extrapolation.
+                self.plc.feed_decoded(&chunk.pcm, ch);
+                return chunk;
+            }
+        }
         if mode != OperatingMode::Hybrid {
-            // Only the Hybrid CELT layer passes the soft clipper here;
-            // any dip it carried ends with this frame.
+            // Only the CELT layer passes the soft clipper here; any dip
+            // it carried ends with this frame.
             self.soft_clip.reset();
         }
         if mode != OperatingMode::CeltOnly {
@@ -2105,7 +2208,9 @@ impl OpusDecoder {
                 let mut flt =
                     want_float.then(|| out.iter().map(|&s| f32::from(s)).collect::<Vec<_>>());
                 if mode == OperatingMode::Hybrid {
-                    self.conceal_hybrid_celt_layer(
+                    self.conceal_celt_layer(
+                        crate::celt_band_layout::HYBRID_FIRST_CODED_BAND,
+                        self.celt_last_end,
                         frame_tenths_ms,
                         ch,
                         &mut out,

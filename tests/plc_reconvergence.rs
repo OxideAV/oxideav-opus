@@ -11,8 +11,10 @@
 //! state pulled back onto the reference trajectory by the coded
 //! stream), identical in shape at every output rate.
 //!
-//! Measured (min over gated arms): SILK tail 52.1 dB, CELT tail
-//! 101.8 dB, Hybrid tail 53.0 dB — the same at 48 kHz and 16 kHz.
+//! Measured (min over gated arms): SILK and Hybrid bit-exact from
+//! `loss_end + 3` on, CELT 97.9 dB there and 101.8 dB in the tail.
+//! The CELT and Hybrid-CELT concealment follow the listing's
+//! (`celt_loss_concealment.rs` gates the concealed frames themselves).
 
 use oxideav_opus::OpusDecoder;
 
@@ -150,7 +152,7 @@ fn celt_loss_reconverges_on_the_reduced_timeline() {
         21,
         false,
         90.0,
-        40.0,
+        85.0,
         90.0,
     );
 }
@@ -164,7 +166,7 @@ fn hybrid_loss_reconverges_on_the_reduced_timeline() {
         21,
         true,
         0.0,
-        25.0,
-        45.0,
+        90.0,
+        90.0,
     );
 }

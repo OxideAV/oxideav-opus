@@ -135,6 +135,28 @@ ranges. `cbr-*.expected48.pcm` are the reference listing decoder's
 48 kHz decodes from packet 19 (mono) / 17 (stereo) on; they gate the
 §4.5 transition fill in `tests/mode_switch_seams.rs`.
 
+`celt-to-silk-mono.bits` (16 kb/s) and `celt-to-silk-stereo.bits`
+(20 kb/s) are the first 140 packets of hard-CBR reference-encoder
+streams (opaque invocation, 20 ms, swept-tone sources) that drop from
+NB CELT-only to NB SILK-only at packet 137 without §4.5.1 redundancy,
+in the demo capture format with final ranges.
+`celt-to-silk-*.expected48.pcm` are the reference listing decoder's
+48 kHz decodes of packets 135–139 (mono) / 135–138 (stereo); they
+gate the CELT-concealment transition fill in
+`tests/celt_loss_concealment.rs`.
+
+## CELT loss concealment captures
+
+`loss-celt-burst.bits` is the first 23 packets of a reference-encoder
+CELT-only stream (FB, 20 ms, mono speech, 64 kb/s VBR) with packet 12
+and packets 15–20 replaced by zero-length (lost) entries.
+`loss-celt-burst.expected48.pcm` is the reference listing decoder's
+48 kHz decode of packets 11–22 (its own concealment across the holes).
+`cv12-loss.expected48.pcm` is the same decoder's output for packets
+29–42 of `conformance/cv12-lowdelay-cvbr.bit` (5 ms stereo) with
+packet 30 and packets 34–39 dropped. Both drive
+`tests/celt_loss_concealment.rs`.
+
 ## §4.4 loss-pattern captures (round 450)
 
 `loss-silkwb.bits` / `loss-celt.bits` / `loss-hybrid.bits` are

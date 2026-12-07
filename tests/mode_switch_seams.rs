@@ -15,20 +15,18 @@
 //!   **bit-exact** whole-stream.
 //! * **CELT ↔ SILK / Hybrid** — non-normative; §4.5 "RECOMMENDED that
 //!   the decoder use a concealment technique (e.g., make use of a PLC
-//!   algorithm) to fill in the gap". The decoder extrapolates 5 ms
-//!   from the previous mode and crossfades it into the new-mode
-//!   frame's head (Figure 19 `P & …`).
-//!   - Into CELT-only the fill is the previous SILK-only / Hybrid
-//!     mode's own concealment, run on that mode's decoder states as
-//!     the listing does (SILK concealed over its 10 ms minimum, plus
-//!     the Hybrid CELT layer's concealment), so the seam sits at the
-//!     reference floor. Gated on the synthetic switches and on
-//!     hard-CBR libopus streams that switch mid-stream
+//!   algorithm) to fill in the gap". The decoder conceals 5 ms in the
+//!   previous mode and crossfades it into the new-mode frame's head
+//!   (Figure 19 `P & …`). The concealment is the previous mode's own,
+//!   run on that mode's decoder states as the listing does, so the
+//!   seam sits at the reference floor:
+//!   - Into CELT-only: the SILK concealment over its 10 ms minimum,
+//!     plus the Hybrid CELT layer's. Gated on the synthetic switches
+//!     and on hard-CBR libopus streams that switch mid-stream
 //!     (`cbr-*-to-celt-*.bits`).
-//!   - Out of CELT-only the fill extrapolates the output history, a
-//!     different concealment from the listing's; the gate is a
-//!     whole-stream floor that a hard switch fails (measured: hard
-//!     switch ≈ 27 dB; with the fill ≈ 40 dB).
+//!   - Out of CELT-only: the CELT concealment (pitch-periodic LPC
+//!     extension). Gated on the synthetic switch here and on real
+//!     streams in `celt_loss_concealment.rs`.
 
 use oxideav_opus::OpusDecoder;
 
@@ -133,19 +131,17 @@ fn silk_bandwidth_changes_are_bit_exact() {
 
 #[test]
 fn non_normative_switches_get_the_recommended_plc_fill() {
-    // CELT → SILK: a floor a hard switch fails (≈ 27 dB whole-stream);
-    // the fill removes the worst of the seam discontinuity even though
-    // the concealment algorithms differ between decoders. SILK / Hybrid
-    // → CELT: the fill is the previous mode's own concealment, as in
-    // the listing (measured: whole ≈ 99–100 dB, seam ≈ 84–87 dB; the
-    // output-history extrapolation it replaced gave ≈ 30 dB).
+    // The fill is the previous mode's own concealment, as in the
+    // listing (measured: whole ≈ 99–100 dB, seam ≈ 83–87 dB). The
+    // output-history extrapolation it replaced gave ≈ 30–40 dB whole,
+    // and a hard switch ≈ 27 dB.
     for (name, bits, expected, floor, seam_floor) in [
         (
             "celt->silkwb",
             include_bytes!("fixtures/switch-celt-to-silkwb.bits").as_slice(),
             include_bytes!("fixtures/switch-celt-to-silkwb.expected48.pcm").as_slice(),
-            32.0,
-            12.0,
+            90.0,
+            75.0,
         ),
         (
             "silkwb->celt",

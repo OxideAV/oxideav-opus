@@ -10,7 +10,8 @@
 //!
 //! * the §4.3.7 overlap-add memory (120 samples per channel),
 //! * the pre-de-emphasis signal history the §4.3.7.1 comb filter
-//!   reaches back into (up to 1024 samples per channel),
+//!   reaches back into (up to 1024 samples per channel; 2048 are
+//!   kept, the depth the §4.4 loss concealment searches for a pitch),
 //! * the post-filter parameter pair (previous / two-frames-back) that
 //!   drives the crossfaded filter transition at each frame head, and
 //! * the §4.3.7.2 one-pole de-emphasis memory.
@@ -51,8 +52,10 @@ use crate::celt_post_filter::POST_FILTER_TAPS;
 
 /// The §4.3.7.1 minimum comb-filter period.
 const COMB_MIN_PERIOD: usize = 15;
-/// The maximum comb-filter reach (history depth per channel).
-const COMB_MAX_PERIOD: usize = 1024;
+/// Signal history depth per channel: the comb filter reaches back at
+/// most 1026 samples, the §4.4 concealment's pitch search the full
+/// buffer.
+const HIST_LEN: usize = crate::celt_loss::DECODE_BUFFER;
 /// The §4.3.7.2 de-emphasis coefficient (the exact Q15 value
 /// `27853/32768`).
 const DEEMPH_COEF: f64 = 27853.0 / 32768.0;
@@ -66,8 +69,8 @@ pub struct CeltSynthesis {
     n: usize,
     /// §4.3.7 overlap memory, `channels * overlap`.
     overlap_mem: Vec<f64>,
-    /// Signal history for the comb filter (post-filtered,
-    /// pre-de-emphasis), `channels * (COMB_MAX_PERIOD + 2)`.
+    /// Signal history for the comb filter and the loss concealment
+    /// (post-filtered, pre-de-emphasis), `channels * HIST_LEN`.
     hist: Vec<f64>,
     /// §4.3.7.2 de-emphasis memory per channel.
     deemph_mem: Vec<f64>,
@@ -77,6 +80,11 @@ pub struct CeltSynthesis {
     pf_gain_old: f64,
     pf_tapset: usize,
     pf_tapset_old: usize,
+    /// §4.4 concealment: the pitch lag of the current loss run.
+    plc_pitch: usize,
+    /// §4.4 concealment: each channel's short-term predictor for the
+    /// current loss run.
+    plc_lpc: [[f64; crate::celt_loss::LPC_ORDER]; 2],
     /// Per-frame working buffers, kept between frames so steady-state
     /// synthesis allocates nothing.
     scratch: SynthScratch,
@@ -107,7 +115,7 @@ impl CeltSynthesis {
             channels,
             n,
             overlap_mem: vec![0.0; channels * CELT_OVERLAP_48K.min(n)],
-            hist: vec![0.0; channels * (COMB_MAX_PERIOD + 2)],
+            hist: vec![0.0; channels * HIST_LEN],
             deemph_mem: vec![0.0; channels],
             pf_period: 0,
             pf_period_old: 0,
@@ -115,6 +123,8 @@ impl CeltSynthesis {
             pf_gain_old: 0.0,
             pf_tapset: 0,
             pf_tapset_old: 0,
+            plc_pitch: 0,
+            plc_lpc: [[0.0; crate::celt_loss::LPC_ORDER]; 2],
             scratch: SynthScratch::default(),
         }
     }
@@ -148,7 +158,7 @@ impl CeltSynthesis {
     pub fn set_geometry(&mut self, channels: usize, n: usize) {
         if channels != self.channels {
             let overlap = CELT_OVERLAP_48K.min(self.n);
-            let hist_len = COMB_MAX_PERIOD + 2;
+            let hist_len = HIST_LEN;
             let pick = |per_len: usize, buf: &[f64], c: usize| -> Vec<f64> {
                 buf[c * per_len..(c + 1) * per_len].to_vec()
             };
@@ -186,6 +196,9 @@ impl CeltSynthesis {
             self.overlap_mem = om;
             self.hist = hi;
             self.deemph_mem = de;
+            if channels == 2 {
+                self.plc_lpc[1] = self.plc_lpc[0];
+            }
             self.channels = channels;
         }
         if n != self.n {
@@ -219,6 +232,8 @@ impl CeltSynthesis {
         self.pf_gain_old = 0.0;
         self.pf_tapset = 0;
         self.pf_tapset_old = 0;
+        self.plc_pitch = 0;
+        self.plc_lpc = Default::default();
     }
 
     /// Synthesize one frame: `freq` holds the per-channel planar
@@ -301,7 +316,7 @@ impl CeltSynthesis {
         let n = self.n;
         let overlap = CELT_OVERLAP_48K.min(n);
         let window = celt_overlap_window();
-        let hist_len = COMB_MAX_PERIOD + 2;
+        let hist_len = HIST_LEN;
 
         let (pf_period_new, pf_gain_new, pf_tapset_new) = match pf {
             Some(p) => (p.period, p.gain, p.tapset),
@@ -309,60 +324,9 @@ impl CeltSynthesis {
         };
 
         let mut scratch = std::mem::take(&mut self.scratch);
-        let n2 = n / blocks;
-        scratch.planar.clear();
-        scratch.planar.resize(self.channels * n, 0.0);
-        scratch.spec.resize(n2, 0.0);
-        scratch.time.resize(2 * n2, 0.0);
+        self.inverse_mdct(freq, blocks, &mut scratch);
         scratch.ext.resize(hist_len + n, 0.0);
-        let SynthScratch {
-            planar,
-            acc,
-            spec,
-            time,
-            ext,
-        } = &mut scratch;
-        for c in 0..self.channels {
-            // §4.3.7 inverse MDCT + windowed overlap-add.
-            acc.clear();
-            acc.resize(n + overlap, 0.0);
-            let pad = (n2 - overlap.min(n2)) / 2;
-            let block_overlap = overlap.min(n2);
-            for b in 0..blocks {
-                for (k, slot) in spec.iter_mut().enumerate() {
-                    *slot = freq[c * n + b + k * blocks];
-                }
-                // The O(N log N) kernel covers every Opus block size;
-                // the direct evaluation remains for any other length.
-                if !crate::celt_mdct_fast::imdct_unscaled(spec, time) {
-                    imdct_via_rotation(spec, time);
-                }
-                // The low-overlap window: zero pad, rising taper, flat
-                // middle, falling taper, zero pad. Only the nonzero
-                // span [pad, 2*n2 - pad) contributes.
-                let base = b * n2;
-                for s in 0..n2 + block_overlap {
-                    let t = pad + s;
-                    let w = if s < block_overlap {
-                        window[s]
-                    } else if s < n2 {
-                        1.0
-                    } else {
-                        window[n2 + block_overlap - 1 - s]
-                    };
-                    acc[base + s] += w * time[t];
-                }
-            }
-
-            // Emit N samples, thread the trailing overlap forward.
-            let om = &mut self.overlap_mem[c * overlap..(c + 1) * overlap];
-            let dst = &mut planar[c * n..(c + 1) * n];
-            dst.copy_from_slice(&acc[..n]);
-            for (j, o) in om.iter_mut().enumerate() {
-                dst[j] += *o;
-                *o = acc[n + j];
-            }
-        }
+        let SynthScratch { planar, ext, .. } = &mut scratch;
 
         // §4.3.7.1 post-filter over [history | frame], in place.
         let period0 = self.pf_period_old.max(COMB_MIN_PERIOD);
@@ -436,6 +400,212 @@ impl CeltSynthesis {
             self.deemph_mem[c] = mem;
         }
         self.scratch = scratch;
+    }
+
+    /// §4.3.7 inverse MDCT of `freq` (`blocks` interleaved blocks per
+    /// channel) with the windowed overlap-add against the carried
+    /// overlap memory, which takes the new trailing overlap. Leaves the
+    /// frame's `channels * n` samples (before the post-filter) in
+    /// `scratch.planar`.
+    fn inverse_mdct(&mut self, freq: &[f64], blocks: usize, scratch: &mut SynthScratch) {
+        let n = self.n;
+        let overlap = CELT_OVERLAP_48K.min(n);
+        let window = celt_overlap_window();
+        let n2 = n / blocks;
+        scratch.planar.clear();
+        scratch.planar.resize(self.channels * n, 0.0);
+        scratch.spec.resize(n2, 0.0);
+        scratch.time.resize(2 * n2, 0.0);
+        let SynthScratch {
+            planar,
+            acc,
+            spec,
+            time,
+            ..
+        } = scratch;
+        for c in 0..self.channels {
+            // §4.3.7 inverse MDCT + windowed overlap-add.
+            acc.clear();
+            acc.resize(n + overlap, 0.0);
+            let pad = (n2 - overlap.min(n2)) / 2;
+            let block_overlap = overlap.min(n2);
+            for b in 0..blocks {
+                for (k, slot) in spec.iter_mut().enumerate() {
+                    *slot = freq[c * n + b + k * blocks];
+                }
+                // The O(N log N) kernel covers every Opus block size;
+                // the direct evaluation remains for any other length.
+                if !crate::celt_mdct_fast::imdct_unscaled(spec, time) {
+                    imdct_via_rotation(spec, time);
+                }
+                // The low-overlap window: zero pad, rising taper, flat
+                // middle, falling taper, zero pad. Only the nonzero
+                // span [pad, 2*n2 - pad) contributes.
+                let base = b * n2;
+                for s in 0..n2 + block_overlap {
+                    let t = pad + s;
+                    let w = if s < block_overlap {
+                        window[s]
+                    } else if s < n2 {
+                        1.0
+                    } else {
+                        window[n2 + block_overlap - 1 - s]
+                    };
+                    acc[base + s] += w * time[t];
+                }
+            }
+
+            // Emit N samples, thread the trailing overlap forward.
+            let om = &mut self.overlap_mem[c * overlap..(c + 1) * overlap];
+            let dst = &mut planar[c * n..(c + 1) * n];
+            dst.copy_from_slice(&acc[..n]);
+            for (j, o) in om.iter_mut().enumerate() {
+                dst[j] += *o;
+                *o = acc[n + j];
+            }
+        }
+    }
+
+    /// §4.3.7.2 de-emphasis of the planar frame `planar` into the
+    /// interleaved `wide` output (rounded, unsaturated) and, when
+    /// given, its unrounded `float` twin.
+    fn deemphasize_dual(
+        &mut self,
+        planar: &[f64],
+        wide: &mut [i32],
+        mut float: Option<&mut [f32]>,
+    ) {
+        let channels = self.channels;
+        for c in 0..channels {
+            let mut mem = self.deemph_mem[c];
+            for j in 0..self.n {
+                let tmp = planar[c * self.n + j] + mem;
+                mem = DEEMPH_COEF * tmp;
+                wide[j * channels + c] = sig_to_i32(tmp);
+                if let Some(f) = float.as_deref_mut() {
+                    f[j * channels + c] = tmp as f32;
+                }
+            }
+            self.deemph_mem[c] = mem;
+        }
+    }
+
+    /// §4.4 concealment, noise branch: synthesize the frame spectrum
+    /// `freq` (one long block per channel; the caller builds the shaped
+    /// noise) through the inverse MDCT and overlap-add, with no
+    /// post-filter and the post-filter parameters left as they are.
+    /// As in the reference listing, the frame overwrites the newest
+    /// `n` samples of the signal history instead of extending it.
+    pub(crate) fn synthesize_noise_dual(
+        &mut self,
+        freq: &[f64],
+        wide: &mut [i32],
+        float: Option<&mut [f32]>,
+    ) {
+        debug_assert_eq!(freq.len(), self.channels * self.n);
+        debug_assert_eq!(wide.len(), self.channels * self.n);
+        let n = self.n;
+        let mut scratch = std::mem::take(&mut self.scratch);
+        self.inverse_mdct(freq, 1, &mut scratch);
+        for c in 0..self.channels {
+            let hist = &mut self.hist[c * HIST_LEN..(c + 1) * HIST_LEN];
+            hist[HIST_LEN - n..].copy_from_slice(&scratch.planar[c * n..(c + 1) * n]);
+        }
+        self.deemphasize_dual(&scratch.planar, wide, float);
+        self.scratch = scratch;
+    }
+
+    /// §4.4 concealment, pitch branch: continue the signal history by
+    /// one frame of the periodic extension
+    /// ([`crate::celt_loss::extend_channel`]). The first frame of a
+    /// loss run (`first`) searches the pitch and fits the predictors;
+    /// later ones reuse them at a 0.8 fade.
+    ///
+    /// The extension runs past the frame: its tail is folded with the
+    /// MDCT window into the overlap memory (time-domain aliasing
+    /// cancellation, so it blends into the next frame) after a
+    /// pre-filter that the next frame's post-filter undoes. The
+    /// extension itself is not post-filtered, and the post-filter
+    /// parameters carry over unchanged. As in the reference listing,
+    /// only the newest [`crate::celt_loss::MAX_PERIOD`] samples of the
+    /// history move along.
+    pub(crate) fn conceal_pitch_dual(
+        &mut self,
+        first: bool,
+        wide: &mut [i32],
+        float: Option<&mut [f32]>,
+    ) {
+        use crate::celt_loss::{MAX_PERIOD, extend_channel, find_loss_pitch, lpc_from_history};
+        debug_assert_eq!(wide.len(), self.channels * self.n);
+        let n = self.n;
+        let channels = self.channels;
+        let overlap = CELT_OVERLAP_48K.min(n);
+        let window = celt_overlap_window();
+        // A run that reaches this branch without a pitch (its earlier
+        // frames concealed elsewhere) starts here.
+        let first = first || self.plc_pitch == 0;
+        if first {
+            let hists: Vec<&[f64]> = self
+                .hist
+                .as_chunks::<HIST_LEN>()
+                .0
+                .iter()
+                .map(|h| &h[..])
+                .collect();
+            self.plc_pitch = find_loss_pitch(&hists);
+        }
+        let fade = if first { 1.0 } else { 0.8 };
+        let pitch = self.plc_pitch;
+        let taps = POST_FILTER_TAPS[self.pf_tapset];
+        let gain = -self.pf_gain;
+        let period = self.pf_period;
+        let mut planar = vec![0.0f64; channels * n];
+        for c in 0..channels {
+            let hist = &mut self.hist[c * HIST_LEN..(c + 1) * HIST_LEN];
+            let recent_at = HIST_LEN - MAX_PERIOD;
+            if first {
+                self.plc_lpc[c] = lpc_from_history(&hist[recent_at..], &window);
+            }
+            let e = extend_channel(
+                &hist[recent_at..],
+                &self.plc_lpc[c],
+                pitch,
+                fade,
+                n + 2 * overlap,
+            );
+            hist.copy_within(recent_at + n.., recent_at);
+            hist[HIST_LEN - n..].copy_from_slice(&e[..n]);
+
+            // Fold the extension's tail with the window (TDAC).
+            let mut tail = vec![0.0f64; overlap];
+            for i in 0..overlap / 2 {
+                let tmp = window[i] * e[n + overlap - 1 - i] + window[overlap - 1 - i] * e[n + i];
+                tail[i] = window[overlap - 1 - i] * tmp;
+                tail[overlap - 1 - i] = window[i] * tmp;
+            }
+            // Pre-filter it (an FIR over [history | folded tail]).
+            let om = &mut self.overlap_mem[c * overlap..(c + 1) * overlap];
+            if gain == 0.0 {
+                om.copy_from_slice(&tail);
+            } else {
+                let x = |k: isize| -> f64 {
+                    if k < 0 {
+                        hist[(HIST_LEN as isize + k) as usize]
+                    } else {
+                        tail[k as usize]
+                    }
+                };
+                for (i, o) in om.iter_mut().enumerate() {
+                    let at = i as isize - period as isize;
+                    *o = tail[i]
+                        + gain * taps[0] * x(at)
+                        + gain * taps[1] * (x(at - 1) + x(at + 1))
+                        + gain * taps[2] * (x(at - 2) + x(at + 2));
+                }
+            }
+            planar[c * n..(c + 1) * n].copy_from_slice(&e[..n]);
+        }
+        self.deemphasize_dual(&planar, wide, float);
     }
 }
 
