@@ -219,27 +219,31 @@ fn parse_code3(body: &[u8], frame_size_tenths_ms: u16) -> Result<(Vec<&[u8]>, us
     // length byte. The header bytes used to encode the chain are part
     // of P (the total bytes "added to the packet" budget), per the
     // RFC's definition.
+    //
+    // R6/R7: P MUST be no more than N - 2 (`body.len() - 1`, the
+    // bytes after the frame-count byte). Following RFC 8251 §4 the
+    // chain is checked against that remaining budget *as it is read*
+    // (each header byte and each padding contribution is deducted
+    // immediately) rather than summed first, so a pathological chain
+    // can never overflow the accumulator — even on 32-bit targets with
+    // a > 16 MB packet.
+    let mut budget = body.len() - 1;
     let mut padding_bytes: usize = 0;
-    let mut padding_header_bytes: usize = 0;
     if p_bit {
         loop {
-            let byte = *body.get(cursor).ok_or(Error::MalformedPacket)? as usize;
+            // `budget` is the bytes left after the cursor minus the
+            // padding tail claimed so far; the header byte must fit in
+            // it (it may not overlap the claimed tail).
+            budget = budget.checked_sub(1).ok_or(Error::MalformedPacket)?;
+            let byte = body[cursor];
             cursor += 1;
-            padding_header_bytes += 1;
-            if byte == 255 {
-                padding_bytes += 254;
-            } else {
-                padding_bytes += byte;
+            let add = if byte == 255 { 254 } else { usize::from(byte) };
+            budget = budget.checked_sub(add).ok_or(Error::MalformedPacket)?;
+            padding_bytes += add;
+            if byte != 255 {
                 break;
             }
         }
-    }
-    let total_padding = padding_bytes + padding_header_bytes;
-    // R6/R7: P (header bytes + padding bytes themselves) MUST be no
-    // more than N - 2. Here body.len() = N - 1, so P MUST be no more
-    // than body.len() - 1.
-    if total_padding + 1 > body.len() {
-        return Err(Error::MalformedPacket);
     }
 
     let m = m as usize;
@@ -521,11 +525,16 @@ mod tests {
 
     #[test]
     fn code3_cbr_rejects_non_multiple_of_m_per_r6() {
-        // M = 3 but only 5 payload bytes -> not a multiple of 3.
-        let fc = 3 << 2;
+        // M = 3 (60 ms at 20 ms frames, so R5 holds) but only 5
+        // payload bytes -> not a multiple of 3.
+        let fc = 3;
         let mut packet = vec![toc(15, false, 3), fc];
         packet.extend_from_slice(&[0; 5]);
         assert_eq!(OpusPacket::parse(&packet), Err(Error::MalformedPacket));
+        // 6 payload bytes is a multiple: accepted (pins that the
+        // rejection above is R6, not some other rule).
+        packet.push(0);
+        assert_eq!(OpusPacket::parse(&packet).unwrap().frame_count(), 3);
     }
 
     #[test]

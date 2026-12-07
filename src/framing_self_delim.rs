@@ -197,16 +197,20 @@ fn parse_sd_code3<'a>(
     let m = m as usize;
 
     // §3.2.5 padding-length chain (255 chains; the trailing byte
-    // 0..=254 closes the chain).
+    // 0..=254 closes the chain). R6/R7: the chain and the padding it
+    // announces must fit in the buffer; per RFC 8251 §4 that is
+    // checked as the chain is read, so the accumulator can never
+    // overflow (or grow past the input size) on a pathological chain.
     let mut padding_bytes: usize = 0;
     if p_bit {
         loop {
-            let byte = *buffer.get(*cursor).ok_or(Error::MalformedPacket)? as usize;
+            let byte = *buffer.get(*cursor).ok_or(Error::MalformedPacket)?;
             *cursor += 1;
-            if byte == 255 {
-                padding_bytes += 254;
-            } else {
-                padding_bytes += byte;
+            padding_bytes += if byte == 255 { 254 } else { usize::from(byte) };
+            if padding_bytes > buffer.len() - *cursor {
+                return Err(Error::MalformedPacket);
+            }
+            if byte != 255 {
                 break;
             }
         }
@@ -496,8 +500,12 @@ mod tests {
 
     #[test]
     fn code3_frame_count_above_48_rejected() {
-        let fc = 49u8 << 2;
-        let bytes = [toc_byte(0, false, 3), fc, 1, 0xAA];
+        // §3.2.5 Figure 5: M is the low six bits, so 49 is written
+        // as-is. Config 16 = CELT 2.5 ms, where 48 frames is exactly
+        // the R5 limit: M = 48 parses, M = 49 does not.
+        let ok = [toc_byte(16, false, 3), 48, 0];
+        assert_eq!(parse_self_delimited(&ok).unwrap().packet.frame_count(), 48);
+        let bytes = [toc_byte(16, false, 3), 49, 0];
         assert_eq!(parse_self_delimited(&bytes), Err(Error::MalformedPacket));
     }
 
