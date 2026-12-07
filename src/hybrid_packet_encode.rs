@@ -46,9 +46,7 @@ use crate::silk_excitation::SilkFrameSize;
 use crate::silk_frame::{StereoPredictionWeights, StereoWeightSymbols};
 use crate::silk_header::{PerFrameLbrr, SilkChannelHeader, SilkHeaderBits};
 use crate::silk_resampler::{SilkChannelPath, SilkUpsampler};
-use crate::silk_stereo::{
-    StereoDownmixState, StereoWeightsQ13, estimate_stereo_weights, stereo_lr_to_ms,
-};
+use crate::silk_stereo::{StereoDownmixState, StereoWeightsQ13, stereo_lr_to_ms};
 use crate::toc::{Bandwidth, FrameCountCode, Mode, OpusTocByte};
 use std::sync::Arc;
 
@@ -1587,7 +1585,12 @@ impl HybridEncoderStereo {
         let mid_raw: Vec<f32> = l16.iter().zip(r16).map(|(&a, &b)| (a + b) / 2.0).collect();
         let side_raw: Vec<f32> = l16.iter().zip(r16).map(|(&a, &b)| (a - b) / 2.0).collect();
         let mid_next = mid_raw[flen - 1];
-        let target = estimate_stereo_weights(&mid_raw, &side_raw, self.prev_mid, mid_next)?;
+        let target = crate::silk_encoder::estimate_stereo_weights_ridge(
+            &mid_raw,
+            &side_raw,
+            self.prev_mid,
+            mid_next,
+        )?;
         let weight_symbols = self.mid.quantize_stereo_weights(StereoPredictionWeights {
             w0_q13: target.w0_q13,
             w1_q13: target.w1_q13,

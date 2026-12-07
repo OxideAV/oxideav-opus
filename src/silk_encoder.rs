@@ -2697,12 +2697,8 @@ impl SilkEncoderStereo {
                 Some((a, b)) => (a + b) / 2.0,
                 None => mid_raw[flen - 1],
             };
-            let target = crate::silk_stereo::estimate_stereo_weights(
-                &mid_raw,
-                &side_raw,
-                self.prev_mid,
-                mid_next,
-            )?;
+            let target =
+                estimate_stereo_weights_ridge(&mid_raw, &side_raw, self.prev_mid, mid_next)?;
             let weight_symbols = self.mid.quantize_stereo_weights(StereoPredictionWeights {
                 w0_q13: target.w0_q13,
                 w1_q13: target.w1_q13,
@@ -3101,6 +3097,62 @@ fn prediction_gain(a: &[f32]) -> f64 {
         }
     }
     energy.sqrt()
+}
+
+/// Ridge weight of [`estimate_stereo_weights_ridge`], as a fraction of
+/// the mid frame energy added to both diagonal terms.
+const STEREO_RIDGE: f64 = 0.05;
+
+/// The §5.2.2 side-from-mid prediction weights for one frame: the
+/// least-squares fit of [`crate::silk_stereo::estimate_stereo_weights`]
+/// with a ridge term. The low-passed mid and the mid itself are nearly
+/// collinear on low-frequency content (speech), and the plain normal
+/// equations then answer with large opposite weights that cancel on
+/// the input — but not on the coded mid, whose quantization noise the
+/// decoder's prediction scales into the left/right difference. The
+/// ridge (a fraction of the mid energy on the diagonal, what a mid
+/// coding noise at that relative level adds to the normal equations)
+/// keeps the weights at the size the coded mid can support.
+pub(crate) fn estimate_stereo_weights_ridge(
+    mid: &[f32],
+    side_raw: &[f32],
+    prev_mid: f32,
+    mid_next: f32,
+) -> Result<crate::silk_stereo::StereoWeightsQ13, Error> {
+    let n2 = mid.len();
+    if n2 == 0 || side_raw.len() != n2 {
+        return Err(Error::MalformedPacket);
+    }
+    let (mut pp, mut pm, mut mm, mut ps, mut ms) = (0f64, 0f64, 0f64, 0f64, 0f64);
+    for k in 0..n2 {
+        let m_km1 = f64::from(if k >= 1 { mid[k - 1] } else { prev_mid });
+        let m_kp1 = f64::from(if k + 1 < n2 { mid[k + 1] } else { mid_next });
+        let m = f64::from(mid[k]);
+        let p0 = (m_km1 + 2.0 * m + m_kp1) / 4.0;
+        let s = f64::from(side_raw[k]);
+        pp += p0 * p0;
+        pm += p0 * m;
+        mm += m * m;
+        ps += p0 * s;
+        ms += m * s;
+    }
+    let ridge = STEREO_RIDGE * mm;
+    let (pp, mm) = (pp + ridge, mm + ridge);
+    let det = pp * mm - pm * pm;
+    if det.abs() < 1e-12 {
+        return Ok(crate::silk_stereo::StereoWeightsQ13::default());
+    }
+    let w0 = (ps * mm - ms * pm) / det;
+    let w1 = (ms * pp - ps * pm) / det;
+    let to_q13 = |w: f64| {
+        (w * 8192.0)
+            .round()
+            .clamp(-(1 << 30) as f64, (1 << 30) as f64) as i32
+    };
+    Ok(crate::silk_stereo::StereoWeightsQ13 {
+        w0_q13: to_q13(w0),
+        w1_q13: to_q13(w1),
+    })
 }
 
 /// Table 13 delta-gain PDF (§4.2.7.4), in 1/256 units.

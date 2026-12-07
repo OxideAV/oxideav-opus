@@ -92,10 +92,10 @@ fn low_rate_streams_keep_the_rfc_chirps() {
     let cases: [(&str, usize, Mode, u32, bool, u64); 6] = [
         ("speech", 1, Mode::SilkOnly, 16, true, 0x8b33_48bd_6e19_d2ab),
         ("music", 1, Mode::SilkOnly, 12, false, 0x9377_fcb5_dd13_9263),
-        ("speech", 2, Mode::SilkOnly, 32, true, 0xbf9e_8ec2_181c_a302),
+        ("speech", 2, Mode::SilkOnly, 32, true, 0x7739_db8e_c13e_ae27),
         ("speech", 1, Mode::Hybrid, 24, true, 0x6942_c6aa_a2a6_768d),
         ("music", 1, Mode::Hybrid, 16, false, 0x5051_4f68_e29b_a525),
-        ("music", 2, Mode::Hybrid, 32, true, 0xffac_e03e_adf0_3e56),
+        ("music", 2, Mode::Hybrid, 32, true, 0x8253_793b_113e_a5df),
     ];
     let mut bad = Vec::new();
     for (signal, ch, mode, kbps, vbr, want) in cases {
