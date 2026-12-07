@@ -125,6 +125,16 @@ PLC fill on the non-normative CELT ↔ SILK/Hybrid switches (Figure 19
 `P`). `switch-*.expected48.pcm` are the reference listing decoder's
 48 kHz decodes; they drive `tests/mode_switch_seams.rs`.
 
+`cbr-hybrid-to-celt-mono.bits` (26 packets, 16 kb/s, switch at packet
+23), `cbr-hybrid-to-celt-stereo.bits` (24 packets, 20 kb/s, switch at
+20) and `cbr-silkwb-to-celt-stereo.bits` (24 packets, 24 kb/s, switch
+at 20) are the heads of hard-CBR reference-encoder streams (opaque
+invocation, 20 ms) that drop from Hybrid / WB SILK to CELT-only
+without §4.5.1 redundancy, in the demo capture format with final
+ranges. `cbr-*.expected48.pcm` are the reference listing decoder's
+48 kHz decodes from packet 19 (mono) / 17 (stereo) on; they gate the
+§4.5 transition fill in `tests/mode_switch_seams.rs`.
+
 ## §4.4 loss-pattern captures (round 450)
 
 `loss-silkwb.bits` / `loss-celt.bits` / `loss-hybrid.bits` are

@@ -573,12 +573,13 @@ pub struct OpusDecoder {
     hybrid_to_silk_flush: Option<bool>,
     /// §4.5 non-normative mode transition (CELT-only ↔ SILK-only /
     /// Hybrid) without redundancy: the recommended PLC "fill in the
-    /// gap" — 5 ms extrapolated from the previous mode's output,
-    /// crossfaded into the head of the new-mode frame unless that
-    /// frame turns out to carry §4.5.1 redundancy. Holds the previous
-    /// mode's concealment flavor; consumed by the packet's first
-    /// frame.
-    transition_fill: Option<crate::plc::PlcFlavor>,
+    /// gap" — 5 ms of the previous mode's concealment, crossfaded
+    /// into the head of the new-mode frame unless that frame turns out
+    /// to carry §4.5.1 redundancy. Into CELT-only it is concealed up
+    /// front from the SILK / Hybrid decoder states (before the CELT
+    /// reset drops them); otherwise it holds the flavor to extrapolate
+    /// the output history with. Consumed by the packet's first frame.
+    transition_fill: Option<TransitionFill>,
     /// Range-coder state (`rng`) of the main coder at the end of the
     /// frame being decoded — the per-frame half of the §6 "final range
     /// decoder state".
@@ -900,10 +901,11 @@ impl OpusDecoder {
         let channels = routing.channel_count();
         let per_frame_samples = self.out_samples(routing.frame_size_tenths_ms);
 
-        self.apply_boundary_resets(routing.operating_mode, true);
-
         // §4.5 seam bookkeeping for the packet's first frame (all frames
         // of a packet share a mode, so only the first can transition).
+        // The transition fill is worked out BEFORE the boundary resets:
+        // it extrapolates the previous mode's decoder states, which a
+        // SILK/Hybrid→CELT reset is about to drop.
         self.hybrid_to_silk_flush = None;
         self.transition_fill = None;
         if let Some(prev) = self.prev_mode {
@@ -923,12 +925,30 @@ impl OpusDecoder {
             let from_celt = routing.operating_mode != OperatingMode::CeltOnly
                 && prev == OperatingMode::CeltOnly;
             if to_celt || from_celt {
-                self.transition_fill = Some(match prev {
+                let flavor = match prev {
                     OperatingMode::CeltOnly => crate::plc::PlcFlavor::Celt,
                     _ => crate::plc::PlcFlavor::Silk,
+                };
+                // Into CELT-only the fill is the previous SILK-only /
+                // Hybrid mode's own concealment (the Appendix A
+                // decoder's transition path), when its states allow
+                // it and the frame is a coded one (a frame of at most
+                // one byte is concealed outright and takes no fill).
+                let coded_head = parsed.frames().first().is_some_and(|f| f.len() > 1);
+                let ready = (to_celt && coded_head)
+                    .then(|| {
+                        let tenths = routing.frame_size_tenths_ms.min(50);
+                        self.conceal_transition_fill(prev, tenths, channels)
+                    })
+                    .flatten();
+                self.transition_fill = Some(match ready {
+                    Some(fill) => TransitionFill::Ready(fill),
+                    None => TransitionFill::Extrapolate(flavor),
                 });
             }
         }
+
+        self.apply_boundary_resets(routing.operating_mode, true);
 
         self.last_channels = Some(channels);
         self.prev_mode = Some(routing.operating_mode);
@@ -1054,14 +1074,18 @@ impl OpusDecoder {
         }
 
         // §4.5 recommended PLC fill for a non-normative transition: 5 ms
-        // extrapolated from the previous mode's output, BEFORE this
-        // frame's output joins the history.
+        // of the previous mode's concealment (already concealed from
+        // its decoder states, or extrapolated from its output BEFORE
+        // this frame's output joins the history).
         let want_float = self.flt.is_some();
-        let fill = self.transition_fill.take().and_then(|flavor| {
-            let f5 = self.out_samples(50);
-            self.plc
-                .extrapolate_dual(f5, channels as usize, flavor, want_float)
-                .map(|(pcm, flt)| DualPcm { pcm, flt })
+        let fill = self.transition_fill.take().and_then(|fill| match fill {
+            TransitionFill::Ready(fill) => Some(fill),
+            TransitionFill::Extrapolate(flavor) => {
+                let f5 = self.out_samples(50);
+                self.plc
+                    .extrapolate_dual(f5, channels as usize, flavor, want_float)
+                    .map(|(pcm, flt)| DualPcm { pcm, flt })
+            }
         });
 
         let start = pcm.len();
@@ -1949,7 +1973,7 @@ impl OpusDecoder {
         };
         let n = output_samples_per_channel(frame_tenths_ms);
         let m = n / 120;
-        if !matches!(m, 4 | 8) {
+        if !matches!(m, 1 | 2 | 4 | 8) {
             return;
         }
         synth.set_geometry(channels, n);
@@ -2016,6 +2040,44 @@ impl OpusDecoder {
             }
         }
         self.clip_into(&sum, out, channels);
+    }
+
+    /// The §4.5 transition fill into a CELT-only frame without
+    /// redundancy, from a SILK-only or Hybrid predecessor: the previous
+    /// mode's concealment of `tenths` (5 ms, or 2.5 ms for a 2.5 ms
+    /// frame), exactly as the Appendix A decoder produces it — the SILK
+    /// layer concealed over its 10 ms minimum and cut to length, plus
+    /// (after Hybrid) the CELT layer's concealment of that length on
+    /// the carried CELT state. The states advance as they do there;
+    /// the CELT reset that follows discards the CELT side.
+    ///
+    /// `None` when there is no SILK state of this layout to conceal
+    /// from (the caller falls back to the output-history extrapolation).
+    fn conceal_transition_fill(
+        &mut self,
+        prev: OperatingMode,
+        tenths: u16,
+        channels: u8,
+    ) -> Option<DualPcm> {
+        let ch = channels as usize;
+        let mut silk = vec![0i16; self.out_samples(100) * ch];
+        if !self.conceal_silk_layer(100, channels, &mut silk) {
+            return None;
+        }
+        silk.truncate(self.out_samples(tenths) * ch);
+        let mut out = silk;
+        let mut flt = self
+            .flt
+            .is_some()
+            .then(|| out.iter().map(|&s| f32::from(s)).collect::<Vec<_>>());
+        if prev == OperatingMode::Hybrid {
+            // The fill is not part of the output timeline the soft
+            // clipper tracks: leave its carried state untouched.
+            let soft_clip = self.soft_clip.clone();
+            self.conceal_hybrid_celt_layer(tenths, ch, &mut out, flt.as_deref_mut());
+            self.soft_clip = soft_clip;
+        }
+        Some(DualPcm { pcm: out, flt })
     }
 
     /// One concealed frame of `frame_tenths_ms` in the given mode:
@@ -3182,9 +3244,19 @@ impl OutSample for f32 {
     }
 }
 
+/// The pending §4.5 transition fill for the head of a new-mode frame.
+#[derive(Debug, Clone)]
+enum TransitionFill {
+    /// Extrapolate the output history with this concealment flavor.
+    Extrapolate(crate::plc::PlcFlavor),
+    /// Already concealed from the previous mode's decoder states.
+    Ready(DualPcm),
+}
+
 /// One stretch of output in both renderings: the i16 samples and,
 /// during a float decode, their unquantised twin (16-bit amplitude
 /// scale; `None` when no float decode is running).
+#[derive(Debug, Clone)]
 struct DualPcm {
     pcm: Vec<i16>,
     flt: Option<Vec<f32>>,

@@ -17,10 +17,18 @@
 //!   the decoder use a concealment technique (e.g., make use of a PLC
 //!   algorithm) to fill in the gap". The decoder extrapolates 5 ms
 //!   from the previous mode and crossfades it into the new-mode
-//!   frame's head (Figure 19 `P & …`). Concealment algorithms are
-//!   implementation choices, so the gate is a whole-stream floor that
-//!   a hard switch fails (measured: hard switch ≈ 27 dB; with the
-//!   fill 34–40 dB; everything away from the seam at ≥ 97 dB).
+//!   frame's head (Figure 19 `P & …`).
+//!   - Into CELT-only the fill is the previous SILK-only / Hybrid
+//!     mode's own concealment, run on that mode's decoder states as
+//!     the listing does (SILK concealed over its 10 ms minimum, plus
+//!     the Hybrid CELT layer's concealment), so the seam sits at the
+//!     reference floor. Gated on the synthetic switches and on
+//!     hard-CBR libopus streams that switch mid-stream
+//!     (`cbr-*-to-celt-*.bits`).
+//!   - Out of CELT-only the fill extrapolates the output history, a
+//!     different concealment from the listing's; the gate is a
+//!     whole-stream floor that a hard switch fails (measured: hard
+//!     switch ≈ 27 dB; with the fill ≈ 40 dB).
 
 use oxideav_opus::OpusDecoder;
 
@@ -125,27 +133,33 @@ fn silk_bandwidth_changes_are_bit_exact() {
 
 #[test]
 fn non_normative_switches_get_the_recommended_plc_fill() {
-    // Floors a hard switch fails (≈ 27 dB whole-stream): the fill
-    // removes the worst of the seam discontinuity even though the
-    // concealment algorithms differ between decoders.
-    for (name, bits, expected, floor) in [
+    // CELT → SILK: a floor a hard switch fails (≈ 27 dB whole-stream);
+    // the fill removes the worst of the seam discontinuity even though
+    // the concealment algorithms differ between decoders. SILK / Hybrid
+    // → CELT: the fill is the previous mode's own concealment, as in
+    // the listing (measured: whole ≈ 99–100 dB, seam ≈ 84–87 dB; the
+    // output-history extrapolation it replaced gave ≈ 30 dB).
+    for (name, bits, expected, floor, seam_floor) in [
         (
             "celt->silkwb",
             include_bytes!("fixtures/switch-celt-to-silkwb.bits").as_slice(),
             include_bytes!("fixtures/switch-celt-to-silkwb.expected48.pcm").as_slice(),
             32.0,
+            12.0,
         ),
         (
             "silkwb->celt",
             include_bytes!("fixtures/switch-silkwb-to-celt.bits").as_slice(),
             include_bytes!("fixtures/switch-silkwb-to-celt.expected48.pcm").as_slice(),
-            30.0,
+            90.0,
+            75.0,
         ),
         (
             "hybrid->celt",
             include_bytes!("fixtures/switch-hybrid-to-celt.bits").as_slice(),
             include_bytes!("fixtures/switch-hybrid-to-celt.expected48.pcm").as_slice(),
-            30.0,
+            90.0,
+            75.0,
         ),
     ] {
         let (ours, want) = decode_switch(bits, expected);
@@ -161,6 +175,81 @@ fn non_normative_switches_get_the_recommended_plc_fill() {
         );
         assert!(pre >= 90.0, "{name}: pre-seam {pre:.1} dB");
         assert!(post >= 90.0, "{name}: post-seam {post:.1} dB");
-        assert!(seam >= 12.0, "{name}: seam {seam:.1} dB");
+        assert!(seam >= seam_floor, "{name}: seam {seam:.1} dB");
+    }
+}
+
+/// Decode the first `packets` packets of a hard-CBR capture with their
+/// final ranges checked, and return the output from packet `first` on
+/// (interleaved, 48 kHz).
+fn decode_capture_tail(bits: &[u8], channels: u8, first: usize) -> Vec<i16> {
+    let mut off = 0usize;
+    let mut dec = OpusDecoder::new();
+    let mut pcm = Vec::new();
+    let mut k = 0usize;
+    while off + 8 <= bits.len() {
+        let len = u32::from_be_bytes(bits[off..off + 4].try_into().unwrap()) as usize;
+        let rng = u32::from_be_bytes(bits[off + 4..off + 8].try_into().unwrap());
+        off += 8;
+        let out = dec
+            .decode_packet(&bits[off..off + len])
+            .unwrap_or_else(|e| panic!("packet {k}: {e:?}"));
+        off += len;
+        assert_eq!(out.channels, channels, "packet {k}");
+        assert_eq!(dec.final_range(), rng, "packet {k}: final range");
+        if k >= first {
+            pcm.extend_from_slice(&out.pcm);
+        }
+        k += 1;
+    }
+    assert_eq!(off, bits.len(), "trailing bytes in the capture");
+    pcm
+}
+
+#[test]
+fn cbr_switches_into_celt_match_the_reference_fill() {
+    // Hard-CBR libopus streams (16–24 kb/s) that drop from Hybrid or
+    // SILK-only to CELT-only with no §4.5.1 redundancy. The expected
+    // output is the reference listing decoder's from packet `first`
+    // on, covering a few frames each side of the switch. Before the
+    // fill used the previous mode's concealment the switch frame sat
+    // at 5–15 dB.
+    for (name, bits, expected, channels, first, switch) in [
+        (
+            "hybrid->celt mono",
+            include_bytes!("fixtures/cbr-hybrid-to-celt-mono.bits").as_slice(),
+            include_bytes!("fixtures/cbr-hybrid-to-celt-mono.expected48.pcm").as_slice(),
+            1u8,
+            19usize,
+            23usize,
+        ),
+        (
+            "hybrid->celt stereo",
+            include_bytes!("fixtures/cbr-hybrid-to-celt-stereo.bits").as_slice(),
+            include_bytes!("fixtures/cbr-hybrid-to-celt-stereo.expected48.pcm").as_slice(),
+            2,
+            17,
+            20,
+        ),
+        (
+            "silkwb->celt stereo",
+            include_bytes!("fixtures/cbr-silkwb-to-celt-stereo.bits").as_slice(),
+            include_bytes!("fixtures/cbr-silkwb-to-celt-stereo.expected48.pcm").as_slice(),
+            2,
+            17,
+            20,
+        ),
+    ] {
+        let ours = decode_capture_tail(bits, channels, first);
+        let want = pcm_i16(expected);
+        assert_eq!(ours.len(), want.len(), "{name}");
+        let ch = channels as usize;
+        let frame = 960 * ch;
+        let at = (switch - first) * frame;
+        let whole = snr_db(&want, &ours);
+        let seam = snr_db(&want[at..at + frame], &ours[at..at + frame]);
+        eprintln!("{name}: window {whole:.1} dB, switch frame {seam:.1} dB");
+        assert!(whole >= 80.0, "{name}: window {whole:.1} dB");
+        assert!(seam >= 80.0, "{name}: switch frame {seam:.1} dB");
     }
 }
