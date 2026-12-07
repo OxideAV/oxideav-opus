@@ -33,8 +33,9 @@ use std::process::ExitCode;
 use oxideav_core::{AudioFrame, CodecId, CodecOptions, CodecParameters, Frame, SampleFormat};
 use oxideav_opus::decoder::OpusDecoder;
 use oxideav_opus::frames::OpusPacket;
-use oxideav_opus::multistream::MultistreamDecoder;
-use oxideav_opus::opus_head::{OpusHead, apply_output_gain};
+use oxideav_opus::framing_self_delim::parse_self_delimited;
+use oxideav_opus::multistream::{MultistreamDecoder, split_multistream_packet};
+use oxideav_opus::opus_head::{OpusHead, OpusTags, apply_output_gain};
 use oxideav_opus::{FrameCountCode, Mode};
 
 #[path = "../tests/support/quality_measure.rs"]
@@ -56,6 +57,9 @@ struct OggStream {
     /// Granule position of the first page that completes an audio
     /// packet, with the number of audio packets completed on it.
     first_audio_page: Option<(u64, usize)>,
+    /// Whether that first audio page is also the end-of-stream page
+    /// (RFC 7845 §4.5 treats that case specially).
+    first_audio_page_eos: bool,
 }
 
 fn read_ogg(data: &[u8]) -> Res<OggStream> {
@@ -64,11 +68,13 @@ fn read_ogg(data: &[u8]) -> Res<OggStream> {
     let mut cur: Vec<u8> = Vec::new();
     let mut last_granule = 0u64;
     let mut first_audio_page = None;
+    let mut first_audio_page_eos = false;
     let mut serial = None;
     while off + 27 <= data.len() {
         if &data[off..off + 4] != b"OggS" {
             return Err(format!("lost page sync at byte {off}"));
         }
+        let eos = data[off + 5] & 0x04 != 0;
         let granule = u64::from_le_bytes(data[off + 6..off + 14].try_into().unwrap());
         let page_serial = u32::from_le_bytes(data[off + 14..off + 18].try_into().unwrap());
         let nseg = data[off + 26] as usize;
@@ -102,6 +108,7 @@ fn read_ogg(data: &[u8]) -> Res<OggStream> {
             if packets.len() > 2 && first_audio_page.is_none() {
                 let audio = packets.len() - before.max(2);
                 first_audio_page = Some((granule, audio));
+                first_audio_page_eos = eos;
             }
         }
         off = p;
@@ -110,6 +117,7 @@ fn read_ogg(data: &[u8]) -> Res<OggStream> {
         packets,
         last_granule,
         first_audio_page,
+        first_audio_page_eos,
     })
 }
 
@@ -231,6 +239,28 @@ impl Engine {
             Engine::Multi(d) => d.final_range(),
         }
     }
+
+    /// Loss concealment for a missing or invalid packet, so the output
+    /// keeps the timeline the granule positions describe.
+    fn conceal(&mut self) -> Vec<i16> {
+        match self {
+            Engine::Single(d, ch) => d.conceal_loss().into_channels(*ch).pcm,
+            Engine::Multi(d) => d.conceal_loss().pcm,
+        }
+    }
+}
+
+/// 48 kHz duration of one audio data packet from its (first stream's)
+/// TOC sequence, which is what RFC 7845 §4 granule arithmetic counts.
+/// `None` for a packet that does not parse.
+fn packet_samples_48k(packet: &[u8], stream_count: u8) -> Option<u64> {
+    let first = split_multistream_packet(packet, stream_count).ok()?[0];
+    let parsed = if first.self_delimited {
+        parse_self_delimited(first.bytes).ok()?.packet
+    } else {
+        OpusPacket::parse(first.bytes).ok()?
+    };
+    Some(u64::from(parsed.toc.frame_size_tenths_ms) * parsed.frame_count() as u64 * 48 / 10)
 }
 
 fn cmd_decode(raw: &[String]) -> Res<()> {
@@ -244,7 +274,10 @@ fn cmd_decode(raw: &[String]) -> Res<()> {
     if ogg.packets.len() < 2 {
         return Err("no Opus headers".into());
     }
+    // RFC 7845 §3: packet 0 is the ID header, packet 1 the comment
+    // header; both are validated.
     let head = OpusHead::parse(&ogg.packets[0]).map_err(|e| format!("OpusHead: {e}"))?;
+    OpusTags::parse(&ogg.packets[1]).map_err(|e| format!("OpusTags: {e}"))?;
     let ch = usize::from(head.channel_count);
     let mut engine = if head.mapping.stream_count == 1 && head.channel_count <= 2 {
         Engine::Single(
@@ -329,6 +362,8 @@ fn cmd_decode(raw: &[String]) -> Res<()> {
                     }
                     None => pcm.extend_from_slice(&dec.conceal_loss().into_channels(*out_ch).pcm),
                 }
+            } else {
+                pcm.extend_from_slice(&engine.conceal());
             }
             let _ = writeln!(ranges, "lost");
             continue;
@@ -339,7 +374,11 @@ fn cmd_decode(raw: &[String]) -> Res<()> {
                 let _ = writeln!(ranges, "{}", engine.final_range());
             }
             Err(e) => {
+                // RFC 7845 §3 / RFC 6716 §3.4: a malformed packet
+                // (including a zero-octet one) is not decoded; conceal
+                // it so later samples keep their granule positions.
                 errors += 1;
+                pcm.extend_from_slice(&engine.conceal());
                 let _ = writeln!(ranges, "error {e}");
             }
         }
@@ -348,13 +387,48 @@ fn cmd_decode(raw: &[String]) -> Res<()> {
         apply_output_gain(&mut pcm, head.output_gain_q7_8);
     }
 
+    // RFC 7845 §4.5: the granule position of the sample just before
+    // the first decoded one is the first audio page's granule minus
+    // the samples completed on it. That granule MUST NOT be smaller
+    // than those samples unless the page ends the stream; then it MUST
+    // NOT be smaller than the pre-skip, and a granule below the page's
+    // samples means "start from 0".
+    let initial_granule = match ogg.first_audio_page {
+        None => 0,
+        Some((granule, count)) => {
+            let on_page: u64 = audio[..count.min(audio.len())]
+                .iter()
+                .map(|p| packet_samples_48k(p, head.mapping.stream_count).unwrap_or(0))
+                .sum();
+            if ogg.first_audio_page_eos {
+                if granule < u64::from(head.pre_skip) {
+                    return Err(format!(
+                        "invalid stream (RFC 7845 §4.5): end-of-stream granule {granule} \
+                         is below the pre-skip {}",
+                        head.pre_skip
+                    ));
+                }
+                granule.saturating_sub(on_page)
+            } else if granule < on_page {
+                return Err(format!(
+                    "invalid stream (RFC 7845 §4.5): first audio page granule {granule} \
+                     is below the {on_page} samples completed on it"
+                ));
+            } else {
+                granule - on_page
+            }
+        }
+    };
+
     // RFC 7845 §4.2 pre-skip and §4.4 end trimming, on the output-rate
-    // timeline.
+    // timeline: decoded sample k carries granule
+    // `initial_granule + k + 1`, so the last granule bounds the kept
+    // samples.
     let scale = |n: u64| (n * u64::from(rate)).div_ceil(48_000) as usize;
     let decoded = pcm.len() / ch.max(1);
     let skip = scale(u64::from(head.pre_skip)).min(decoded);
     let end = if ogg.last_granule > 0 {
-        scale(ogg.last_granule).clamp(skip, decoded)
+        scale(ogg.last_granule.saturating_sub(initial_granule)).clamp(skip, decoded)
     } else {
         decoded
     };
@@ -368,7 +442,8 @@ fn cmd_decode(raw: &[String]) -> Res<()> {
         "channels={ch} family={} streams={} pre_skip={} packets={} errors={errors} \
          decoded={decoded} samples={} last_granule={} first_page={:?} codes={codes:?} \
          modes_silk_hybrid_celt={modes:?} padded={padded} empty_frames={empty_frames} \
-         durations_tenths_ms={durations:?} lost={lost} fec_used={fec_used}",
+         durations_tenths_ms={durations:?} lost={lost} fec_used={fec_used} \
+         initial_granule={initial_granule}",
         head.mapping_family,
         head.mapping.stream_count,
         head.pre_skip,
