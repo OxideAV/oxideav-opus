@@ -17,6 +17,9 @@ All notable changes to `oxideav-opus` are recorded here.
   `conceal_loss_f32`, returning `DecodedAudioF32`. No 16-bit rounding,
   no clipping (values may exceed ±1.0). The registry's F32/F64 layouts
   use it.
+- Multistream float decode: `MultistreamDecoder::decode_packet_f32`,
+  `conceal_loss_f32`, returning `MultistreamAudioF32`. The registry's
+  multistream F32/F64 layouts use it.
 - Registry decoder option `soft-clip` (`OpusDecoderOptions`, default on).
 - RFC 8251 §10 phase-inversion disable:
   `OpusDecoder::set_phase_inversion_disabled`, also on `MultistreamDecoder`.
@@ -40,7 +43,13 @@ All notable changes to `oxideav-opus` are recorded here.
 - `set_bitrate` / `set_frame_tenths_ms` accept every bitrate × duration
   combination (they failed at e.g. 6 kb/s × 2.5 ms and left the rate
   controller stale).
-- The `OpusHead` output gain is applied before the 16-bit clip.
+- The `OpusHead` output gain is applied before the 16-bit clip
+  (single-stream and multistream).
+- Registry S32 output comes from the float decode (scaled by 2^31,
+  soft-clipped unless `soft-clip=false`) instead of S16 shifted by 16;
+  SILK-only content is unchanged.
+- `assemble_multistream_packet` requires equal stream durations
+  (RFC 7845 §3), not equal TOC configurations.
 - `pad_packet_to` accepts a TOC-only packet.
 
 ### Fixed

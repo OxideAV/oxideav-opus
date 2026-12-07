@@ -9,10 +9,11 @@
 //! stateful sub-decoder, and assembles the C output channels per the
 //! §5.1.1 channel-mapping rule.
 //!
-//! There is no committed multichannel fixture, so the multistream
-//! packets here are *constructed* from the single-stream SILK fixtures by
-//! wrapping their packets in the self-delimited framing — the same
-//! framing a real multichannel encoder would use. The point is to
+//! Most multistream packets here are *constructed* from the
+//! single-stream SILK fixtures by wrapping their packets in the
+//! self-delimited framing — the same framing a real multichannel encoder
+//! would use; the committed `multistream-5.1` fixture covers a real
+//! six-channel stream. The point is to
 //! validate the split + per-stream decode + channel-map assembly, all of
 //! which are codec-level operations independent of any container.
 //!
