@@ -71,58 +71,83 @@ oxideav-opus = { version = "0.1", default-features = false }
 
 ## Measured
 
-Validation uses only black-box tool runs (`opusdec`, `opusenc`,
-`ffmpeg`), never their source.
+Validation uses only black-box tool runs, never their source: `ffmpeg`
+(its `libopus` encoder and decoder, and its own Opus encoder and
+decoder) and the RFC 6716 Appendix A reference decoder, built with and
+without the RFC 8251 changes. `opusenc` / `opusdec` / `opusinfo` were
+not available for this round: `libopus` through `ffmpeg` stands in for
+them (float output, like `opusdec --no-dither`), and the Appendix A
+decoder checks acceptance and final range.
 
 | check | result |
 | --- | --- |
 | SILK decode vs the RFC 6716 Appendix A reference decoder | bit-exact |
-| CELT / Hybrid decode vs the reference decoder | 88–108 dB / ~71 dB SNR (float noise floor) |
+| CELT / Hybrid decode vs the reference decoder | 88–104 dB / 71–105 dB SNR (float noise floor) |
 | §6 conformance corpus: final range on every packet | 1 785 / 1 785 packets |
 | §6 conformance corpus: quality `Q ≥ 0`, 5 rates × mono/stereo | 120 / 120 cells |
-| Third-party streams (1 538 from `opusenc` / `ffmpeg`) decode without error | 1 538 / 1 538 |
-| … and match the reference decode (`Q ≥ 0`, SNR ≥ 40 dB) | 1 439 / 1 538 |
-| Our streams (1 832 non-empty) accepted by `opusdec`, `libopus`, `opusinfo`, sample-exact length | 1 832 / 1 832 |
-| … and decoded identically by the reference (`Q ≥ 0`, SNR ≥ 40 dB) | 1 707 / 1 840 |
+| Third-party streams (1 514 from `ffmpeg -c:a libopus` / `-c:a opus`) decode without error | 1 514 / 1 514 |
+| … final range equal to the reference decoder's on every packet | 1 495 / 1 495 single-stream (607 396 packets) |
+| … and match the `libopus` decode (`Q ≥ 0`, SNR ≥ 40 dB) | 1 478 / 1 514 |
+| Our streams (1 334 non-empty) accepted by `libopus` and `ffmpeg`, no warning, sample-exact length | 1 334 / 1 334 |
+| … accepted by the reference decoder, final range equal on every packet | 1 338 / 1 338 (509 247 packets) |
+| … and decoded identically by `libopus` (`Q ≥ 0`, SNR ≥ 40 dB) | 1 250 / 1 338 |
 
-Most mismatches come from concealed audio, which no specification
-defines (empty frames, DTX comfort noise). Fifteen are a pure sine
-sweep at 6–16 kb/s whose decode exceeds 16-bit full scale: decoders
-clip it differently (the RFC leaves clipping open). With hard clipping
-this crate matches the RFC 8251 reference decoder at about 100 dB on
-those streams.
+Clips under 10 ms, where `Q` is undefined, count when bit-identical.
+Most mismatches are decodes that exceed 16-bit full scale: a pure sine
+sweep at 6–32 kb/s (18 third-party streams, 29 of ours) and 13
+two-channel MDCT-layer streams of ours at 6–12 kb/s. Decoders clip
+these differently (the RFC leaves clipping open). With hard clipping
+this crate matches the RFC 8251 reference decoder at 86–104 dB on all
+60. Of the rest, 42 of ours use DTX (comfort noise and concealment,
+which no specification defines), 4 are empty sources the tools refuse,
+and on 3 third-party 6 kb/s streams `libopus` departs from the RFC 8251
+reference decoder, which this crate matches bit for bit. Fifteen are
+open: hard-CBR `libopus` streams at 16–24 kb/s that switch from Hybrid
+to CELT-only, where the 20 ms block at the switch differs from both
+reference decoders.
 
 Every packet the encoder emits passes RFC 6716 §3 (R1–R7) across the
 mode × bandwidth × duration × rate matrix, and the Appendix A reference
-decoder agrees on the final range of 4 800 sampled packets.
+decoder agrees on the final range of all 4 118 range-coded packets of
+`tests/encoder_final_range.rs`.
 
-Encoder quality against the source, in hard CBR next to `opusenc` at
-equal rate (mean of ten 10 s synthetic clips, decoded by `opusdec`):
+Encoder quality against the source, in hard CBR next to `libopus`
+(`ffmpeg -c:a libopus -vbr off`, standing in for `opusenc --hard-cbr`)
+at equal rate. Each cell is the mean of ten 10 s synthetic clips (five
+signals × mono / stereo), decoded by `libopus`:
 
-| kb/s | segmental SNR (dB) ours / opusenc | log-spectral distortion (dB) ours / opusenc |
+| kb/s | segmental SNR (dB) ours / libopus | log-spectral distortion (dB) ours / libopus |
 | --- | --- | --- |
-| 8 | 4.4 / 6.1 | 9.7 / 13.6 |
-| 16 | 9.7 / 8.0 | 4.1 / 5.0 |
-| 32 | 15.5 / 12.8 | 2.7 / 3.9 |
-| 64 | 19.0 / 15.3 | 2.2 / 3.1 |
-| 128 | 23.2 / 17.7 | 1.9 / 2.7 |
+| 8 | 4.7 / 6.4 | 9.8 / 13.8 |
+| 16 | 9.8 / 8.1 | 3.8 / 5.0 |
+| 32 | 16.4 / 13.4 | 2.2 / 3.9 |
+| 64 | 20.4 / 16.5 | 1.5 / 2.8 |
+| 128 | 25.6 / 19.1 | 1.1 / 2.3 |
 
-These are objective measures, not listening tests. `opusenc` is
+These are objective measures, not listening tests. `libopus` is
 perceptually tuned, so a better number here does not mean better sound.
-This crate is behind at 8 kb/s, and on noise-to-mask for stereo music at
-12–16 kb/s.
+This crate is behind at 8 kb/s on segmental SNR and on noise-to-mask
+(13.9 against 12.1 dB), and on noise-to-mask for stereo music at
+12–16 kb/s (11.4 / 10.3 dB against 11.0 / 7.6 dB). Per signal it is
+also behind on one-channel speech at 12–24 kb/s (log-spectral
+distortion 7.2–4.4 dB against 5.1–2.7 dB) and on the one-channel click
+signal at 8–24 kb/s (segmental SNR 11–14 dB against 17–27 dB).
 
-Speed (`cargo bench --bench codec_speed`, single thread, × real time):
+Speed (`cargo bench --bench codec_speed`, single thread, × real time;
+x86-64 Linux, median of three runs on a shared machine, which spread by
+under 2 %):
 
 | mode | channels | kb/s | encode | decode |
 | --- | --- | --- | --- | --- |
-| SILK | 1 | 16 | 49 | 1 625 |
-| Hybrid | 1 | 32 | 54 | 684 |
-| CELT | 1 | 64 | 267 | 700 |
-| CELT | 2 | 128 | 154 | 352 |
+| SILK | 1 | 16 | 46 | 1 502 |
+| Hybrid | 1 | 32 | 45 | 534 |
+| CELT | 1 | 64 | 254 | 598 |
+| CELT | 2 | 128 | 165 | 324 |
 
 Not covered: the official `testvector01..12` set (not among the staged
-documents), and decoding under simulated loss compared against a tool.
+documents), decoding under simulated loss compared against a tool, and
+third-party DTX streams (`ffmpeg`'s `libopus` wrapper has no DTX
+switch).
 
 ## Stability
 

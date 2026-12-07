@@ -4,8 +4,9 @@
 //! Synthetic speech-like and music-like signals (mono and stereo) are
 //! encoded by the unified `OpusEncoder` over a ladder of target rates
 //! and decoded by the crate's decoder; the same sources go through the
-//! black-box `opusenc` binary at the same target rates (when it is on
-//! `PATH` — otherwise that half is skipped), whose Ogg output is
+//! black-box `opusenc` binary at the same target rates (or, when it is
+//! not on `PATH`, `ffmpeg -c:a libopus`; with neither that half is
+//! skipped), whose Ogg output is
 //! decoded by the very same crate decoder. Both decodes are graded
 //! against the source with the crate's two own metrics: a bark-spaced
 //! log-spectral distance (dB, lower is better — the perceptual proxy)
@@ -599,14 +600,14 @@ fn write_wav(path: &std::path::Path, pcm: &[i16], channels: usize) {
 /// The black-box encoder at `bitrate` (hard CBR so its realized rate
 /// is the target, default settings otherwise, the hint the source
 /// class implies), decoded by this crate's decoder. `None` when
-/// the binary is unavailable or fails.
+/// neither `opusenc` nor `ffmpeg` is available, or the encode fails.
 fn blackbox(pcm: &[i16], channels: usize, speech: bool, bitrate: u32, tag: &str) -> Option<Grade> {
     let dir = std::env::temp_dir().join(format!("oxideav-opus-quality-{}", std::process::id()));
     std::fs::create_dir_all(&dir).ok()?;
     let wav = dir.join(format!("{tag}.wav"));
     let opus = dir.join(format!("{tag}.opus"));
     write_wav(&wav, pcm, channels);
-    let status = std::process::Command::new("opusenc")
+    let status = match std::process::Command::new("opusenc")
         .arg("--quiet")
         .arg("--hard-cbr")
         .arg("--bitrate")
@@ -615,7 +616,19 @@ fn blackbox(pcm: &[i16], channels: usize, speech: bool, bitrate: u32, tag: &str)
         .arg(&wav)
         .arg(&opus)
         .status()
-        .ok()?;
+    {
+        Ok(status) => status,
+        // No `opusenc`: the same encoder family through ffmpeg's libopus
+        // wrapper (hard CBR, default application; it has no signal hint).
+        Err(_) => std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-y", "-i"])
+            .arg(&wav)
+            .args(["-c:a", "libopus", "-vbr", "off", "-b:a"])
+            .arg(bitrate.to_string())
+            .arg(&opus)
+            .status()
+            .ok()?,
+    };
     if !status.success() {
         return None;
     }
