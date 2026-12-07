@@ -45,60 +45,75 @@ const PITCH_SPAN: usize = PITCH_OFFSET - 100;
 
 /// Autocorrelation of `x` for lags `0..=lag`, with the first and last
 /// `window.len()` samples tapered by `window`; lag 0 gets a +10 floor.
+///
+/// Computed in single precision with the listing's summation order:
+/// the LPC fit below stops at a 30 dB prediction gain, and on the
+/// strongly low-passed histories of a reduced bandwidth (or output
+/// rate) that gain is reached on a slowly falling plateau, where the
+/// rounding of a 1024-term float sum decides the predictor order.
+/// Accumulating in double precision lands a few tenths of a percent
+/// off the listing's error there and picks a different order.
 fn autocorr(x: &[f64], window: &[f64], lag: usize) -> Vec<f64> {
     let n = x.len();
-    let mut xx = x.to_vec();
+    let mut xx: Vec<f32> = x.iter().map(|&v| v as f32).collect();
     for (i, &w) in window.iter().enumerate() {
-        xx[i] = x[i] * w;
-        xx[n - 1 - i] = x[n - 1 - i] * w;
+        xx[i] = x[i] as f32 * w as f32;
+        xx[n - 1 - i] = x[n - 1 - i] as f32 * w as f32;
     }
     let mut ac = vec![0.0f64; lag + 1];
     for (k, slot) in ac.iter_mut().enumerate() {
-        *slot = (k..n).map(|i| xx[i] * xx[i - k]).sum();
+        let mut d = 0.0f32;
+        for i in k..n {
+            d += xx[i] * xx[i - k];
+        }
+        *slot = f64::from(d);
     }
-    ac[0] += 10.0;
+    ac[0] = f64::from(ac[0] as f32 + 10.0);
     ac
 }
 
 /// The -40 dB noise floor and the Gaussian lag window applied to an
-/// autocorrelation before the LPC fit.
+/// autocorrelation before the LPC fit (single precision, as
+/// [`autocorr`]).
 fn condition(ac: &mut [f64]) {
-    ac[0] *= 1.0001;
+    ac[0] = f64::from(ac[0] as f32 * 1.0001f32);
     for (i, a) in ac.iter_mut().enumerate().skip(1) {
-        let t = 0.008 * i as f64;
-        *a -= *a * t * t;
+        let t = 0.008f32 * i as f32;
+        let v = *a as f32;
+        *a = f64::from(v - v * t * t);
     }
 }
 
 /// Levinson-Durbin recursion: the `p` predictor coefficients `a` of
 /// `A(z) = 1 + Σ a[j] z^-(j+1)` from `ac[0..=p]`, stopping early once
-/// the prediction gain reaches 30 dB.
+/// the prediction gain reaches 30 dB (single precision, as
+/// [`autocorr`]: the stopping test is the order decision).
 fn levinson(ac: &[f64], p: usize) -> Vec<f64> {
-    let mut lpc = vec![0.0f64; p];
+    let ac: Vec<f32> = ac.iter().map(|&v| v as f32).collect();
+    let mut lpc = vec![0.0f32; p];
     let mut error = ac[0];
-    if ac[0] == 0.0 {
-        return lpc;
+    if ac[0] != 0.0 {
+        for i in 0..p {
+            let mut rr = 0.0f32;
+            for j in 0..i {
+                rr += lpc[j] * ac[i - j];
+            }
+            rr += ac[i + 1];
+            let r = -(rr / error);
+            lpc[i] = r;
+            for j in 0..i.div_ceil(2) {
+                let t1 = lpc[j];
+                let t2 = lpc[i - 1 - j];
+                lpc[j] = t1 + r * t2;
+                lpc[i - 1 - j] = t2 + r * t1;
+            }
+            error -= r * r * error;
+            if error < 0.001f32 * ac[0] {
+                break;
+            }
+        }
     }
-    for i in 0..p {
-        let mut rr = 0.0f64;
-        for j in 0..i {
-            rr += lpc[j] * ac[i - j];
-        }
-        rr += ac[i + 1];
-        let r = -rr / error;
-        lpc[i] = r;
-        for j in 0..i.div_ceil(2) {
-            let t1 = lpc[j];
-            let t2 = lpc[i - 1 - j];
-            lpc[j] = t1 + r * t2;
-            lpc[i - 1 - j] = t2 + r * t1;
-        }
-        error -= r * r * error;
-        if error < 0.001 * ac[0] {
-            break;
-        }
-    }
-    lpc
+    lpc.into_iter().map(f64::from).collect()
 }
 
 /// In-place analysis filter `y[i] = x[i] + Σ a[j] x[i-1-j]`, where the
@@ -112,20 +127,6 @@ fn fir_in_place(x: &mut [f64], a: &[f64], mem: &mut [f64]) {
         }
         mem.copy_within(..mem.len() - 1, 1);
         mem[0] = xi;
-        *v = sum;
-    }
-}
-
-/// In-place synthesis filter `y[i] = x[i] - Σ a[j] y[i-1-j]`, the
-/// outputs before `y[0]` coming from `mem` (most recent first).
-fn iir_in_place(x: &mut [f64], a: &[f64], mem: &mut [f64]) {
-    for v in x.iter_mut() {
-        let mut sum = *v;
-        for (aj, mj) in a.iter().zip(mem.iter()) {
-            sum -= aj * mj;
-        }
-        mem.copy_within(..mem.len() - 1, 1);
-        mem[0] = sum;
         *v = sum;
     }
 }
@@ -262,6 +263,12 @@ pub fn lpc_from_history(recent: &[f64], window: &[f64]) -> [f64; LPC_ORDER] {
 /// repeated with a decay, scaled by `fade`, resynthesised through the
 /// predictor, and kept no louder than the history it repeats
 /// (silenced outright if it blows up).
+///
+/// Computed in single precision with the listing's operation order
+/// (its floating-point build keeps the extension in `float`): the
+/// explosion test compares two energies that can sit within rounding
+/// of each other, and the high-order synthesis filter amplifies the
+/// rounding of a near-unstable predictor.
 pub fn extend_channel(
     recent: &[f64],
     lpc: &[f64; LPC_ORDER],
@@ -270,38 +277,50 @@ pub fn extend_channel(
     total: usize,
 ) -> Vec<f64> {
     debug_assert_eq!(recent.len(), MAX_PERIOD);
+    let hist: Vec<f32> = recent.iter().map(|&v| v as f32).collect();
+    let a: [f32; LPC_ORDER] = lpc.map(|v| v as f32);
     // The predictor state starts from the newest samples (most
     // recent first), for the analysis and the synthesis alike.
-    let start_mem = || -> [f64; LPC_ORDER] {
-        let mut mem = [0.0f64; LPC_ORDER];
+    let start_mem = || -> [f32; LPC_ORDER] {
+        let mut mem = [0.0f32; LPC_ORDER];
         for (i, m) in mem.iter_mut().enumerate() {
-            *m = recent[MAX_PERIOD - 1 - i];
+            *m = hist[MAX_PERIOD - 1 - i];
         }
         mem
     };
-    let mut exc = recent.to_vec();
-    fir_in_place(&mut exc, lpc, &mut start_mem());
+
+    // Analysis: `exc[i] = x[i] + Σ a[j] x[i-1-j]`.
+    let mut exc = hist.clone();
+    let mut mem = start_mem();
+    for v in exc.iter_mut() {
+        let xi = *v;
+        let mut sum = xi;
+        for (aj, mj) in a.iter().zip(mem.iter()) {
+            sum += aj * mj;
+        }
+        mem.copy_within(..LPC_ORDER - 1, 1);
+        mem[0] = xi;
+        *v = sum;
+    }
 
     // How fast the residual is decaying, from its last two periods.
     let period = pitch.min(MAX_PERIOD / 2);
-    let e1: f64 = 1.0
-        + exc[MAX_PERIOD - period..]
-            .iter()
-            .map(|v| v * v)
-            .sum::<f64>();
-    let e2: f64 = 1.0
-        + exc[MAX_PERIOD - 2 * period..MAX_PERIOD - period]
-            .iter()
-            .map(|v| v * v)
-            .sum::<f64>();
-    let mut decay = (e1.min(e2) / e2).sqrt();
+    let mut e1 = 1.0f32;
+    let mut e2 = 1.0f32;
+    for i in 0..period {
+        let x1 = exc[MAX_PERIOD - period + i];
+        let x2 = exc[MAX_PERIOD - 2 * period + i];
+        e1 += x1 * x1;
+        e2 += x2 * x2;
+    }
+    let mut decay = f64::from(e1.min(e2) / e2).sqrt() as f32;
 
-    let mut e = vec![0.0f64; total];
+    let mut e = vec![0.0f32; total];
     // The read position `start + i` stays inside the last period;
     // `start` itself goes negative once the extension is longer than
     // the history before that period.
     let mut start = (MAX_PERIOD - pitch) as isize;
-    let mut s1 = 0.0f64;
+    let mut s1 = 0.0f32;
     for (i, slot) in e.iter_mut().enumerate() {
         if start + i as isize >= MAX_PERIOD as isize {
             start -= pitch as isize;
@@ -309,27 +328,38 @@ pub fn extend_channel(
         }
         let at = (start + i as isize) as usize;
         *slot = decay * exc[at];
-        let t = recent[at];
+        let t = hist[at];
         s1 += t * t;
     }
+    let fade = fade as f32;
+    // Synthesis: `y[i] = x[i] - Σ a[j] y[i-1-j]`.
+    let mut mem = start_mem();
     for v in e.iter_mut() {
-        *v *= fade;
+        let mut sum = *v * fade;
+        for (aj, mj) in a.iter().zip(mem.iter()) {
+            sum -= aj * mj;
+        }
+        mem.copy_within(..LPC_ORDER - 1, 1);
+        mem[0] = sum;
+        *v = sum;
     }
-    iir_in_place(&mut e, lpc, &mut start_mem());
 
-    let s2: f64 = e.iter().map(|v| v * v).sum();
+    let mut s2 = 0.0f32;
+    for v in &e {
+        s2 += v * v;
+    }
     // An extension five times louder than what it repeats (or a NaN)
     // is an explosion of the synthesis filter.
     let sane = s1.partial_cmp(&(0.2 * s2)) == Some(std::cmp::Ordering::Greater);
     if !sane {
         e.fill(0.0);
     } else if s1 < s2 {
-        let ratio = ((s1 + 1.0) / (s2 + 1.0)).sqrt();
+        let ratio = f64::from((s1 + 1.0) / (s2 + 1.0)).sqrt() as f32;
         for v in e.iter_mut() {
             *v *= ratio;
         }
     }
-    e
+    e.into_iter().map(f64::from).collect()
 }
 
 /// One band of the noise branch: `out.len()` LCG draws advancing

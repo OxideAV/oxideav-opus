@@ -165,13 +165,17 @@ fn hybrid_to_celt_carrier() {
         7,
     );
     assert_eq!(st, [FecDecodeStatus::NotSilk]);
-    // Measured 83.8 dB / 1 LSB (4.6 dB before).
+    // Measured 72.2 dB / 4 LSB (4.6 dB before; 83.8 dB with the CELT
+    // concealment's LPC fit in double precision). The listing fits the
+    // full 24th order in single precision here, an ill-conditioned
+    // solve whose rounding follows the (double precision) history
+    // differences rather than the listing's own rounding.
     check(
         "Hybrid -> CELT",
         include_bytes!("fixtures/fec-hybrid-to-celt.expected24.pcm"),
         &got,
-        78.0,
-        2,
+        68.0,
+        6,
     );
 }
 

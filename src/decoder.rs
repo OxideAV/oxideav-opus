@@ -1019,14 +1019,16 @@ impl OpusDecoder {
                 // Appendix A decoder's transition path), when its
                 // states allow it and the frame is a coded one: into
                 // CELT-only the SILK-only / Hybrid concealment, out of
-                // it the CELT one.
+                // it the CELT one. Its CELT layer codes up to the NEW
+                // frame's band end (the listing sets it from the new
+                // packet's bandwidth before concealing).
+                let end = Self::celt_end_band(routing.toc_bandwidth);
                 let ready = if !coded_head {
                     None
                 } else if to_celt {
                     let tenths = routing.frame_size_tenths_ms.min(50);
-                    self.conceal_transition_fill(prev, tenths, out_channels)
+                    self.conceal_transition_fill(prev, tenths, out_channels, end)
                 } else {
-                    let end = Self::celt_end_band(routing.toc_bandwidth);
                     self.celt_transition_fill(out_channels as usize, end)
                 };
                 self.transition_fill = Some(match ready {
@@ -2410,7 +2412,9 @@ impl OpusDecoder {
     /// frame), exactly as the Appendix A decoder produces it — the SILK
     /// layer concealed over its 10 ms minimum and cut to length, plus
     /// (after Hybrid) the CELT layer's concealment of that length on
-    /// the carried CELT state. The states advance as they do there;
+    /// the carried CELT state, up to the NEW frame's band `end` (the
+    /// listing sets the CELT band range from the new packet before it
+    /// conceals). The states advance as they do there;
     /// the CELT reset that follows discards the CELT side.
     ///
     /// `None` when there is no SILK state of this layout to conceal
@@ -2420,6 +2424,7 @@ impl OpusDecoder {
         prev: OperatingMode,
         tenths: u16,
         channels: u8,
+        end: usize,
     ) -> Option<DualPcm> {
         let ch = channels as usize;
         let mut silk = vec![0i16; self.out_samples(100) * ch];
@@ -2437,7 +2442,6 @@ impl OpusDecoder {
             // clipper tracks: leave its carried state untouched.
             let soft_clip = self.soft_clip.clone();
             let start = crate::celt_band_layout::HYBRID_FIRST_CODED_BAND;
-            let end = self.celt_last_end;
             self.conceal_celt_layer(start, end, tenths, ch, &mut out, flt.as_deref_mut());
             self.soft_clip = soft_clip;
         }
