@@ -78,7 +78,7 @@ fn interleave(left: &[f64], right: &[f64]) -> Vec<f64> {
 /// One voice of the speech-like signal: a glottal pulse train with a
 /// gliding fundamental through three moving formants, unvoiced noise
 /// bursts between syllables, pauses between phrases.
-fn voice(seconds: f64, seed: u64, f0_base: f64) -> Vec<f64> {
+pub fn voice(seconds: f64, seed: u64, f0_base: f64) -> Vec<f64> {
     let mut rng = Noise::new(seed);
     let n = (seconds * FS) as usize;
     let vowels: [(f64, f64, f64); 6] = [

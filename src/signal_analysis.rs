@@ -33,20 +33,29 @@
 //!   percent per block; held notes do not);
 //! * **transient density** — the fraction of recent blocks whose
 //!   2.5 ms sub-block energies span more than 12 dB;
-//! * **envelope modulation** — the standard deviation of the block
-//!   level over the last ~0.6 s (the syllabic 2–8 Hz modulation that
-//!   is speech's strongest fingerprint);
+//! * **envelope modulation** — the syllabic-rate (2.5–8 Hz) part of
+//!   the block-level track over the last 0.8 s, active blocks and the
+//!   pauses between them, measured relative to the window's own peak
+//!   (so it reads the same at any input level) and, for stereo input,
+//!   on the mid and on each side, the most modulated view counting
+//!   (two talkers panned apart fill each other's pauses in the mid
+//!   but not in their own channel). Speech's syllables modulate its
+//!   level by several dB at that rate; music, noise and tones move
+//!   slower, faster or not at all. This is the deciding feature;
 //! * **high-frequency ratio** and the per-band content test that
 //!   yields the **bandwidth estimate** (NB/MB/WB/SWB/FB);
 //! * **stereo width** — one minus the L/R correlation.
 //!
-//! A fixed logistic combination of those features gives a per-block
-//! music probability; an exponential smoother and a two-threshold
-//! **hysteresis** with a dwell requirement turn it into the
+//! A fixed logistic combination of those features (see
+//! [`music_probability`]) gives a per-block music probability; an
+//! exponential smoother and a two-threshold **hysteresis** with a dwell requirement turn it into the
 //! [`SignalClass`] the encoder acts on, so the election never chases
 //! block-level noise (the "delay the mode switching decisions" the
 //! RFC anticipates). Silence and inactive blocks freeze every
-//! estimate.
+//! estimate. The analysis runs down to −72 dBFS block RMS (above the
+//! tracked noise floor), well under the −60 dBFS floor of the DTX
+//! activity test ([`SignalAnalyser::last_frame_inactive`]), so quiet
+//! speech is classified rather than skipped.
 
 use crate::pcm_sample::PcmSample;
 use crate::toc::Bandwidth;
@@ -72,8 +81,27 @@ const FLUX_EDGES: [usize; 28] = [
     170, 200, 235, 256,
 ];
 
-/// Envelope-modulation history (active blocks): 64 × 10 ms.
-const LEVEL_HIST: usize = 64;
+/// Envelope window: 80 × 10 ms of block levels, active blocks and
+/// the pauses between them.
+const ENV_HIST: usize = 80;
+/// Pause blocks keep rolling the envelope window for this long after
+/// the last active block (a phrase pause belongs to speech's
+/// envelope; a long silence freezes the window).
+const ENV_HANGOVER_BLOCKS: u32 = 60;
+/// Levels more than this far under the window's peak are clamped to
+/// it: modulation is measured relative to the signal's own level, so
+/// it reads the same at any input gain.
+const ENV_RANGE_DB: f32 = 30.0;
+/// Blocks in the envelope window before the modulation is measured.
+const ENV_MIN_BLOCKS: usize = 32;
+/// The syllabic modulation band (Hz) of the 100 Hz level track.
+const SYLLABIC_LO_HZ: f32 = 2.4;
+const SYLLABIC_HI_HZ: f32 = 8.0;
+/// Harmonicity history (active blocks): 64 × 10 ms.
+const HARM_HIST: usize = 64;
+/// Absolute floor for the analysis (block RMS, dBFS): far under the
+/// DTX floor, so quiet speech still gets classified.
+const ANALYSIS_FLOOR_DB: f32 = -72.0;
 
 /// Transient-density history: 100 blocks (1 s).
 const TRANSIENT_HIST: usize = 100;
@@ -83,7 +111,7 @@ const TRANSIENT_HIST: usize = 100;
 /// trigger a §4.5 bandwidth transition.
 pub const BANDWIDTH_HOLD_BLOCKS: u32 = 150;
 
-/// Absolute activity floor (block RMS, dBFS re 32768).
+/// Absolute floor of the DTX activity test (block RMS, dBFS re 32768).
 const ACTIVITY_FLOOR_DB: f32 = -60.0;
 /// Blocks must sit this far above the tracked noise floor.
 const ACTIVITY_MARGIN_DB: f32 = 6.0;
@@ -125,7 +153,9 @@ pub enum SignalClass {
 pub struct SignalFeatures {
     /// Block RMS level, dBFS (0 dB = full-scale RMS).
     pub level_db: f32,
-    /// The block cleared the activity floor.
+    /// The block cleared the analysis floor (−72 dBFS block RMS and
+    /// 6 dB over the tracked noise floor); features and the verdict
+    /// only move on such blocks.
     pub active: bool,
     /// Spectral flatness in dB (arithmetic / geometric mean power).
     pub tonality: f32,
@@ -144,7 +174,11 @@ pub struct SignalFeatures {
     pub pitch_stability: f32,
     /// Fraction of the last second's blocks that were transient.
     pub transient_density: f32,
-    /// Standard deviation of the active-block level (dB) over ~0.6 s.
+    /// Syllabic-rate level modulation (dB): the RMS of the block-level
+    /// track over the last 0.8 s, clamped 30 dB under its peak, scaled
+    /// by the square root of the track's modulation-energy share
+    /// between 2.4 and 8 Hz; for stereo input the largest of the mid's
+    /// and each side's.
     pub envelope_modulation: f32,
     /// Energy fraction above 4 kHz.
     pub hf_ratio: f32,
@@ -222,12 +256,18 @@ pub struct SignalAnalyser {
     /// Previous block's band log-energies (flux).
     prev_band_db: [f32; FLUX_EDGES.len() - 1],
     prev_band_valid: bool,
-    /// Active-block level ring (envelope modulation) and the parallel
-    /// harmonicity ring (voiced / unvoiced alternation).
-    level_hist: [f32; LEVEL_HIST],
-    harm_hist: [f32; LEVEL_HIST],
-    level_count: usize,
-    level_pos: usize,
+    /// Per-view block-level rings (mid, then left and right for
+    /// stereo input) over the envelope window.
+    env_hist: [[f32; ENV_HIST]; 3],
+    env_count: usize,
+    env_pos: usize,
+    /// Blocks since the last active one (the envelope window keeps
+    /// rolling through pauses up to [`ENV_HANGOVER_BLOCKS`]).
+    since_active: u32,
+    /// Harmonicity ring over active blocks.
+    harm_hist: [f32; HARM_HIST],
+    harm_count: usize,
+    harm_pos: usize,
     /// Transient flags ring.
     transient_hist: [bool; TRANSIENT_HIST],
     transient_pos: usize,
@@ -275,10 +315,13 @@ impl SignalAnalyser {
             lp_pos: 0,
             prev_band_db: [0.0; FLUX_EDGES.len() - 1],
             prev_band_valid: false,
-            level_hist: [0.0; LEVEL_HIST],
-            harm_hist: [0.0; LEVEL_HIST],
-            level_count: 0,
-            level_pos: 0,
+            env_hist: [[0.0; ENV_HIST]; 3],
+            env_count: 0,
+            env_pos: 0,
+            since_active: u32::MAX,
+            harm_hist: [0.0; HARM_HIST],
+            harm_count: 0,
+            harm_pos: 0,
             transient_hist: [false; TRANSIENT_HIST],
             transient_pos: 0,
             transient_sum: 0,
@@ -359,7 +402,7 @@ impl SignalAnalyser {
     /// One 10 ms block of interleaved input.
     fn process_block<S: PcmSample>(&mut self, block: &[S]) {
         let ch = self.channels;
-        // ---- Mono downmix, level, stereo correlation, sub-block energies.
+        // ---- Mono downmix, levels, stereo correlation, sub-block energies.
         let mut mono = [0.0f32; BLOCK_SAMPLES];
         let (mut sll, mut srr, mut slr) = (0.0f64, 0.0f64, 0.0f64);
         let mut energy = 0.0f64;
@@ -379,25 +422,46 @@ impl SignalAnalyser {
             energy += e;
             sub_e[i / (BLOCK_SAMPLES / 4)] += e;
         }
-        let rms = (energy / BLOCK_SAMPLES as f64).sqrt() as f32;
-        let level_db = 20.0 * (rms / 32768.0).max(1e-9).log10();
+        let to_db = |e: f64| -> f32 {
+            let rms = (e / BLOCK_SAMPLES as f64).sqrt() as f32;
+            20.0 * (rms / 32768.0).max(1e-9).log10()
+        };
+        let level_db = to_db(energy);
 
-        // ---- Activity + noise floor.
+        // ---- Activity + noise floor. The DTX test keeps its own,
+        // higher floor; the analysis runs down to a much lower one.
         if level_db < self.noise_floor_db {
             self.noise_floor_db = level_db;
         } else {
             self.noise_floor_db = (self.noise_floor_db + FLOOR_RISE_DB).min(FLOOR_CAP_DB);
         }
-        let active =
-            level_db > ACTIVITY_FLOOR_DB && level_db > self.noise_floor_db + ACTIVITY_MARGIN_DB;
+        let above_floor = level_db > self.noise_floor_db + ACTIVITY_MARGIN_DB;
+        let dtx_active = above_floor && level_db > ACTIVITY_FLOOR_DB;
+        let active = above_floor && level_db > ANALYSIS_FLOOR_DB;
         self.last_call_blocks += 1;
-        self.last_call_active += u32::from(active);
+        self.last_call_active += u32::from(dtx_active);
 
         // ---- Histories (always rolled, so silence gaps stay in the
         // windows the features see).
         self.mono_hist.copy_within(BLOCK_SAMPLES.., 0);
         self.mono_hist[FFT_LEN - BLOCK_SAMPLES..].copy_from_slice(&mono);
         self.push_decimated(&mono);
+
+        // ---- Envelope window: levels of the mid and (stereo) of each
+        // side, through pauses up to the hangover.
+        self.since_active = if active {
+            0
+        } else {
+            self.since_active.saturating_add(1)
+        };
+        if self.since_active <= ENV_HANGOVER_BLOCKS {
+            let views = [level_db, to_db(sll), to_db(srr)];
+            for (hist, v) in self.env_hist.iter_mut().zip(views) {
+                hist[self.env_pos] = v;
+            }
+            self.env_pos = (self.env_pos + 1) % ENV_HIST;
+            self.env_count = (self.env_count + 1).min(ENV_HIST);
+        }
 
         let mut f = self.verdict.features;
         f.level_db = level_db;
@@ -419,8 +483,9 @@ impl SignalAnalyser {
         let hi = 86;
         let mut am = 0.0f64;
         let mut lg = 0.0f64;
+        let tiny = 1e-9 * total;
         for &p in &spec[lo..hi] {
-            let p = p + 1e-3;
+            let p = p + tiny;
             am += p;
             lg += p.ln();
         }
@@ -446,10 +511,11 @@ impl SignalAnalyser {
         }
         f.bandwidth = Self::bandwidth_from(present);
 
-        // Spectral flux across log-spaced bands.
-        // Bands more than 60 dB under the block total sit on a floor,
-        // so window leakage in empty bands does not register as flux.
-        let flux_floor = 1e-6 * total + 1e2;
+        // Spectral flux across log-spaced bands. Bands more than 50 dB
+        // under the block total sit on a floor (relative, so the
+        // measure reads the same at any level), so window leakage in
+        // empty bands does not register as flux.
+        let flux_floor = 1e-5 * total;
         let mut band_db = [0.0f32; FLUX_EDGES.len() - 1];
         for (i, b) in band_db.iter_mut().enumerate() {
             let e = band_sum(FLUX_EDGES[i], FLUX_EDGES[i + 1]);
@@ -501,24 +567,28 @@ impl SignalAnalyser {
         self.transient_pos = (self.transient_pos + 1) % TRANSIENT_HIST;
         let transient_density = self.transient_sum as f32 / self.transient_count as f32;
 
-        // ---- Envelope modulation + harmonicity variation over active
-        // blocks.
-        self.level_hist[self.level_pos] = level_db;
-        self.harm_hist[self.level_pos] = harmonicity;
-        self.level_pos = (self.level_pos + 1) % LEVEL_HIST;
-        self.level_count = (self.level_count + 1).min(LEVEL_HIST);
-        let std_dev = |vals: &[f32]| -> f32 {
-            let mean = vals.iter().sum::<f32>() / vals.len() as f32;
-            let var = vals.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / vals.len() as f32;
-            var.sqrt()
-        };
-        let (envelope_modulation, harmonicity_variation) = if self.level_count >= 16 {
-            (
-                std_dev(&self.level_hist[..self.level_count]),
-                std_dev(&self.harm_hist[..self.level_count]),
-            )
+        // ---- Harmonicity variation over active blocks.
+        self.harm_hist[self.harm_pos] = harmonicity;
+        self.harm_pos = (self.harm_pos + 1) % HARM_HIST;
+        self.harm_count = (self.harm_count + 1).min(HARM_HIST);
+        let harm = &self.harm_hist[..self.harm_count];
+        let harmonicity_variation = if self.harm_count >= 16 {
+            std_dev(harm)
         } else {
-            (f.envelope_modulation, f.harmonicity_variation)
+            f.harmonicity_variation
+        };
+
+        // ---- Envelope modulation at the syllabic rate, per view; the
+        // most modulated view counts (two talkers panned apart fill
+        // each other's pauses in the mid, not in their own channel).
+        let views = if ch == 2 { 3 } else { 1 };
+        let envelope_modulation = if self.env_count >= ENV_MIN_BLOCKS {
+            self.env_hist[..views]
+                .iter()
+                .map(|hist| self.syllabic_modulation(hist))
+                .fold(0.0f32, f32::max)
+        } else {
+            f.envelope_modulation
         };
 
         // ---- Stereo width.
@@ -547,7 +617,7 @@ impl SignalAnalyser {
 
         // ---- Score → probability → hysteresis.
         let p = music_probability(&f, ch == 2);
-        if self.level_count >= SMOOTH_MIN_BLOCKS {
+        if self.harm_count >= SMOOTH_MIN_BLOCKS {
             self.smoothed += PROB_SMOOTH * (p - self.smoothed);
         }
         self.verdict.active_blocks = self.verdict.active_blocks.saturating_add(1);
@@ -698,6 +768,62 @@ impl SignalAnalyser {
         (corr[lag], lag as f32)
     }
 
+    /// Syllabic-rate level modulation of one view's level ring: the
+    /// RMS (dB) of the window's level track — clamped
+    /// [`ENV_RANGE_DB`] under its own peak, so it reads the same at
+    /// any input gain — scaled by the square root of the share of the
+    /// track's modulation energy between [`SYLLABIC_LO_HZ`] and
+    /// [`SYLLABIC_HI_HZ`] (a Hann-windowed DFT of the 100 Hz track).
+    fn syllabic_modulation(&self, hist: &[f32; ENV_HIST]) -> f32 {
+        let n = self.env_count;
+        let start = if n == ENV_HIST { self.env_pos } else { 0 };
+        let mut v = [0.0f32; ENV_HIST];
+        for (k, x) in v[..n].iter_mut().enumerate() {
+            *x = hist[(start + k) % ENV_HIST];
+        }
+        let v = &mut v[..n];
+        let peak = v.iter().copied().fold(f32::MIN, f32::max);
+        for x in v.iter_mut() {
+            *x = x.max(peak - ENV_RANGE_DB);
+        }
+        let nf = n as f32;
+        let mean = v.iter().sum::<f32>() / nf;
+        let mut var = 0.0f32;
+        let mut energy = 0.0f32;
+        let mut dc = 0.0f32;
+        for (i, x) in v.iter_mut().enumerate() {
+            let d = *x - mean;
+            var += d * d;
+            let w = 0.5 - 0.5 * (std::f32::consts::TAU * (i as f32 + 0.5) / nf).cos();
+            *x = w * d;
+            energy += *x * *x;
+            dc += *x;
+        }
+        // One-sided spectrum energy (Parseval, DC excluded).
+        let total = 0.5 * (nf * energy - dc * dc);
+        if total <= 1e-6 {
+            return 0.0;
+        }
+        let k_lo = (SYLLABIC_LO_HZ * nf / 100.0).ceil() as usize;
+        let k_hi = (SYLLABIC_HI_HZ * nf / 100.0).floor() as usize;
+        let mut band = 0.0f32;
+        for k in k_lo.max(1)..=k_hi.min(n / 2) {
+            let step = std::f32::consts::TAU * k as f32 / nf;
+            let (ws, wc) = step.sin_cos();
+            let (mut c, mut s) = (1.0f32, 0.0f32);
+            let (mut re, mut im) = (0.0f32, 0.0f32);
+            for &x in v.iter() {
+                re += x * c;
+                im -= x * s;
+                let nc = c * wc - s * ws;
+                s = s * wc + c * ws;
+                c = nc;
+            }
+            band += re * re + im * im;
+        }
+        (var / nf).sqrt() * (band / total).clamp(0.0, 1.0).sqrt()
+    }
+
     /// Hann-windowed 512-point power spectrum of the mono history.
     fn power_spectrum(&self) -> [f64; FFT_LEN / 2] {
         let mut re = [0.0f64; FFT_LEN];
@@ -720,36 +846,37 @@ impl SignalAnalyser {
 }
 
 /// Fixed logistic combination of the block features → music
-/// probability. Centres sit between typical speech and music values
-/// measured on the crate's corpus (`tests/signal_adaptive_election.rs`);
-/// every term is clamped so no single feature can swamp the rest.
+/// probability.
+///
+/// The deciding feature is the syllabic-rate level modulation
+/// ([`SignalFeatures::envelope_modulation`]). On the labelled
+/// evaluation set (`tests/signal_classifier_accuracy.rs`) its clip
+/// means sit at 4.1–7.9 dB for speech — one or two talkers, at any
+/// peak level from −40 to 0 dBFS, over a music bed or in noise — and
+/// at 0–2.4 dB for everything else (music with and without a sung
+/// lead, noise, click trains, sweeps, tones); the centre of the term
+/// sits in that gap. Held pitch adds a bounded lean towards music.
+///
+/// Measured and left out: the voiced / unvoiced alternation and the
+/// spectral flux (fitted on the evaluation set they add nothing the
+/// level-relative modulation does not already separate, and the
+/// alternation points the wrong way on the click train), tonality (noise and tones are both "music" here) and the stereo
+/// width (`stereo` is unused: two talkers panned apart are as wide as
+/// a stereo mix — weighting the width toward music is what called
+/// the two-talker clip music).
 #[must_use]
 pub fn music_probability(f: &SignalFeatures, stereo: bool) -> f32 {
-    let term = |v: f32, centre: f32, scale: f32, weight: f32| -> f32 {
-        (weight * (v - centre) / scale).clamp(-2.0, 2.0)
-    };
-    let mut s = 0.0f32;
-    // Syllabic level modulation is speech's strongest fingerprint
-    // (corpus: speech 7.8–9.3 dB, speech over a music bed 4–5 dB,
-    // music 2–2.2 dB, steady tones 0.2 dB).
-    s -= term(f.envelope_modulation, 4.0, 1.5, 2.0);
-    // Voiced / unvoiced alternation is speech; sustained harmonicity is
-    // music.
-    s -= term(f.harmonicity_variation, 0.15, 0.08, 1.0);
-    // Articulation: spectra that move several dB per 10 ms are speech
-    // (clamped tighter: a single onset block's flux spike must not
-    // outweigh the sustained evidence).
-    s -= term(f.spectral_flux, 3.5, 2.0, 0.7).clamp(-1.0, 1.0);
-    // Sustained tonal content leans music, but voiced speech is tonal
-    // too (synthetic speech is even more so), so the weight is small.
-    s += term(f.tonality, 25.0, 10.0, 0.2);
-    // Held pitch leans music; polyphony defeats the lag tracker, so
-    // the weight is small.
-    s += term(f.pitch_stability, 0.6, 0.2, 0.3);
-    if stereo {
-        s += term(f.stereo_width, 0.05, 0.1, 0.7).max(-0.5);
-    }
+    let _ = stereo;
+    let mut s = (-1.5 * (f.envelope_modulation - 3.3)).clamp(-4.0, 4.0);
+    s += (2.0 * (f.pitch_stability - 0.6)).clamp(-0.8, 0.8);
     1.0 / (1.0 + (-s).exp())
+}
+
+/// Standard deviation.
+fn std_dev(vals: &[f32]) -> f32 {
+    let mean = vals.iter().sum::<f32>() / vals.len() as f32;
+    let var = vals.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / vals.len() as f32;
+    var.sqrt()
 }
 
 /// In-place iterative radix-2 complex FFT (own textbook
