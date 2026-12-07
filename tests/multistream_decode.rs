@@ -403,3 +403,133 @@ fn multistream_51_fixture_decodes_at_the_float_noise_floor() {
         assert!(snr_c > 80.0, "channel {c} SNR {snr_c:.2} dB < 80");
     }
 }
+
+#[test]
+fn stereo_packet_in_mono_stream_is_averaged() {
+    // §5.1.1 item 2: streams M..N are decoded as mono whatever the
+    // packet's stereo flag; RFC 6716 §2.1.2: a stereo frame in a mono
+    // decoder outputs the average of left and right. N = 2, M = 0:
+    // stream 0 mono NB, stream 1 the stereo WB packet (both 20 ms).
+    let mono = fixture_audio_packets();
+    let stereo = wb_stereo_audio_packets();
+    let mut packet = self_delimit_code0(&mono[5]);
+    packet.extend_from_slice(&stereo[5]);
+
+    let mut ms = MultistreamDecoder::new(ChannelMappingTable::new(2, 0, vec![1, 0]));
+    let out = ms.decode_packet(&packet).unwrap();
+    let want = oxideav_opus::OpusDecoder::new()
+        .decode_packet(&stereo[5])
+        .unwrap()
+        .into_channels(1);
+    assert_eq!(out.samples_per_channel, want.pcm.len());
+    for s in 0..out.samples_per_channel {
+        assert_eq!(out.pcm[s * 2], want.pcm[s], "averaged sample {s}");
+    }
+    // ...and the averaged channel is not just the left channel.
+    let left = oxideav_opus::OpusDecoder::new()
+        .decode_packet(&stereo[5])
+        .unwrap();
+    assert!((0..out.samples_per_channel).any(|s| out.pcm[s * 2] != left.pcm[s * 2]));
+}
+
+#[test]
+fn mono_packet_in_coupled_stream_feeds_both_channels() {
+    // §5.1.1 item 2: the first M streams decode as stereo; a mono
+    // packet there gives identical left and right (RFC 6716 §2.1.2).
+    let mono = fixture_audio_packets();
+    let mut ms = MultistreamDecoder::new(ChannelMappingTable::new(1, 1, vec![1, 0, 255]));
+    let out = ms.decode_packet(&mono[7]).unwrap();
+    let want = oxideav_opus::OpusDecoder::new()
+        .decode_packet(&mono[7])
+        .unwrap();
+    assert_eq!(out.channels, 3);
+    for s in 0..out.samples_per_channel {
+        assert_eq!(out.pcm[s * 3], want.pcm[s]);
+        assert_eq!(out.pcm[s * 3 + 1], want.pcm[s]);
+        assert_eq!(out.pcm[s * 3 + 2], 0);
+    }
+}
+
+#[test]
+fn rejected_packet_leaves_decoder_state_untouched() {
+    // A duration mismatch (RFC 7845 §3) or a malformed final stream is
+    // caught before any sub-decoder runs: the next good packet decodes
+    // exactly as if the bad one had never been offered.
+    let nb = fixture_audio_packets();
+    let mb = mb_audio_packets();
+    let table = ChannelMappingTable::new(2, 0, vec![0, 1]);
+    let mut mismatch = self_delimit_code0(&nb[5]);
+    mismatch.extend_from_slice(&mb[3]);
+    let mut bad_final = self_delimit_code0(&nb[5]);
+    // Code-1 packet with an even total length violates RFC 6716 R3.
+    bad_final.extend_from_slice(&[(1 << 3) | 1, 0xAA, 0xBB, 0xCC]);
+
+    let mut clean = MultistreamDecoder::new(table.clone());
+    let mut probed = MultistreamDecoder::new(table);
+    for (i, pk) in nb.iter().enumerate().take(12) {
+        let good = oxideav_opus::assemble_multistream_packet(&[pk, pk]).unwrap();
+        if i % 3 == 1 {
+            assert!(probed.decode_packet(&mismatch).is_err());
+            assert!(probed.decode_packet(&bad_final).is_err());
+            assert!(probed.decode_packet(&[]).is_err(), "zero-octet packet");
+        }
+        assert_eq!(
+            probed.decode_packet(&good).unwrap(),
+            clean.decode_packet(&good).unwrap(),
+            "packet {i}"
+        );
+    }
+}
+
+#[test]
+fn equal_duration_with_different_framing_is_accepted() {
+    // §3 constrains the *duration*, not the configuration: stream 0
+    // carries two 10 ms frames (code 1), stream 1 one 20 ms frame. Both
+    // use zero-length frames (the RFC 7845 §4.1 repair form), so this
+    // is also a multistream gap-repair packet.
+    let s0 = [1u8, 0]; // config 0 (SILK NB 10 ms), code 1, SD length 0
+    let s1 = [1u8 << 3]; // config 1 (SILK NB 20 ms), code 0, empty frame
+    let mut packet = s0.to_vec();
+    packet.extend_from_slice(&s1);
+    let mut ms = MultistreamDecoder::new(ChannelMappingTable::new(2, 0, vec![0, 1]));
+    let out = ms.decode_packet(&packet).unwrap();
+    assert_eq!(out.samples_per_channel, 960);
+    assert_eq!(out.pcm.len(), 1920);
+}
+
+#[test]
+fn invalid_mapping_table_is_an_error_not_a_panic() {
+    // A hand-built table can break §5.1.1; decoding must reject it.
+    let audio = fixture_audio_packets();
+    for table in [
+        ChannelMappingTable::new(1, 0, vec![0, 1]), // index ≥ M + N
+        ChannelMappingTable::new(1, 2, vec![3]),    // M > N
+        ChannelMappingTable::new(1, 0, vec![]),     // C = 0
+    ] {
+        let mut ms = MultistreamDecoder::new(table.clone());
+        assert!(ms.decode_packet(&audio[3]).is_err(), "{table:?}");
+        let concealed = ms.conceal_loss();
+        assert!(concealed.pcm.iter().all(|&s| s == 0), "{table:?}");
+    }
+}
+
+#[test]
+fn conceal_loss_keeps_the_timeline() {
+    // A lost multistream packet conceals every stream for the last
+    // packet's duration, routed through the same mapping.
+    let audio = mb_audio_packets(); // 60 ms packets
+    let table = ChannelMappingTable::new(2, 0, vec![0, 255, 1]);
+    let mut ms = MultistreamDecoder::new(table);
+    for pk in audio.iter().take(4) {
+        let p = oxideav_opus::assemble_multistream_packet(&[pk, pk]).unwrap();
+        ms.decode_packet(&p).unwrap();
+    }
+    let lost = ms.conceal_loss();
+    assert_eq!(lost.channels, 3);
+    assert_eq!(lost.samples_per_channel, 2880);
+    assert_eq!(lost.pcm.len(), 2880 * 3);
+    for s in 0..lost.samples_per_channel {
+        assert_eq!(lost.pcm[s * 3 + 1], 0);
+        assert_eq!(lost.pcm[s * 3], lost.pcm[s * 3 + 2]);
+    }
+}

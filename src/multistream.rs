@@ -203,6 +203,11 @@ pub fn assemble_multistream_packet(packets: &[&[u8]]) -> Result<Vec<u8>, Error> 
 ///
 /// The same decoded channel MAY be routed to several output channels;
 /// some decoded channels MAY be unused — the §5.1.1 mapping is arbitrary.
+///
+/// Each stream is decoded at its §5.1.1 item 2 width — stereo for the
+/// first `M` (coupled) streams, mono for the rest — regardless of the
+/// per-packet §3.1 stereo flag (RFC 6716 §2.1.2: mono duplicates into
+/// both channels, stereo averages down to mono).
 #[derive(Debug)]
 pub struct MultistreamDecoder {
     mapping: ChannelMappingTable,
@@ -214,6 +219,9 @@ pub struct MultistreamDecoder {
 impl MultistreamDecoder {
     /// Build a decoder for the given §5.1.1 channel-mapping table,
     /// producing 48 kHz output.
+    ///
+    /// The table is not validated here; [`Self::decode_packet`] rejects
+    /// a table that fails [`ChannelMappingTable::validate`].
     pub fn new(mapping: ChannelMappingTable) -> Self {
         Self::with_output_rate(mapping, crate::decoder::OUTPUT_SAMPLE_RATE_HZ)
             .expect("48 kHz is always supported")
@@ -295,17 +303,51 @@ impl MultistreamDecoder {
     /// channels per the §5.1.1 mapping. Index-255 output channels are
     /// filled with silence.
     ///
-    /// Returns [`Error::MalformedPacket`] if the split fails or if a
-    /// sub-stream decode fails; the output sample count is taken from the
-    /// first stream (RFC 7845 §3 requires every stream in a packet to
-    /// have the same duration).
+    /// Every sub-packet is parsed and checked *before* any decoder
+    /// state is touched, so a rejected packet leaves the decoder exactly
+    /// as it was. Returns [`Error::MalformedPacket`] when:
+    ///
+    /// * the mapping table breaks a §5.1.1 MUST
+    ///   ([`ChannelMappingTable::validate`]);
+    /// * the split fails (a zero-octet packet — RFC 7845 §3 requires
+    ///   treating it as malformed — a malformed self-delimited prefix, or
+    ///   no bytes left for the final stream);
+    /// * a sub-packet violates RFC 6716 §3.2 (reported as that error);
+    /// * the sub-packets do not all have the first one's duration (RFC
+    ///   7845 §3: "All of the Opus packets in a single Ogg packet MUST be
+    ///   constrained to have the same duration", and a packet that
+    ///   differs SHOULD be treated as having an invalid TOC sequence).
+    ///
+    /// Per §5.1.1 item 2 the first `M` streams decode as stereo and the
+    /// rest as mono whatever each packet's own §3.1 stereo flag says:
+    /// a mono packet in a coupled stream feeds both of its channels, and
+    /// a stereo packet in a mono stream is averaged down to one channel
+    /// (RFC 6716 §2.1.2).
     pub fn decode_packet(&mut self, packet: &[u8]) -> Result<MultistreamAudio, Error> {
-        let streams = split_multistream_packet(packet, self.mapping.stream_count)?;
-        let coupled = self.mapping.coupled_count as usize;
+        use crate::frames::OpusPacket;
+        use crate::framing_self_delim::parse_self_delimited;
 
-        // Decode every stream. `decoded[s]` is the interleaved PCM of
-        // stream `s` together with its channel count.
-        let mut decoded: Vec<(Vec<i16>, u8)> = Vec::with_capacity(streams.len());
+        self.mapping
+            .validate()
+            .map_err(|_| Error::MalformedPacket)?;
+        let streams = split_multistream_packet(packet, self.mapping.stream_count)?;
+
+        // Validate every sub-packet and the §3 equal-duration rule up
+        // front, from the TOC sequences alone.
+        let mut duration_tenths_ms: Option<u32> = None;
+        for stream in &streams {
+            let parsed = if stream.self_delimited {
+                parse_self_delimited(stream.bytes)?.packet
+            } else {
+                OpusPacket::parse(stream.bytes)?
+            };
+            let d = u32::from(parsed.toc.frame_size_tenths_ms) * parsed.frame_count() as u32;
+            if *duration_tenths_ms.get_or_insert(d) != d {
+                return Err(Error::MalformedPacket);
+            }
+        }
+
+        let mut decoded = Vec::with_capacity(streams.len());
         for (s, stream) in streams.iter().enumerate() {
             let dec = &mut self.decoders[s];
             let audio = if stream.self_delimited {
@@ -314,64 +356,74 @@ impl MultistreamDecoder {
                 dec.decode_packet(stream.bytes)
             }
             .map_err(|_| Error::MalformedPacket)?;
-            decoded.push((audio.pcm, audio.channels));
+            decoded.push(audio);
         }
+        Ok(self.assemble(decoded))
+    }
 
-        // RFC 7845 §3: "All of the Opus packets in a single Ogg packet
-        // MUST be constrained to have the same duration." A stream whose
-        // per-channel sample count differs from the first is treated as
-        // malformed (the channel assembly below relies on equal lengths).
+    /// Conceal one lost multistream packet: every stream's decoder runs
+    /// its loss concealment ([`crate::decoder::OpusDecoder::conceal_loss`])
+    /// and the results are assembled through the §5.1.1 mapping exactly
+    /// like a decoded packet. The concealed duration is the last decoded
+    /// packet's (20 ms with no history).
+    ///
+    /// Use this where a packet is missing from the stream (e.g. a gap a
+    /// demuxer could not repair per RFC 7845 §4.1), so the output keeps
+    /// its timeline. An invalid mapping table yields silence.
+    pub fn conceal_loss(&mut self) -> MultistreamAudio {
+        let decoded = self.decoders.iter_mut().map(|d| d.conceal_loss()).collect();
+        self.assemble(decoded)
+    }
+
+    /// Route per-stream decoder outputs into the `C` output channels
+    /// (§5.1.1 item 3). Streams are first brought to their configured
+    /// width — stereo for the first `M`, mono for the rest — and the
+    /// output length is the shortest stream's.
+    fn assemble(&self, decoded: Vec<crate::decoder::DecodedAudio>) -> MultistreamAudio {
+        let coupled = self.mapping.coupled_count as usize;
+        let decoded: Vec<_> = decoded
+            .into_iter()
+            .enumerate()
+            .map(|(s, audio)| audio.into_channels(if s < coupled { 2 } else { 1 }))
+            .collect();
         let samples_per_channel = decoded
-            .first()
-            .map(|(pcm, ch)| pcm.len() / (*ch).max(1) as usize)
+            .iter()
+            .map(|a| a.samples_per_channel())
+            .min()
             .unwrap_or(0);
-        for (pcm, ch) in &decoded[1..] {
-            let spc = pcm.len() / (*ch).max(1) as usize;
-            if spc != samples_per_channel {
-                return Err(Error::MalformedPacket);
-            }
-        }
 
         let c = self.mapping.output_channels() as usize;
         let mut out = vec![0i16; samples_per_channel * c];
+        let table_ok = self.mapping.validate().is_ok();
 
         for (out_ch, &index) in self.mapping.mapping.iter().enumerate() {
-            if index == 255 {
+            if index == 255 || !table_ok {
                 // §5.1.1: pure silence; `out` already zeroed.
                 continue;
             }
-            // Resolve (stream, channel-within-stream) from the index per
-            // §5.1.1: index < 2*M selects coupled (stereo) stream index/2
-            // with L/R by parity; 2*M ≤ index < 255 selects mono stream
-            // index − M.
+            // §5.1.1 item 3: index < 2*M selects coupled (stereo)
+            // stream index/2, left if even and right if odd;
+            // 2*M ≤ index < 255 selects mono stream index − M.
             let (stream_idx, chan_in_stream) = if (index as usize) < 2 * coupled {
                 (index as usize / 2, index as usize % 2)
             } else {
                 ((index as usize) - coupled, 0usize)
             };
-            let (pcm, ch) = &decoded[stream_idx];
-            // The decoder's interleave width. A coupled stream whose
-            // packet decoded internally mono returns a single channel; in
-            // that case fall back to channel 0 for the requested L/R.
-            let src_channels = (*ch as usize).max(1);
-            let src_chan = if chan_in_stream < src_channels {
-                chan_in_stream
-            } else {
-                0
+            let Some(audio) = decoded.get(stream_idx) else {
+                continue;
             };
+            let width = audio.channels.max(1) as usize;
             for sample in 0..samples_per_channel {
-                let src_idx = sample * src_channels + src_chan;
-                let v = pcm.get(src_idx).copied().unwrap_or(0);
-                out[sample * c + out_ch] = v;
+                out[sample * c + out_ch] = audio.pcm[sample * width + chan_in_stream];
             }
         }
 
-        Ok(MultistreamAudio {
+        MultistreamAudio {
             pcm: out,
             channels: self.mapping.output_channels(),
             sample_rate_hz: self.output_rate_hz(),
             samples_per_channel,
-        })
+        }
     }
 }
 
