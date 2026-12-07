@@ -172,6 +172,12 @@ const ELECT_ACCEPT_FRACTION: f64 = 0.94;
 /// gain-selection comments).
 const RATE_RESIDUAL_FLOOR: f64 = 0.05;
 
+/// Fixed-quality gain floor: the residual estimate of an encoder that
+/// never set the rate knob is floored at this fraction of the
+/// subframe's signal RMS (−34 dB: only near-perfect open-loop
+/// predictions reach it).
+const QUALITY_RESIDUAL_FLOOR: f64 = 0.02;
+
 /// Largest level, relative to the subframe's signal, that the
 /// decoder's zero-pulse offset noise may reach after the synthesis
 /// filters (see the gain selection).
@@ -1143,7 +1149,12 @@ impl ChannelAnalyzer {
         // Steps 0–3 (activity, short-term prediction, pitch, LTP) do
         // not depend on the quantisation-rate knob beyond one switch,
         // so the trial encodes of a packet's rate election share them.
-        let ltp_capped = self.rate_control && self.pulse_rms < TARGET_PULSE_RMS;
+        // The fixed-quality path (no rate knob) caps the long-term
+        // loop gain too: on a steady tone an uncapped row recirculates
+        // the closed loop's own quantisation noise, and the frame cost
+        // swings 2x from frame to frame with the input's sub-sample
+        // alignment.
+        let ltp_capped = !self.rate_control || self.pulse_rms < TARGET_PULSE_RMS;
         // The floor encoding (a hard ceiling every ordinary attempt
         // overshot) codes the frame unvoiced: no §4.2.7.6 pitch lag,
         // contour or LTP filter bits, the costliest side information
@@ -1208,6 +1219,15 @@ impl ChannelAnalyzer {
             if self.rate_control {
                 let sig_rms = signal_rms[s];
                 rms = rms.max(sig_rms * RATE_RESIDUAL_FLOOR);
+            } else {
+                // The fixed-quality path has the same hazard at the
+                // extreme: an exactly periodic input whose period
+                // lands on a whole lag predicts open-loop to almost
+                // nothing, while the closed loop still has to code
+                // the previous frames' quantisation noise (a 220 Hz
+                // tone set coded one frame in five at 1.6x the
+                // size). A floor far below any ordinary residual.
+                rms = rms.max(signal_rms[s] * QUALITY_RESIDUAL_FLOOR);
             }
             // e_raw ≈ res * 2^31 / gain_Q16 (see the module docs of
             // silk_excitation_quantize): gain that lands the pulses on
