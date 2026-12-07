@@ -270,6 +270,91 @@ impl DecodedAudio {
     }
 }
 
+/// Decoded audio for one Opus packet in floating point
+/// ([`OpusDecoder::decode_packet_f32`]): interleaved `f32` PCM, full
+/// scale ±1.0, plus the per-frame outcomes.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct DecodedAudioF32 {
+    /// Interleaved PCM at [`Self::sample_rate_hz`], full scale ±1.0
+    /// (values beyond it are kept, not clipped). Same layout and
+    /// length as [`DecodedAudio::pcm`].
+    pub pcm: Vec<f32>,
+    /// Number of audio channels (1 for mono, 2 for stereo).
+    pub channels: u8,
+    /// Output sample rate in Hz.
+    pub sample_rate_hz: u32,
+    /// Per-Opus-frame outcomes, in packet order.
+    pub frame_outcomes: Vec<FrameOutcome>,
+}
+
+impl DecodedAudioF32 {
+    /// Build `DecodedAudioF32` from every field, in declaration order.
+    pub fn new(
+        pcm: Vec<f32>,
+        channels: u8,
+        sample_rate_hz: u32,
+        frame_outcomes: Vec<FrameOutcome>,
+    ) -> Self {
+        Self {
+            pcm,
+            channels,
+            sample_rate_hz,
+            frame_outcomes,
+        }
+    }
+
+    /// Package the float twin (16-bit amplitude scale) of `audio`.
+    fn from_twin(mut twin: Vec<f32>, audio: &DecodedAudio) -> Self {
+        // The twin mirrors every i16 write; pad defensively should a
+        // future stage forget one (exact conversion of the i16 sample).
+        if twin.len() != audio.pcm.len() {
+            debug_assert_eq!(twin.len(), audio.pcm.len(), "float twin out of step");
+            twin.truncate(audio.pcm.len());
+            let have = twin.len();
+            twin.extend(audio.pcm[have..].iter().map(|&s| f32::from(s)));
+        }
+        for v in &mut twin {
+            *v /= 32768.0;
+        }
+        Self {
+            pcm: twin,
+            channels: audio.channels,
+            sample_rate_hz: audio.sample_rate_hz,
+            frame_outcomes: audio.frame_outcomes.clone(),
+        }
+    }
+
+    /// Re-lay this packet's audio onto a fixed output channel count
+    /// (1 or 2); see [`DecodedAudio::into_channels`].
+    pub fn into_channels(mut self, channels: u8) -> Self {
+        match (self.channels, channels) {
+            (1, 2) => {
+                self.pcm = self.pcm.iter().flat_map(|&s| [s, s]).collect();
+                self.channels = 2;
+            }
+            (2, 1) => {
+                self.pcm = self
+                    .pcm
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|p| 0.5 * (p[0] + p[1]))
+                    .collect();
+                self.channels = 1;
+            }
+            _ => {}
+        }
+        self
+    }
+
+    /// Total per-channel sample count across every Opus frame in the
+    /// packet.
+    pub fn samples_per_channel(&self) -> usize {
+        self.pcm.len() / self.channels.max(1) as usize
+    }
+}
+
 /// Why an in-band FEC ([`OpusDecoder::decode_packet_fec`]) recovery
 /// produced the samples it did (RFC 6716 §2.1.7 / §4.2.5).
 ///
@@ -501,6 +586,14 @@ pub struct OpusDecoder {
     /// The §6 final range decoder state of the most recently decoded
     /// Opus frame; see [`Self::final_range`].
     final_range: u32,
+    /// Unquantised twin of the packet output being assembled, present
+    /// only during a float decode ([`Self::decode_packet_f32`] and
+    /// friends): the same interleaved samples on the 16-bit amplitude
+    /// scale before any 16-bit rounding / clipping, kept index-aligned
+    /// with the i16 buffer. Every stage that writes the i16 output
+    /// writes its twin here (SILK samples convert exactly; CELT
+    /// samples come straight from the synthesis).
+    flt: Option<Vec<f32>>,
 }
 
 impl OpusDecoder {
@@ -637,6 +730,63 @@ impl OpusDecoder {
     pub fn decode_self_delimited_packet(&mut self, packet: &[u8]) -> Result<DecodedAudio, Error> {
         let parsed = crate::framing_self_delim::parse_self_delimited(packet)?.packet;
         self.decode_parsed_packet(parsed)
+    }
+
+    /// [`Self::decode_packet`] with floating-point output: the same
+    /// packet decode, delivered as `f32` samples where full scale is
+    /// ±1.0 (a 16-bit sample `s` reads `s / 32768`).
+    ///
+    /// The float samples are not derived from the 16-bit output. The
+    /// CELT layer (CELT-only frames, the Hybrid high band, the §4.5.1
+    /// redundant frames, the Hybrid→SILK overlap flush) contributes
+    /// its synthesis output before any 16-bit rounding, and nothing is
+    /// clipped: loud material may exceed ±1.0, as is normal for float
+    /// Opus output, and the output soft clipper
+    /// ([`Self::set_soft_clip`]) does not apply. The SILK layer is
+    /// integer-native (RFC 6716 §4.2 synthesizes 16-bit samples), so
+    /// SILK-only audio converts exactly. The §4.4 / §4.5 concealment
+    /// and cross-fade stages run on the unrounded values as well.
+    ///
+    /// The decoder state advances exactly as for
+    /// [`Self::decode_packet`], so the two may be mixed freely within
+    /// one stream; where neither path clips, the two agree to within
+    /// the 16-bit rounding (about one 16-bit step).
+    pub fn decode_packet_f32(&mut self, packet: &[u8]) -> Result<DecodedAudioF32, Error> {
+        let parsed = OpusPacket::parse(packet)?;
+        Ok(self.decode_parsed_packet_f32(parsed))
+    }
+
+    /// [`Self::decode_self_delimited_packet`] with floating-point output
+    /// (see [`Self::decode_packet_f32`]).
+    pub fn decode_self_delimited_packet_f32(
+        &mut self,
+        packet: &[u8],
+    ) -> Result<DecodedAudioF32, Error> {
+        let parsed = crate::framing_self_delim::parse_self_delimited(packet)?.packet;
+        Ok(self.decode_parsed_packet_f32(parsed))
+    }
+
+    /// [`Self::conceal_loss`] with floating-point output (see
+    /// [`Self::decode_packet_f32`]): the concealment's extrapolation
+    /// before 16-bit rounding.
+    pub fn conceal_loss_f32(&mut self) -> DecodedAudioF32 {
+        self.flt = Some(Vec::new());
+        let audio = self.conceal_loss();
+        let flt = self.flt.take().unwrap_or_default();
+        DecodedAudioF32::from_twin(flt, &audio)
+    }
+
+    /// Run the float decode of an already-parsed packet: the regular
+    /// decode with the float twin collecting alongside.
+    fn decode_parsed_packet_f32(&mut self, parsed: OpusPacket<'_>) -> DecodedAudioF32 {
+        self.flt = Some(Vec::new());
+        // `decode_parsed_packet` cannot fail once the packet parsed.
+        let audio = self.decode_parsed_packet(parsed);
+        let flt = self.flt.take().unwrap_or_default();
+        match audio {
+            Ok(audio) => DecodedAudioF32::from_twin(flt, &audio),
+            Err(_) => DecodedAudioF32::new(Vec::new(), 1, self.output_rate_hz(), Vec::new()),
+        }
     }
 
     /// Shared decode body for both the regular ([`Self::decode_packet`])
@@ -805,9 +955,10 @@ impl OpusDecoder {
         let channels = self.last_channels.unwrap_or(1);
         let _ = per_channel;
         let mode = self.prev_mode.unwrap_or(OperatingMode::SilkOnly);
-        let pcm = self.conceal_frame(mode, tenths, channels);
+        let chunk = self.conceal_frame(mode, tenths, channels);
+        self.flt_extend(&chunk);
         DecodedAudio {
-            pcm,
+            pcm: chunk.pcm,
             channels,
             sample_rate_hz: self.output_rate_hz(),
             frame_outcomes: vec![FrameOutcome {
@@ -860,7 +1011,8 @@ impl OpusDecoder {
                 routing.frame_size_tenths_ms,
                 channels,
             );
-            pcm.extend_from_slice(&chunk);
+            pcm.extend_from_slice(&chunk.pcm);
+            self.flt_extend(&chunk);
             return FrameOutcome {
                 samples_per_channel: per_channel,
                 status: FrameDecodeStatus::DtxOrLost,
@@ -870,9 +1022,12 @@ impl OpusDecoder {
         // §4.5 recommended PLC fill for a non-normative transition: 5 ms
         // extrapolated from the previous mode's output, BEFORE this
         // frame's output joins the history.
+        let want_float = self.flt.is_some();
         let fill = self.transition_fill.take().and_then(|flavor| {
             let f5 = self.out_samples(50);
-            self.plc.extrapolate(f5, channels as usize, flavor)
+            self.plc
+                .extrapolate_dual(f5, channels as usize, flavor, want_float)
+                .map(|(pcm, flt)| DualPcm { pcm, flt })
         });
 
         let start = pcm.len();
@@ -902,19 +1057,20 @@ impl OpusDecoder {
                 crate::celt_redundancy::RedundancyDecision::Present { .. }
             );
             if !redundant {
-                apply_transition_fill(
-                    &mut pcm[start..],
-                    &fill,
-                    channels as usize,
-                    self.downsample(),
-                );
+                let ds = self.downsample();
+                apply_transition_fill(&mut pcm[start..], &fill.pcm, channels as usize, ds);
+                if let (Some(flt), Some(fill)) = (self.flt.as_mut(), fill.flt.as_ref()) {
+                    apply_transition_fill(&mut flt[start..], fill, channels as usize, ds);
+                }
             }
         }
         // §4.4 bookkeeping for a coded frame: cross-lap a pending
         // concealment tail into this (first post-concealment) frame's
         // head, then record the output as concealment history and
         // re-arm the loss counter.
-        self.plc.apply_tail(&mut pcm[start..], channels as usize);
+        let flt = self.flt.as_mut().map(|f| &mut f[start..]);
+        self.plc
+            .apply_tail_dual(&mut pcm[start..], flt, channels as usize);
         self.plc.feed_decoded(&pcm[start..], channels as usize);
         self.celt_loss_count = 0;
         outcome
@@ -927,19 +1083,90 @@ impl OpusDecoder {
     /// cases when the channel count changes as well"), returning it
     /// on the output-rate timeline. `None` when no CELT state is
     /// carried (nothing to flush).
-    fn celt_overlap_flush(&mut self, channels: usize) -> Option<Vec<i16>> {
+    fn celt_overlap_flush(&mut self, channels: usize) -> Option<DualPcm> {
         let downsample = self.downsample();
+        let want_float = self.flt.is_some();
         let synth = self.celt_synth.as_mut()?;
         let n = output_samples_per_channel(25);
         synth.set_geometry(channels, n);
         let freq = vec![0.0f64; channels * n];
         let mut out48 = vec![0i32; channels * n];
-        synth.synthesize_frame_wide(&freq, 1, None, &mut out48);
+        let mut flt48 = want_float.then(|| vec![0f32; channels * n]);
+        synth.synthesize_frame_dual(&freq, 1, None, &mut out48, flt48.as_deref_mut());
         let mut wide = vec![0i32; out48.len() / downsample];
         decimate_interleaved(&out48, &mut wide, channels, downsample);
+        let flt = flt48.map(|f48| {
+            let mut f = vec![0f32; wide.len()];
+            decimate_interleaved(&f48, &mut f, channels, downsample);
+            f
+        });
         let mut out = vec![0i16; wide.len()];
         self.clip_into(&wide, &mut out, channels);
-        Some(out)
+        Some(DualPcm { pcm: out, flt })
+    }
+
+    /// Append `chunk` to the float twin (when a float decode is
+    /// running), keeping it aligned with the i16 output it mirrors;
+    /// a chunk without a float rendering converts its i16 samples.
+    fn flt_extend(&mut self, chunk: &DualPcm) {
+        if let Some(flt) = self.flt.as_mut() {
+            match &chunk.flt {
+                Some(f) => flt.extend_from_slice(f),
+                None => flt.extend(chunk.pcm.iter().map(|&s| f32::from(s))),
+            }
+        }
+    }
+
+    /// Overwrite the float twin from `start` on with the (exactly
+    /// converted) i16 output `pcm[start..]` — for integer-native
+    /// stages (the SILK layer, §4.6 silence floors).
+    fn flt_sync(&mut self, pcm: &[i16], start: usize) {
+        if let Some(flt) = self.flt.as_mut() {
+            flt.resize(pcm.len(), 0.0);
+            for (f, &s) in flt[start..].iter_mut().zip(&pcm[start..]) {
+                *f = f32::from(s);
+            }
+        }
+    }
+
+    /// Mix a Hybrid→SILK overlap flush into the head of the frame at
+    /// `start` in both the i16 output and its float twin.
+    fn add_flush_into_head(&mut self, pcm: &mut [i16], start: usize, flush: &DualPcm) {
+        add_into_head(&mut pcm[start..], &flush.pcm);
+        if let Some(flt) = self.flt.as_mut() {
+            match &flush.flt {
+                Some(f) => add_into_head(&mut flt[start..], f),
+                None => {
+                    let f: Vec<f32> = flush.pcm.iter().map(|&s| f32::from(s)).collect();
+                    add_into_head(&mut flt[start..], &f);
+                }
+            }
+        }
+    }
+
+    /// Apply the §4.5.1.4 redundant-frame cross-lap to the frame at
+    /// `start` in both the i16 output and its float twin.
+    fn cross_lap_redundant(
+        &mut self,
+        pcm: &mut [i16],
+        start: usize,
+        red: &DualPcm,
+        channels: usize,
+        position: crate::celt_redundancy::RedundancyPosition,
+    ) {
+        let ds = self.downsample();
+        apply_redundancy_cross_lap(&mut pcm[start..], &red.pcm, channels, position, ds);
+        if let Some(flt) = self.flt.as_mut() {
+            let conv;
+            let red_f: &[f32] = match &red.flt {
+                Some(f) => f,
+                None => {
+                    conv = red.pcm.iter().map(|&s| f32::from(s)).collect::<Vec<_>>();
+                    &conv
+                }
+            };
+            apply_redundancy_cross_lap(&mut flt[start..], red_f, channels, position, ds);
+        }
     }
 
     /// Decode one SILK-only Opus frame (§4.2).
@@ -1017,6 +1244,8 @@ impl OpusDecoder {
                 Err(_) => FrameDecodeStatus::SilkDecodeError,
             }
         };
+        // SILK output is integer-native: its float twin is exact.
+        self.flt_sync(pcm, pcm_start);
 
         // §4.5.1: the implicit redundancy signal only means anything
         // when the SILK layer decoded cleanly (a desynchronized coder's
@@ -1055,18 +1284,18 @@ impl OpusDecoder {
                     && !(beginning && prev_end_redundancy)
                     && let Some(flush) = self.celt_overlap_flush(channels as usize)
                 {
-                    add_into_head(&mut pcm[pcm_start..], &flush);
+                    self.add_flush_into_head(pcm, pcm_start, &flush);
                 }
                 if !beginning {
                     red_pcm = self.decode_redundant_celt(red_bytes, &params, true);
                 }
                 if let Some(red_pcm) = red_pcm {
-                    apply_redundancy_cross_lap(
-                        &mut pcm[pcm_start..],
+                    self.cross_lap_redundant(
+                        pcm,
+                        pcm_start,
                         &red_pcm,
                         channels as usize,
                         params.position,
-                        self.downsample(),
                     );
                 }
             }
@@ -1076,7 +1305,7 @@ impl OpusDecoder {
         if self.hybrid_to_silk_flush.take().is_some()
             && let Some(flush) = self.celt_overlap_flush(channels as usize)
         {
-            add_into_head(&mut pcm[pcm_start..], &flush);
+            self.add_flush_into_head(pcm, pcm_start, &flush);
         }
         self.last_redundancy = redundancy;
         self.frame_rng = rd.range_size();
@@ -1678,6 +1907,7 @@ impl OpusDecoder {
         frame_tenths_ms: u16,
         channels: usize,
         out: &mut [i16],
+        flt: Option<&mut [f32]>,
     ) {
         let (Some(energy), Some(synth)) = (self.celt_energy.as_mut(), self.celt_synth.as_mut())
         else {
@@ -1733,9 +1963,17 @@ impl OpusDecoder {
         energy.rng = seed;
         self.celt_loss_count += 1;
         let mut celt_pcm = vec![0i32; channels * n];
-        synth.synthesize_frame_wide(&freq, 1, None, &mut celt_pcm);
+        let mut celt_flt = flt.as_ref().map(|_| vec![0f32; channels * n]);
+        synth.synthesize_frame_dual(&freq, 1, None, &mut celt_pcm, celt_flt.as_deref_mut());
         let ds = self.downsample();
         let per_channel = out.len() / channels.max(1);
+        if let (Some(flt), Some(celt_flt)) = (flt, celt_flt.as_ref()) {
+            for i in 0..per_channel {
+                for c in 0..channels {
+                    flt[i * channels + c] += celt_flt[i * ds * channels + c];
+                }
+            }
+        }
         let mut sum = vec![0i32; out.len()];
         for i in 0..per_channel {
             for c in 0..channels {
@@ -1756,9 +1994,10 @@ impl OpusDecoder {
         mode: OperatingMode,
         frame_tenths_ms: u16,
         channels: u8,
-    ) -> Vec<i16> {
+    ) -> DualPcm {
         let per_channel = self.out_samples(frame_tenths_ms);
         let ch = channels as usize;
+        let want_float = self.flt.is_some();
         if mode != OperatingMode::Hybrid {
             // Only the Hybrid CELT layer passes the soft clipper here;
             // any dip it carried ends with this frame.
@@ -1767,20 +2006,28 @@ impl OpusDecoder {
         if mode != OperatingMode::CeltOnly {
             let mut out = vec![0i16; per_channel * ch];
             if self.conceal_silk_layer(frame_tenths_ms, channels, &mut out) {
+                let mut flt =
+                    want_float.then(|| out.iter().map(|&s| f32::from(s)).collect::<Vec<_>>());
                 if mode == OperatingMode::Hybrid {
-                    self.conceal_hybrid_celt_layer(frame_tenths_ms, ch, &mut out);
+                    self.conceal_hybrid_celt_layer(
+                        frame_tenths_ms,
+                        ch,
+                        &mut out,
+                        flt.as_deref_mut(),
+                    );
                 }
                 // Keep the output-rate history continuous for a later
                 // CELT-flavour concealment or transition fill.
                 self.plc.feed_decoded(&out, ch);
-                return out;
+                return DualPcm { pcm: out, flt };
             }
         }
         let flavor = match mode {
             OperatingMode::CeltOnly => crate::plc::PlcFlavor::Celt,
             _ => crate::plc::PlcFlavor::Silk,
         };
-        self.plc.conceal(per_channel, ch, flavor)
+        let (pcm, flt) = self.plc.conceal_dual(per_channel, ch, flavor, want_float);
+        DualPcm { pcm, flt }
     }
 
     /// Decode one CELT-only Opus frame (§4.3) end-to-end.
@@ -1811,6 +2058,7 @@ impl OpusDecoder {
         let channels = routing.channel_count() as usize;
         let pcm_start = pcm.len();
         push_silence(pcm, per_channel, channels as u8);
+        self.flt_sync(pcm, pcm_start);
         let err = FrameOutcome {
             samples_per_channel: per_channel,
             status: FrameDecodeStatus::CeltDecodeError,
@@ -1903,11 +2151,23 @@ impl OpusDecoder {
         let blocks = if out.transient { m } else { 1 };
         let synth = self.celt_synth.as_mut().expect("state built above");
         let mut frame_pcm = vec![0i32; channels * n];
-        synth.synthesize_frame_wide(&freq, blocks, out.post_filter, &mut frame_pcm);
+        let mut frame_flt = self.flt.as_ref().map(|_| vec![0f32; channels * n]);
+        synth.synthesize_frame_dual(
+            &freq,
+            blocks,
+            out.post_filter,
+            &mut frame_pcm,
+            frame_flt.as_deref_mut(),
+        );
+        let ds = self.downsample();
         let mut wide = vec![0i32; per_channel * channels];
-        decimate_interleaved(&frame_pcm, &mut wide, channels, self.downsample());
+        decimate_interleaved(&frame_pcm, &mut wide, channels, ds);
         let region = &mut pcm[pcm_start..pcm_start + per_channel * channels];
         self.clip_into(&wide, region, channels);
+        if let (Some(flt), Some(frame_flt)) = (self.flt.as_mut(), frame_flt.as_ref()) {
+            let dst = &mut flt[pcm_start..pcm_start + per_channel * channels];
+            decimate_interleaved(frame_flt, dst, channels, ds);
+        }
 
         FrameOutcome {
             samples_per_channel: per_channel,
@@ -2397,6 +2657,8 @@ impl OpusDecoder {
                 Err(_) => false,
             }
         };
+        // The SILK layer is integer-native: its float twin is exact.
+        self.flt_sync(pcm, pcm_start);
         if !silk_ok {
             // §4.6 floor: the reserved silence stands in. A deferred
             // §4.5.2 CELT reset still applies (the broken frame cannot
@@ -2407,6 +2669,7 @@ impl OpusDecoder {
                 self.celt_synth = None;
             }
             pcm[pcm_start..].fill(0);
+            self.flt_sync(pcm, pcm_start);
             return FrameOutcome {
                 samples_per_channel: per_channel,
                 status: FrameDecodeStatus::SilkDecodeError,
@@ -2444,7 +2707,7 @@ impl OpusDecoder {
         // §4.5.2 / Figure 18 `R & |H`: a beginning-position redundant
         // frame (CELT→Hybrid transition) decodes on the carried CELT
         // state, BEFORE the deferred main-layer reset.
-        let mut red_pcm: Option<Vec<i16>> = None;
+        let mut red_pcm: Option<DualPcm> = None;
         if let Some(params) = &red_params
             && matches!(
                 params.position,
@@ -2525,6 +2788,7 @@ impl OpusDecoder {
             // 72-byte-frame code-1 fixture, whose reference decode
             // keeps the SILK audio).
             pcm[pcm_start..].fill(0);
+            self.flt_sync(pcm, pcm_start);
             return FrameOutcome {
                 samples_per_channel: per_channel,
                 status: FrameDecodeStatus::CeltDecodeError,
@@ -2548,7 +2812,14 @@ impl OpusDecoder {
         let blocks = if out.transient { m } else { 1 };
         let synth = self.celt_synth.as_mut().expect("state built above");
         let mut celt_pcm = vec![0i32; channels * n];
-        synth.synthesize_frame_wide(&freq, blocks, out.post_filter, &mut celt_pcm);
+        let mut celt_flt = self.flt.as_ref().map(|_| vec![0f32; channels * n]);
+        synth.synthesize_frame_dual(
+            &freq,
+            blocks,
+            out.post_filter,
+            &mut celt_pcm,
+            celt_flt.as_deref_mut(),
+        );
 
         // §4.4: the layer outputs sum on the output-rate timeline, then
         // convert to 16 bits through the soft clipper (saturating when
@@ -2565,6 +2836,15 @@ impl OpusDecoder {
                 }
             }
             self.clip_into(&sum, region, channels);
+            // The float twin sums the unquantised CELT layer onto the
+            // (exact) SILK layer, with no rounding or clipping.
+            if let (Some(flt), Some(celt_flt)) = (self.flt.as_mut(), celt_flt.as_ref()) {
+                for i in 0..per_channel {
+                    for c in 0..channels {
+                        flt[pcm_start + i * channels + c] += celt_flt[i * ds * channels + c];
+                    }
+                }
+            }
         }
 
         // §4.5.2 / Figure 18 `!R`: an end-position redundant frame
@@ -2582,13 +2862,7 @@ impl OpusDecoder {
             red_pcm = self.decode_redundant_celt(red_bytes, params, true);
         }
         if let (Some(params), Some(red)) = (&red_params, &red_pcm) {
-            apply_redundancy_cross_lap(
-                &mut pcm[pcm_start..],
-                red,
-                channels,
-                params.position,
-                self.downsample(),
-            );
+            self.cross_lap_redundant(pcm, pcm_start, red, channels, params.position);
         }
 
         FrameOutcome {
@@ -2616,7 +2890,7 @@ impl OpusDecoder {
         red: &[u8],
         params: &crate::redundancy_decode_params::RedundantFrameParams,
         reset_before: bool,
-    ) -> Option<Vec<i16>> {
+    ) -> Option<DualPcm> {
         use crate::celt_band_layout::CeltFrameSize;
 
         let n = output_samples_per_channel(params.duration_tenths_ms);
@@ -2693,9 +2967,22 @@ impl OpusDecoder {
         let blocks = if out.transient { m } else { 1 };
         let synth = self.celt_synth.as_mut().expect("built above");
         let mut red_pcm = vec![0i32; channels * n];
-        synth.synthesize_frame_wide(&freq, blocks, out.post_filter, &mut red_pcm);
-        let mut wide = vec![0i32; red_pcm.len() / self.downsample()];
-        decimate_interleaved(&red_pcm, &mut wide, channels, self.downsample());
+        let mut red_flt48 = self.flt.as_ref().map(|_| vec![0f32; channels * n]);
+        synth.synthesize_frame_dual(
+            &freq,
+            blocks,
+            out.post_filter,
+            &mut red_pcm,
+            red_flt48.as_deref_mut(),
+        );
+        let ds = self.downsample();
+        let mut wide = vec![0i32; red_pcm.len() / ds];
+        decimate_interleaved(&red_pcm, &mut wide, channels, ds);
+        let red_flt = red_flt48.map(|f48| {
+            let mut f = vec![0f32; wide.len()];
+            decimate_interleaved(&f48, &mut f, channels, ds);
+            f
+        });
         // The redundant frame is a separate signal cross-lapped into the
         // main output: clip it on its own, without the carried state.
         let mut red_out = vec![0i16; wide.len()];
@@ -2711,7 +2998,10 @@ impl OpusDecoder {
                 self.output_rate_hz(),
             );
         }
-        Some(red_out)
+        Some(DualPcm {
+            pcm: red_out,
+            flt: red_flt,
+        })
     }
 }
 
@@ -2730,9 +3020,9 @@ impl OpusDecoder {
 /// power-complementary CELT MDCT window (§4.5.1.4), squared into
 /// amplitude weights exactly as the §4.3.7.1 post-filter transition
 /// does.
-fn apply_redundancy_cross_lap(
-    region: &mut [i16],
-    red: &[i16],
+fn apply_redundancy_cross_lap<T: OutSample>(
+    region: &mut [T],
+    red: &[T],
     channels: usize,
     position: crate::celt_redundancy::RedundancyPosition,
     downsample: usize,
@@ -2748,12 +3038,8 @@ fn apply_redundancy_cross_lap(
         return;
     }
     let window = celt_overlap_window();
-    let mix = |a: i16, b: i16, f: f64| -> i16 {
-        // a fades in under f, b fades out under 1 - f.
-        (f64::from(a) * f + f64::from(b) * (1.0 - f))
-            .round()
-            .clamp(-32768.0, 32767.0) as i16
-    };
+    // a fades in under f, b fades out under 1 - f.
+    let mix = T::mix;
     match position {
         crate::celt_redundancy::RedundancyPosition::Beginning => {
             // First 2.5 ms: redundant output as-is.
@@ -2786,10 +3072,48 @@ fn apply_redundancy_cross_lap(
 
 /// Direct-mix `add` (interleaved) into the head of `region` — the
 /// Figure 18 `+` operation (saturating at the i16 rails).
-fn add_into_head(region: &mut [i16], add: &[i16]) {
+fn add_into_head<T: OutSample>(region: &mut [T], add: &[T]) {
     for (dst, &a) in region.iter_mut().zip(add.iter()) {
-        *dst = dst.saturating_add(a);
+        *dst = T::add(*dst, a);
     }
+}
+
+/// One output sample of the §4.5 stitching stages: the i16 output
+/// (rounded, saturating) or its unquantised float twin (16-bit
+/// amplitude scale, never rounded or clamped).
+trait OutSample: Copy {
+    /// `fade_in · f + fade_out · (1 − f)`.
+    fn mix(fade_in: Self, fade_out: Self, f: f64) -> Self;
+    /// `a + b`.
+    fn add(a: Self, b: Self) -> Self;
+}
+
+impl OutSample for i16 {
+    fn mix(fade_in: i16, fade_out: i16, f: f64) -> i16 {
+        (f64::from(fade_in) * f + f64::from(fade_out) * (1.0 - f))
+            .round()
+            .clamp(-32768.0, 32767.0) as i16
+    }
+    fn add(a: i16, b: i16) -> i16 {
+        a.saturating_add(b)
+    }
+}
+
+impl OutSample for f32 {
+    fn mix(fade_in: f32, fade_out: f32, f: f64) -> f32 {
+        (f64::from(fade_in) * f + f64::from(fade_out) * (1.0 - f)) as f32
+    }
+    fn add(a: f32, b: f32) -> f32 {
+        a + b
+    }
+}
+
+/// One stretch of output in both renderings: the i16 samples and,
+/// during a float decode, their unquantised twin (16-bit amplitude
+/// scale; `None` when no float decode is running).
+struct DualPcm {
+    pcm: Vec<i16>,
+    flt: Option<Vec<f32>>,
 }
 
 /// Apply the §4.5 recommended PLC fill to the head of a new-mode
@@ -2799,7 +3123,12 @@ fn add_into_head(region: &mut [i16], add: &[i16]) {
 /// the fill into the decoded audio under the power-complementary
 /// window (the Figure 19 `P & …` join); a 2.5 ms frame crossfades
 /// over its whole length instead.
-fn apply_transition_fill(region: &mut [i16], fill: &[i16], channels: usize, downsample: usize) {
+fn apply_transition_fill<T: OutSample>(
+    region: &mut [T],
+    fill: &[T],
+    channels: usize,
+    downsample: usize,
+) {
     use crate::celt_mdct_window::{CELT_OVERLAP_48K, celt_overlap_window};
     if channels == 0 {
         return;
@@ -2811,11 +3140,7 @@ fn apply_transition_fill(region: &mut [i16], fill: &[i16], channels: usize, down
         return;
     }
     let window = celt_overlap_window();
-    let mix = |fade_in: i16, fade_out: i16, f: f64| -> i16 {
-        (f64::from(fade_in) * f + f64::from(fade_out) * (1.0 - f))
-            .round()
-            .clamp(-32768.0, 32767.0) as i16
-    };
+    let mix = T::mix;
     if per_channel >= 2 * lap {
         region[..half].copy_from_slice(&fill[..half]);
         for i in 0..lap {

@@ -413,6 +413,18 @@ impl PlcState {
     /// instead (the §4.2.7.1-style transition already resets the
     /// layers).
     pub fn apply_tail(&mut self, pcm: &mut [i16], channels: usize) {
+        self.apply_tail_dual(pcm, None, channels);
+    }
+
+    /// [`Self::apply_tail`] that also cross-laps the same tail into
+    /// `float`, the unquantised twin of `pcm` (16-bit amplitude scale,
+    /// same layout), without rounding or clamping it.
+    pub(crate) fn apply_tail_dual(
+        &mut self,
+        pcm: &mut [i16],
+        mut float: Option<&mut [f32]>,
+        channels: usize,
+    ) {
         let Some(tails) = self.tail.take() else {
             return;
         };
@@ -429,6 +441,14 @@ impl PlcState {
             for (i, &v) in head.iter().enumerate() {
                 pcm[i * channels + c] = (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
             }
+            if let Some(float) = float.as_deref_mut() {
+                let mut head: Vec<f32> =
+                    (0..n).map(|i| float[i * channels + c] / 32768.0).collect();
+                cross_lap(&mut head, tail);
+                for (i, &v) in head.iter().enumerate() {
+                    float[i * channels + c] = v * 32768.0;
+                }
+            }
         }
     }
 
@@ -440,6 +460,19 @@ impl PlcState {
     /// frame boundary; the excess is stored as the cross-lap tail for
     /// the next real frame.
     pub fn conceal(&mut self, per_channel: usize, channels: usize, flavor: PlcFlavor) -> Vec<i16> {
+        self.conceal_dual(per_channel, channels, flavor, false).0
+    }
+
+    /// [`Self::conceal`] that, when `want_float`, also returns the
+    /// extrapolation before its 16-bit rounding (16-bit amplitude
+    /// scale, unclamped). The state advances identically either way.
+    pub(crate) fn conceal_dual(
+        &mut self,
+        per_channel: usize,
+        channels: usize,
+        flavor: PlcFlavor,
+        want_float: bool,
+    ) -> (Vec<i16>, Option<Vec<f32>>) {
         self.ensure_channels(channels);
         self.consecutive_losses += 1;
         let k = self.consecutive_losses;
@@ -449,6 +482,7 @@ impl PlcState {
         let rate = self.rate_hz();
         let total = per_channel + scale(PLC_CROSS_LAP_SAMPLES, rate).max(1);
         let mut pcm = vec![0i16; per_channel * channels];
+        let mut float = want_float.then(|| vec![0f32; per_channel * channels]);
         let mut tails: Vec<Vec<f32>> = Vec::with_capacity(channels);
         for c in 0..channels {
             let hist = &self.hist[c];
@@ -458,6 +492,9 @@ impl PlcState {
             };
             for (i, &v) in ext[..per_channel].iter().enumerate() {
                 pcm[i * channels + c] = (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                if let Some(float) = float.as_mut() {
+                    float[i * channels + c] = v * 32768.0;
+                }
             }
             tails.push(ext[per_channel..].to_vec());
             let hist = &mut self.hist[c];
@@ -468,7 +505,7 @@ impl PlcState {
             }
         }
         self.tail = Some(tails);
-        pcm
+        (pcm, float)
     }
 
     /// Extrapolate `per_channel` samples past the current history
@@ -488,11 +525,26 @@ impl PlcState {
         channels: usize,
         flavor: PlcFlavor,
     ) -> Option<Vec<i16>> {
+        self.extrapolate_dual(per_channel, channels, flavor, false)
+            .map(|(pcm, _)| pcm)
+    }
+
+    /// [`Self::extrapolate`] that, when `want_float`, also returns the
+    /// extrapolation before its 16-bit rounding (16-bit amplitude
+    /// scale, unclamped).
+    pub(crate) fn extrapolate_dual(
+        &self,
+        per_channel: usize,
+        channels: usize,
+        flavor: PlcFlavor,
+        want_float: bool,
+    ) -> Option<(Vec<i16>, Option<Vec<f32>>)> {
         if self.hist.len() != channels || channels == 0 {
             return None;
         }
         let rate = self.rate_hz();
         let mut pcm = vec![0i16; per_channel * channels];
+        let mut float = want_float.then(|| vec![0f32; per_channel * channels]);
         for (c, hist) in self.hist.iter().enumerate() {
             let ext = match flavor {
                 PlcFlavor::Silk => conceal_silk_at(hist, per_channel, 1.0, 1.0, rate),
@@ -500,9 +552,12 @@ impl PlcState {
             };
             for (i, &v) in ext.iter().enumerate() {
                 pcm[i * channels + c] = (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                if let Some(float) = float.as_mut() {
+                    float[i * channels + c] = v * 32768.0;
+                }
             }
         }
-        Some(pcm)
+        Some((pcm, float))
     }
 
     fn ensure_channels(&mut self, channels: usize) {

@@ -450,7 +450,7 @@ pub use celt_trim_offsets::{
     shortest_frame_size,
 };
 pub use decoder::{
-    DecodedAudio, FecDecodeStatus, FecRecovered, FrameDecodeStatus, FrameOutcome,
+    DecodedAudio, DecodedAudioF32, FecDecodeStatus, FecRecovered, FrameDecodeStatus, FrameOutcome,
     OUTPUT_SAMPLE_RATE_HZ, OUTPUT_SAMPLES_PER_MS, OpusDecoder, channel_count,
     output_samples_per_channel,
 };

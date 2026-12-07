@@ -5,8 +5,8 @@
 //! build. Add a line when a new public type lands.
 
 use oxideav_opus::{
-    Application, Bandwidth, ChannelMapping, ChannelMappingTable, DecodedAudio, Error,
-    FecDecodeStatus, FecRecovered, FrameCountCode, FrameDecodeStatus, FrameOutcome, Mode,
+    Application, Bandwidth, ChannelMapping, ChannelMappingTable, DecodedAudio, DecodedAudioF32,
+    Error, FecDecodeStatus, FecRecovered, FrameCountCode, FrameDecodeStatus, FrameOutcome, Mode,
     MultistreamAudio, MultistreamDecoder, OperatingMode, OpusDecoder, OpusEncoder,
     OpusFrameRouting, OpusHead, OpusHeadError, OpusPacket, OpusTocByte, PreSkip,
     SelfDelimitedParse, SilkBandwidth, StreamPacket,
@@ -38,6 +38,7 @@ const _: () = {
         ChannelMapping,
         ChannelMappingTable,
         DecodedAudio,
+        DecodedAudioF32,
         Error,
         FecDecodeStatus,
         FecRecovered,
@@ -101,6 +102,7 @@ const _: () = {
     clone::<OpusDecoder>();
     clone::<OpusEncoder>();
     clone::<DecodedAudio>();
+    clone::<DecodedAudioF32>();
     clone::<FecRecovered>();
     clone::<MultistreamAudio>();
     clone::<OpusHead>();

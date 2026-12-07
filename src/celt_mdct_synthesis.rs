@@ -261,6 +261,35 @@ impl CeltSynthesis {
         });
     }
 
+    /// [`Self::synthesize_frame_wide`] that can also emit the same
+    /// samples unquantised: when `float` is given it receives every
+    /// de-emphasized sample before the 16-bit rounding (still on the
+    /// 16-bit amplitude scale, no clamp), the source of the decoder's
+    /// float output. `wide` is bit-identical either way.
+    pub(crate) fn synthesize_frame_dual(
+        &mut self,
+        freq: &[f64],
+        blocks: usize,
+        pf: Option<CeltPostFilterOut>,
+        wide: &mut [i32],
+        float: Option<&mut [f32]>,
+    ) {
+        debug_assert_eq!(wide.len(), self.channels * self.n);
+        let channels = self.channels;
+        match float {
+            Some(float) => {
+                debug_assert_eq!(float.len(), wide.len());
+                self.synthesize_frame_with(freq, blocks, pf, |j, c, v| {
+                    wide[j * channels + c] = sig_to_i32(v);
+                    float[j * channels + c] = v as f32;
+                });
+            }
+            None => self.synthesize_frame_with(freq, blocks, pf, |j, c, v| {
+                wide[j * channels + c] = sig_to_i32(v);
+            }),
+        }
+    }
+
     fn synthesize_frame_with(
         &mut self,
         freq: &[f64],
