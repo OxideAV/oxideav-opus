@@ -238,8 +238,11 @@ pub fn assemble_multistream_packet(packets: &[&[u8]]) -> Result<Vec<u8>, Error> 
 ///
 /// Each stream is decoded at its §5.1.1 item 2 width — stereo for the
 /// first `M` (coupled) streams, mono for the rest — regardless of the
-/// per-packet §3.1 stereo flag (RFC 6716 §2.1.2: mono duplicates into
-/// both channels, stereo averages down to mono).
+/// per-packet §3.1 stereo flag, by a decoder of that fixed width
+/// ([`crate::decoder::OpusDecoder::set_output_channels`]): a mono
+/// packet in a coupled stream feeds both channels (each keeping its own
+/// synthesis state across the switch), a stereo packet in a mono
+/// stream is folded down, as the RFC 6716 Appendix A decoder does.
 ///
 /// For mapping family 3 (RFC 8486 §3.2) a [`DemixingMatrix`] replaces
 /// the routing: the `C` outputs are the matrix times the `M + N`
@@ -276,8 +279,22 @@ impl MultistreamDecoder {
     /// `None` for an unsupported rate.
     pub fn with_output_rate(mapping: ChannelMappingTable, output_rate_hz: u32) -> Option<Self> {
         let n = mapping.stream_count as usize;
+        let coupled = mapping.coupled_count as usize;
+        // Each stream decodes at its §5.1.1 item 2 width (stereo for
+        // the coupled ones, mono for the rest) with the per-channel
+        // state of a decoder of that width, so a packet whose §3.1
+        // channel count differs folds onto it the way the RFC 6716
+        // Appendix A decoder folds it.
         let decoders = (0..n)
-            .map(|_| crate::decoder::OpusDecoder::with_output_rate(output_rate_hz))
+            .map(|s| {
+                let mut dec = crate::decoder::OpusDecoder::with_output_rate(output_rate_hz)?;
+                dec.set_output_channels(Some(if s < coupled {
+                    crate::toc::ChannelMapping::Stereo
+                } else {
+                    crate::toc::ChannelMapping::Mono
+                }));
+                Some(dec)
+            })
             .collect::<Option<Vec<_>>>()?;
         Some(MultistreamDecoder {
             mapping,
@@ -433,8 +450,9 @@ impl MultistreamDecoder {
     /// Per §5.1.1 item 2 the first `M` streams decode as stereo and the
     /// rest as mono whatever each packet's own §3.1 stereo flag says:
     /// a mono packet in a coupled stream feeds both of its channels, and
-    /// a stereo packet in a mono stream is averaged down to one channel
-    /// (RFC 6716 §2.1.2).
+    /// a stereo packet in a mono stream is folded down to one channel
+    /// (RFC 6716 §2.1.2), each with the state handling of the Appendix A
+    /// decoder opened at the stream's width.
     pub fn decode_packet(&mut self, packet: &[u8]) -> Result<MultistreamAudio, Error> {
         let streams = self.checked_split(packet)?;
         let mut decoded = Vec::with_capacity(streams.len());

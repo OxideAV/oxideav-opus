@@ -242,6 +242,11 @@ impl DecodedAudio {
     /// Opus stream may switch per packet. Mono is duplicated into both
     /// stereo channels; a stereo pair is averaged down to mono; an equal
     /// (or unsupported) count returns the audio unchanged.
+    ///
+    /// This re-lays one packet's output on its own; across a stream's
+    /// mono ↔ stereo seams the decoder's fixed output layout
+    /// ([`OpusDecoder::set_output_channels`]) is the one that decodes
+    /// as the RFC 6716 Appendix A decoder does.
     pub fn into_channels(mut self, channels: u8) -> Self {
         match (self.channels, channels) {
             (1, 2) => {
@@ -427,9 +432,9 @@ impl FecRecovered {
 /// the type is the stable home for it.
 #[derive(Debug, Default, Clone)]
 pub struct OpusDecoder {
-    /// Channel count of the most recently decoded packet, if any. Used
-    /// only for the §4.5.2 mono↔stereo transition reset bookkeeping the
-    /// per-layer decoders will consult once wired.
+    /// §3.1 channel count of the most recently decoded packet, if any:
+    /// the layout a following loss is concealed in when the output
+    /// layout is not fixed.
     last_channels: Option<u8>,
     /// Mono SILK synthesis state (the §4.2.7.9 LTP / LPC histories),
     /// carried across Opus frames in the stream. `None` until the first
@@ -563,6 +568,19 @@ pub struct OpusDecoder {
     /// RFC 8251 §10: skip the CELT intensity-stereo 180° phase shift
     /// (see [`Self::set_phase_inversion_disabled`]).
     phase_inversion_disabled: bool,
+    /// Fixed output channel count (see [`Self::set_output_channels`]);
+    /// `None` outputs each packet at its own §3.1 channel count.
+    output_channels: Option<ChannelMapping>,
+    /// Stereo → mono SILK switch with a stereo output (the Appendix A
+    /// `stereo_to_mono` case): the right output channel's resampler,
+    /// kept from the last stereo frame so the first SILK frame after
+    /// the switch resamples the mono signal through it (later frames
+    /// copy the left channel). Taken by the next mono SILK output.
+    silk_collapse_resamp: Option<crate::silk_resampler::SilkUpsampler>,
+    /// A §4.5.2 SILK reset happened and no SILK frame was decoded
+    /// since: the reset clears the internal rate the `stereo_to_mono`
+    /// case compares against, so no switch handling follows it.
+    silk_reset_pending: bool,
     /// §4.5 Hybrid → SILK-only seam: the first SILK-only frame after a
     /// Hybrid frame must add "the final contents of the CELT overlap
     /// buffer" (the Figure 18 `c`, extracted by decoding a 2.5 ms
@@ -634,6 +652,59 @@ impl OpusDecoder {
         })
     }
 
+    /// Construct a 48 kHz decoder whose output always has the channel
+    /// layout `channels`, whatever each packet's §3.1 stereo flag says
+    /// (see [`Self::set_output_channels`]).
+    pub fn with_channels(channels: ChannelMapping) -> Self {
+        Self {
+            output_channels: Some(channels),
+            ..Self::default()
+        }
+    }
+
+    /// Fix the output channel layout (`Some`), or output every packet
+    /// at its own §3.1 channel count (`None`, the default).
+    ///
+    /// An Opus stream may switch between mono and stereo packets at
+    /// any packet (RFC 6716 §2.1.2, §4.5). A decoder opened for a
+    /// fixed output layout — the RFC 6716 Appendix A decoder, or an
+    /// application whose output is mono or stereo once and for all —
+    /// keeps the synthesis state of each OUTPUT channel and folds each
+    /// packet onto it: a mono packet's CELT spectrum feeds both
+    /// channels' own overlap, post-filter and de-emphasis memories,
+    /// its SILK signal is duplicated after resampling (the first SILK
+    /// frame after a stereo → mono switch resamples it through the
+    /// right channel's own resampler), and concealment runs on every
+    /// output channel. With a mono output, a stereo packet's CELT
+    /// spectrum is averaged and its SILK layer outputs the mid
+    /// channel. This is the Appendix A decoder's behaviour, so a
+    /// stream that mixes mono and stereo packets decodes as that
+    /// decoder decodes it, which [`DecodedAudio::into_channels`] on
+    /// the per-packet output cannot reproduce across the seams.
+    ///
+    /// Every [`DecodedAudio`], [`DecodedAudioF32`] and [`FecRecovered`]
+    /// then carries this channel count. A stream whose packets all
+    /// match the fixed layout decodes exactly as without it.
+    ///
+    /// Changing the setting resets the decoder (as [`Self::reset`]
+    /// does), so set it before the first packet; it survives
+    /// [`Self::reset`].
+    pub fn set_output_channels(&mut self, channels: Option<ChannelMapping>) {
+        self.output_channels = channels;
+        self.reset();
+    }
+
+    /// The fixed output channel layout, if any (see
+    /// [`Self::set_output_channels`]).
+    pub fn output_channels(&self) -> Option<ChannelMapping> {
+        self.output_channels
+    }
+
+    /// Output channel count for a packet of `stream` channels.
+    fn out_ch(&self, stream: u8) -> u8 {
+        self.output_channels.map_or(stream, channel_count)
+    }
+
     /// The **final range decoder state** of the most recently decoded
     /// Opus frame (RFC 6716 §6): the range coder's `rng` after the last
     /// symbol of the frame, XORed with the same value of the frame's
@@ -680,6 +751,7 @@ impl OpusDecoder {
             output_rate_hz: self.output_rate_hz,
             hard_clip: self.hard_clip,
             phase_inversion_disabled: self.phase_inversion_disabled,
+            output_channels: self.output_channels,
             plc: crate::plc::PlcState::with_rate(self.output_rate_hz()),
             ..Self::default()
         };
@@ -810,7 +882,12 @@ impl OpusDecoder {
         let flt = self.flt.take().unwrap_or_default();
         match audio {
             Ok(audio) => DecodedAudioF32::from_twin(flt, &audio),
-            Err(_) => DecodedAudioF32::new(Vec::new(), 1, self.output_rate_hz(), Vec::new()),
+            Err(_) => DecodedAudioF32::new(
+                Vec::new(),
+                self.out_ch(1),
+                self.output_rate_hz(),
+                Vec::new(),
+            ),
         }
     }
 
@@ -865,6 +942,8 @@ impl OpusDecoder {
                 self.silk_carry_mono = SilkChannelCarry::default();
                 self.silk_carry_mid = SilkChannelCarry::default();
                 self.silk_carry_side = SilkChannelCarry::default();
+                self.silk_collapse_resamp = None;
+                self.silk_reset_pending = true;
             }
             match reset.celt {
                 crate::mode_transition_reset::CeltResetPlacement::BeforeFrame => {
@@ -901,6 +980,7 @@ impl OpusDecoder {
     fn decode_parsed_packet(&mut self, parsed: OpusPacket<'_>) -> Result<DecodedAudio, Error> {
         let routing = OpusFrameRouting::from_toc(parsed.toc);
         let channels = routing.channel_count();
+        let out_channels = self.out_ch(channels);
         let per_frame_samples = self.out_samples(routing.frame_size_tenths_ms);
 
         // §4.5 seam bookkeeping for the packet's first frame (all frames
@@ -942,10 +1022,10 @@ impl OpusDecoder {
                     None
                 } else if to_celt {
                     let tenths = routing.frame_size_tenths_ms.min(50);
-                    self.conceal_transition_fill(prev, tenths, channels)
+                    self.conceal_transition_fill(prev, tenths, out_channels)
                 } else {
                     let end = Self::celt_end_band(routing.toc_bandwidth);
-                    self.celt_transition_fill(channels as usize, end)
+                    self.celt_transition_fill(out_channels as usize, end)
                 };
                 self.transition_fill = Some(match ready {
                     Some(fill) => TransitionFill::Ready(fill),
@@ -961,7 +1041,7 @@ impl OpusDecoder {
 
         let frame_slices = parsed.frames();
         let mut pcm: Vec<i16> =
-            Vec::with_capacity(frame_slices.len() * per_frame_samples * channels as usize);
+            Vec::with_capacity(frame_slices.len() * per_frame_samples * out_channels as usize);
         let mut frame_outcomes = Vec::with_capacity(frame_slices.len());
 
         for frame in frame_slices {
@@ -978,7 +1058,7 @@ impl OpusDecoder {
 
         Ok(DecodedAudio {
             pcm,
-            channels,
+            channels: out_channels,
             sample_rate_hz: self.output_rate_hz(),
             frame_outcomes,
         })
@@ -1018,8 +1098,7 @@ impl OpusDecoder {
         self.final_range = 0;
         let tenths = self.last_frame_tenths_ms.unwrap_or(200);
         let per_channel = self.out_samples(tenths);
-        let channels = self.last_channels.unwrap_or(1);
-        let _ = per_channel;
+        let channels = self.out_ch(self.last_channels.unwrap_or(1));
         let mode = self.prev_mode.unwrap_or(OperatingMode::SilkOnly);
         let chunk = self.conceal_frame(mode, tenths, channels);
         self.flt_extend(&chunk);
@@ -1043,7 +1122,7 @@ impl OpusDecoder {
         pcm: &mut Vec<i16>,
     ) -> FrameOutcome {
         let per_channel = self.out_samples(routing.frame_size_tenths_ms);
-        let channels = routing.channel_count();
+        let channels = self.out_ch(routing.channel_count());
 
         // §4.5.1 bookkeeping: only SILK-only / Hybrid frames can carry
         // redundancy; every other frame clears the carried decision
@@ -1273,12 +1352,14 @@ impl OpusDecoder {
         pcm: &mut Vec<i16>,
     ) -> FrameOutcome {
         let per_channel = self.out_samples(routing.frame_size_tenths_ms);
-        let channels = routing.channel_count();
+        let stream_channels = routing.channel_count();
+        let channels = self.out_ch(stream_channels);
         let pcm_start = pcm.len();
         push_silence(pcm, per_channel, channels);
 
         let mut rd = crate::range_decoder::RangeDecoder::new(frame);
-        let status = if channels == 2 {
+        let region = pcm_start..pcm_start + per_channel * channels as usize;
+        let status = if stream_channels == 2 {
             match self.decode_silk_layer_stereo(&mut rd, routing) {
                 Ok((left, right, bandwidth)) => {
                     // §4.2.9: upsample each channel to the 48 kHz output
@@ -1286,12 +1367,7 @@ impl OpusDecoder {
                     // state (Table 54 group delay), then write it
                     // interleaved (`[L0, R0, L1, R1, …]`) over the
                     // reserved silence.
-                    self.resample_silk_stereo_into(
-                        &left,
-                        &right,
-                        bandwidth,
-                        &mut pcm[pcm_start..pcm_start + per_channel * 2],
-                    );
+                    self.emit_silk_stereo(&left, &right, bandwidth, &mut pcm[region]);
                     FrameDecodeStatus::SilkStereoDecoded
                 }
                 Err(_) => FrameDecodeStatus::SilkDecodeError,
@@ -1304,11 +1380,8 @@ impl OpusDecoder {
                     // resampler state and write it over the reserved
                     // silence region. The filter is non-normative; its
                     // group delay is the normative Table 54 allocation.
-                    self.resample_silk_mono_into(
-                        &internal,
-                        bandwidth,
-                        &mut pcm[pcm_start..pcm_start + per_channel],
-                    );
+                    let silk_frames = routing.silk_frames_per_channel.unwrap_or(1);
+                    self.emit_silk_mono(&internal, bandwidth, silk_frames, &mut pcm[region]);
                     FrameDecodeStatus::SilkParamsDecoded
                 }
                 Err(_) => FrameDecodeStatus::SilkDecodeError,
@@ -1426,10 +1499,104 @@ impl OpusDecoder {
                     self.silk_mono_prev2 = prev2;
                     self.silk_mono_delay = prev1;
                 }
-                self.silk_resamp_mono = self.silk_resamp_stereo.take().map(|(left, _)| left);
+                let resamp = self.silk_resamp_stereo.take();
+                self.silk_resamp_mono = resamp.map(|(left, right)| {
+                    // A stereo output keeps the right channel's own
+                    // resampler for the first SILK frame after the
+                    // switch (unless a SILK reset intervened).
+                    if self.output_channels == Some(ChannelMapping::Stereo)
+                        && !self.silk_reset_pending
+                    {
+                        self.silk_collapse_resamp = Some(right);
+                    }
+                    left
+                });
             }
+            (_, 2) => self.silk_collapse_resamp = None,
             _ => {}
         }
+    }
+
+    /// Write one Opus frame's mono SILK layer (internal rate) onto the
+    /// output channels of `out`: resampled through the carried mono
+    /// resampler, and with a stereo output duplicated into the right
+    /// channel. Right after a stereo → mono switch (the Appendix A
+    /// decoder's `stereo_to_mono` case) the first of the frame's
+    /// `silk_frames` SILK frames reaches the right channel through
+    /// that channel's own resampler instead, at the same internal rate
+    /// only.
+    fn emit_silk_mono(
+        &mut self,
+        internal: &[i16],
+        bandwidth: crate::toc::Bandwidth,
+        silk_frames: u8,
+        out: &mut [i16],
+    ) {
+        self.silk_reset_pending = false;
+        let collapse = self.silk_collapse_resamp.take();
+        if self.out_ch(1) == 1 {
+            self.resample_silk_mono_into(internal, bandwidth, out);
+            return;
+        }
+        let per_channel = out.len() / 2;
+        let mut mono = vec![0i16; per_channel];
+        self.resample_silk_mono_into(internal, bandwidth, &mut mono);
+        for (pair, &s) in out.as_chunks_mut::<2>().0.iter_mut().zip(&mono) {
+            *pair = [s, s];
+        }
+        let rate = self.output_rate_hz();
+        if let Some(mut right) = collapse
+            && right.bandwidth() == bandwidth
+            && right.output_rate_hz() == rate
+        {
+            let frames = usize::from(silk_frames.max(1));
+            let first_in = internal.len() / frames;
+            let first_out = per_channel / frames;
+            let mut r = vec![0i16; first_out];
+            resample_through_upsampler_i16(&mut right, &internal[..first_in], &mut r);
+            for (pair, &s) in out.as_chunks_mut::<2>().0.iter_mut().zip(&r) {
+                pair[1] = s;
+            }
+        }
+    }
+
+    /// Write one Opus frame's stereo SILK layer onto the output
+    /// channels of `out`. With a stereo output `left` / `right` are the
+    /// §4.2.8 unmixed channels; with a mono output the layer was
+    /// decoded to its (delayed) mid channel in `left`, which the first
+    /// channel's resampler carries.
+    fn emit_silk_stereo(
+        &mut self,
+        left: &[i16],
+        right: &[i16],
+        bandwidth: crate::toc::Bandwidth,
+        out: &mut [i16],
+    ) {
+        self.silk_reset_pending = false;
+        if self.out_ch(2) == 2 {
+            self.resample_silk_stereo_into(left, right, bandwidth, out);
+            return;
+        }
+        use crate::silk_resampler::SilkUpsampler;
+        let rate = self.output_rate_hz();
+        let stale = !matches!(&self.silk_resamp_stereo,
+            Some((l, _)) if l.bandwidth() == bandwidth && l.output_rate_hz() == rate);
+        if stale {
+            let path = crate::silk_resampler::SilkChannelPath::Stereo;
+            self.silk_resamp_stereo = SilkUpsampler::new_to_rate(bandwidth, path, rate)
+                .zip(SilkUpsampler::new_to_rate(bandwidth, path, rate));
+        }
+        match self.silk_resamp_stereo.as_mut() {
+            Some((ul, _)) => resample_through_upsampler_i16(ul, left, out),
+            None => resample_linear_i16(left, out),
+        }
+    }
+
+    /// Whether a stereo SILK layer decodes to its mid channel only:
+    /// with a mono output the Appendix A decoder skips the §4.2.8
+    /// unmixing and buffers the mid channel like a mono stream.
+    fn silk_mid_only_output(&self) -> bool {
+        self.output_channels == Some(ChannelMapping::Mono)
     }
 
     /// The mono §4.2 SILK layer decode on a caller-supplied range
@@ -1679,10 +1846,11 @@ impl OpusDecoder {
         use crate::silk_decode::{SilkFrameDecoded, StereoHeaderContext, decode_silk_frame};
         use crate::silk_excitation::SilkFrameSize;
         use crate::silk_header::SilkHeaderBits;
-        use crate::silk_stereo::{StereoUnmixStateI16, StereoWeightsQ13, stereo_ms_to_lr_i16};
+        use crate::silk_stereo::{StereoUnmixStateI16, StereoWeightsQ13};
         use crate::silk_synthesis::{SilkSynthState, synthesize_silk_frame_i16};
 
         self.silk_adopt_channel_count(2);
+        let mid_only_out = self.silk_mid_only_output();
         let bandwidth = routing
             .silk_bandwidth
             .ok_or(Error::MalformedPacket)?
@@ -1861,7 +2029,14 @@ impl OpusDecoder {
                 Some(side_frame) => {
                     let side_out =
                         synthesize_silk_frame_i16(bandwidth, frame_size, side_frame, side_synth)?;
-                    stereo_ms_to_lr_i16(fs_khz, &mid_out, Some(&side_out), weights, unmix)?
+                    silk_unmix(
+                        mid_only_out,
+                        fs_khz,
+                        &mid_out,
+                        Some(&side_out),
+                        weights,
+                        unmix,
+                    )?
                 }
                 None => {
                     // §4.2.7.2 / §4.5.2: an uncoded side SILK frame clears
@@ -1871,7 +2046,7 @@ impl OpusDecoder {
                     // side-channel reset). Zeros feed the §4.2.8 unmixer,
                     // but the carried side history still applies.
                     side_synth.reset_prediction_memory();
-                    stereo_ms_to_lr_i16(fs_khz, &mid_out, None, weights, unmix)?
+                    silk_unmix(mid_only_out, fs_khz, &mid_out, None, weights, unmix)?
                 }
             };
             mid_only = side_frames[idx].is_none();
@@ -1886,7 +2061,8 @@ impl OpusDecoder {
 
     /// Conceal the SILK layer of one lost Opus frame of
     /// `frame_tenths_ms` at the internal SILK rate and write it,
-    /// resampled, over `out` (`channels` interleaved, output rate).
+    /// resampled, over `out` (`channels` output channels interleaved,
+    /// output rate).
     ///
     /// This is the normative decoder's loss path (Appendix A,
     /// `silk_Decode` with the lost flag): every channel that was
@@ -1908,11 +2084,18 @@ impl OpusDecoder {
             600 => (SilkFrameSize::TwentyMs, 3),
             _ => return false,
         };
-        if self.silk_internal_channels != Some(channels) {
+        // The channels the SILK layer was decoding: a fixed output
+        // layout conceals them and folds them onto the output channels
+        // (Appendix A); per-packet output needs the same layout.
+        let Some(internal) = self.silk_internal_channels else {
+            return false;
+        };
+        if self.output_channels.is_none() && internal != channels {
             return false;
         }
-        if channels == 2 {
+        if internal == 2 {
             let mid_only = self.silk_prev_mid_only;
+            let mid_only_out = self.silk_mid_only_output();
             let (Some((mid_synth, side_synth)), Some(unmix)) = (
                 self.silk_synth_stereo.as_mut(),
                 self.silk_stereo_unmix.as_mut(),
@@ -1931,19 +2114,15 @@ impl OpusDecoder {
                 let mid = mid_synth.conceal_frame_i16(frame_size);
                 let side = (!mid_only).then(|| side_synth.conceal_frame_i16(frame_size));
                 let weights = unmix.prev_weights();
-                let Ok(stereo) = crate::silk_stereo::stereo_ms_to_lr_i16(
-                    fs_khz,
-                    &mid,
-                    side.as_deref(),
-                    weights,
-                    unmix,
-                ) else {
+                let Ok(stereo) =
+                    silk_unmix(mid_only_out, fs_khz, &mid, side.as_deref(), weights, unmix)
+                else {
                     return false;
                 };
                 left.extend_from_slice(&stereo.left);
                 right.extend_from_slice(&stereo.right);
             }
-            self.resample_silk_stereo_into(&left, &right, bandwidth, out);
+            self.emit_silk_stereo(&left, &right, bandwidth, out);
         } else {
             let Some(state) = self.silk_synth_mono.as_mut() else {
                 return false;
@@ -1960,7 +2139,7 @@ impl OpusDecoder {
                 self.silk_mono_delay = last;
                 self.silk_mono_prev2 = internal[internal.len() - 1];
             }
-            self.resample_silk_mono_into(&internal, bandwidth, out);
+            self.emit_silk_mono(&internal, bandwidth, count, out);
         }
         true
     }
@@ -2256,7 +2435,8 @@ impl OpusDecoder {
         use crate::celt_band_layout::CeltFrameSize;
 
         let per_channel = self.out_samples(routing.frame_size_tenths_ms);
-        let channels = routing.channel_count() as usize;
+        let stream_channels = routing.channel_count() as usize;
+        let channels = self.out_ch(stream_channels as u8) as usize;
         let pcm_start = pcm.len();
         push_silence(pcm, per_channel, channels as u8);
         self.flt_sync(pcm, pcm_start);
@@ -2306,13 +2486,13 @@ impl OpusDecoder {
             0,
             end,
             lm,
-            channels,
+            stream_channels,
             energy,
             self.phase_inversion_disabled,
         );
         if !rd.has_error() {
             let rise = 0.001 * f64::from(1u32 << lm);
-            let mono = channels == 1;
+            let mono = stream_channels == 1;
             for (c, row) in self.celt_background.iter_mut().enumerate() {
                 let src = if mono { 0 } else { c };
                 for (bg, &e) in row.iter_mut().zip(energy.old_band_e[src].iter()) {
@@ -2334,8 +2514,8 @@ impl OpusDecoder {
         // inverse MDCT: `bound = min(coded end, N/downsample)` bins.
         let m = 1usize << lm;
         let bound = n / self.downsample();
-        let mut freq = vec![0.0f64; channels * n];
-        for c in 0..channels {
+        let mut freq = vec![0.0f64; stream_channels * n];
+        for c in 0..stream_channels {
             for band in 0..end {
                 let gain = out.band_gain[c][band];
                 let off = m * crate::celt_rate_alloc::band_edge(band) as usize;
@@ -2346,6 +2526,7 @@ impl OpusDecoder {
                 }
             }
         }
+        let freq = fold_spectrum_channels(freq, stream_channels, channels, n);
 
         // §4.3.7 synthesis (signal half), then decimation onto the
         // output-rate timeline (every `downsample`-th de-emphasized
@@ -2417,7 +2598,8 @@ impl OpusDecoder {
     pub fn decode_packet_fec(&mut self, packet: &[u8]) -> Result<FecRecovered, Error> {
         let parsed = OpusPacket::parse(packet)?;
         let routing = OpusFrameRouting::from_toc(parsed.toc);
-        let channels = routing.channel_count();
+        let stream_channels = routing.channel_count();
+        let channels = self.out_ch(stream_channels);
         // §4.2.5: an LBRR frame has the same frame size / bandwidth /
         // channel count as the carrier packet's regular frames, and covers
         // the equivalent prior interval(s); the recovered duration matches
@@ -2472,21 +2654,23 @@ impl OpusDecoder {
             routing
                 .silk_frames_per_channel
                 .and_then(|n| {
-                    crate::silk_header::SilkHeaderBits::decode(&mut rd, n, channels == 2).ok()
+                    crate::silk_header::SilkHeaderBits::decode(&mut rd, n, stream_channels == 2)
+                        .ok()
                 })
                 .is_some_and(|h| {
                     let n = routing.silk_frames_per_channel.unwrap_or(0);
-                    (0..n).any(|i| h.mid_has_lbrr(i) || (channels == 2 && h.side_has_lbrr(i)))
+                    (0..n)
+                        .any(|i| h.mid_has_lbrr(i) || (stream_channels == 2 && h.side_has_lbrr(i)))
                 })
         };
         if probe_ok {
             self.apply_boundary_resets(routing.operating_mode, false);
         }
 
-        let status = if channels == 2 {
+        let status = if stream_channels == 2 {
             match self.decode_silk_fec_stereo(frame, &routing) {
                 Ok(Some((left, right, bandwidth))) => {
-                    self.resample_silk_stereo_into(&left, &right, bandwidth, &mut pcm);
+                    self.emit_silk_stereo(&left, &right, bandwidth, &mut pcm);
                     FecDecodeStatus::Recovered
                 }
                 Ok(None) => FecDecodeStatus::NoLbrr,
@@ -2495,7 +2679,8 @@ impl OpusDecoder {
         } else {
             match self.decode_silk_fec_mono(frame, &routing) {
                 Ok(Some((internal, bandwidth))) => {
-                    self.resample_silk_mono_into(&internal, bandwidth, &mut pcm);
+                    let silk_frames = routing.silk_frames_per_channel.unwrap_or(1);
+                    self.emit_silk_mono(&internal, bandwidth, silk_frames, &mut pcm);
                     FecDecodeStatus::Recovered
                 }
                 Ok(None) => FecDecodeStatus::NoLbrr,
@@ -2519,7 +2704,7 @@ impl OpusDecoder {
             // transition handling (SILK state, §4.5 fill / flush).
             self.prev_mode = Some(routing.operating_mode);
             self.last_redundancy = crate::celt_redundancy::RedundancyDecision::NotPresent;
-            self.last_channels = Some(channels);
+            self.last_channels = Some(stream_channels);
             self.last_frame_tenths_ms = Some(routing.frame_size_tenths_ms);
             self.soft_clip.reset();
             self.final_range = 0;
@@ -2670,10 +2855,11 @@ impl OpusDecoder {
         use crate::silk_decode::{SilkFrameDecoded, StereoHeaderContext, decode_silk_frame};
         use crate::silk_excitation::SilkFrameSize;
         use crate::silk_header::SilkHeaderBits;
-        use crate::silk_stereo::{StereoWeightsQ13, stereo_ms_to_lr_i16};
+        use crate::silk_stereo::StereoWeightsQ13;
         use crate::silk_synthesis::{SilkSynthState, synthesize_silk_frame_i16};
 
         self.silk_adopt_channel_count(2);
+        let mid_only_out = self.silk_mid_only_output();
         let bandwidth = routing
             .silk_bandwidth
             .ok_or(Error::MalformedPacket)?
@@ -2799,11 +2985,18 @@ impl OpusDecoder {
                         side_frame,
                         &mut side_synth,
                     )?;
-                    stereo_ms_to_lr_i16(fs_khz, &mid_out, Some(&side_out), weights, &mut unmix)?
+                    silk_unmix(
+                        mid_only_out,
+                        fs_khz,
+                        &mid_out,
+                        Some(&side_out),
+                        weights,
+                        &mut unmix,
+                    )?
                 }
                 None => {
                     side_synth.reset_prediction_memory();
-                    stereo_ms_to_lr_i16(fs_khz, &mid_out, None, weights, &mut unmix)?
+                    silk_unmix(mid_only_out, fs_khz, &mid_out, None, weights, &mut unmix)?
                 }
             };
             left.extend_from_slice(&stereo.left);
@@ -2858,7 +3051,8 @@ impl OpusDecoder {
         use crate::celt_band_layout::CeltFrameSize;
 
         let per_channel = self.out_samples(routing.frame_size_tenths_ms);
-        let channels = routing.channel_count() as usize;
+        let stream_channels = routing.channel_count() as usize;
+        let channels = self.out_ch(stream_channels as u8) as usize;
         let pcm_start = pcm.len();
         push_silence(pcm, per_channel, channels as u8);
 
@@ -2870,15 +3064,11 @@ impl OpusDecoder {
         // upsampler is what time-aligns this layer with the CELT
         // layer below: the encoder pre-delayed the MDCT layer by the
         // same amount.
-        let silk_ok = if channels == 2 {
+        let region = pcm_start..pcm_start + per_channel * channels;
+        let silk_ok = if stream_channels == 2 {
             match self.decode_silk_layer_stereo(&mut rd, routing) {
                 Ok((left, right, bandwidth)) => {
-                    self.resample_silk_stereo_into(
-                        &left,
-                        &right,
-                        bandwidth,
-                        &mut pcm[pcm_start..pcm_start + per_channel * 2],
-                    );
+                    self.emit_silk_stereo(&left, &right, bandwidth, &mut pcm[region]);
                     true
                 }
                 Err(_) => false,
@@ -2886,11 +3076,8 @@ impl OpusDecoder {
         } else {
             match self.decode_silk_layer_mono(&mut rd, routing) {
                 Ok((internal, bandwidth)) => {
-                    self.resample_silk_mono_into(
-                        &internal,
-                        bandwidth,
-                        &mut pcm[pcm_start..pcm_start + per_channel],
-                    );
+                    let silk_frames = routing.silk_frames_per_channel.unwrap_or(1);
+                    self.emit_silk_mono(&internal, bandwidth, silk_frames, &mut pcm[region]);
                     true
                 }
                 Err(_) => false,
@@ -2995,13 +3182,13 @@ impl OpusDecoder {
             crate::celt_band_layout::HYBRID_FIRST_CODED_BAND,
             end,
             lm,
-            channels,
+            stream_channels,
             energy,
             self.phase_inversion_disabled,
         );
         if !rd.has_error() {
             let rise = 0.001 * f64::from(1u32 << lm);
-            let mono = channels == 1;
+            let mono = stream_channels == 1;
             for (c, row) in self.celt_background.iter_mut().enumerate() {
                 let src = if mono { 0 } else { c };
                 for (bg, &e) in row.iter_mut().zip(energy.old_band_e[src].iter()) {
@@ -3037,8 +3224,8 @@ impl OpusDecoder {
 
         let m = 1usize << lm;
         let bound = n / self.downsample();
-        let mut freq = vec![0.0f64; channels * n];
-        for c in 0..channels {
+        let mut freq = vec![0.0f64; stream_channels * n];
+        for c in 0..stream_channels {
             for band in crate::celt_band_layout::HYBRID_FIRST_CODED_BAND..end {
                 let gain = out.band_gain[c][band];
                 let off = m * crate::celt_rate_alloc::band_edge(band) as usize;
@@ -3049,6 +3236,7 @@ impl OpusDecoder {
                 }
             }
         }
+        let freq = fold_spectrum_channels(freq, stream_channels, channels, n);
         let blocks = if out.transient { m } else { 1 };
         let synth = self.celt_synth.as_mut().expect("state built above");
         let mut celt_pcm = vec![0i32; channels * n];
@@ -3134,7 +3322,8 @@ impl OpusDecoder {
         use crate::celt_band_layout::CeltFrameSize;
 
         let n = output_samples_per_channel(params.duration_tenths_ms);
-        let channels = channel_count(params.channels) as usize;
+        let stream_channels = channel_count(params.channels) as usize;
+        let channels = self.out_ch(stream_channels as u8) as usize;
         let lm = CeltFrameSize::from_frame_tenths_ms(params.duration_tenths_ms as u32)?
             .column_index() as i32;
         let end = match params.bandwidth {
@@ -3169,13 +3358,13 @@ impl OpusDecoder {
             0,
             end,
             lm,
-            channels,
+            stream_channels,
             energy,
             self.phase_inversion_disabled,
         );
         if !rd.has_error() {
             let rise = 0.001 * f64::from(1u32 << lm);
-            let mono = channels == 1;
+            let mono = stream_channels == 1;
             for (c, row) in self.celt_background.iter_mut().enumerate() {
                 let src = if mono { 0 } else { c };
                 for (bg, &e) in row.iter_mut().zip(energy.old_band_e[src].iter()) {
@@ -3193,8 +3382,8 @@ impl OpusDecoder {
 
         let m = 1usize << lm;
         let bound = n / self.downsample();
-        let mut freq = vec![0.0f64; channels * n];
-        for c in 0..channels {
+        let mut freq = vec![0.0f64; stream_channels * n];
+        for c in 0..stream_channels {
             for band in 0..end {
                 let gain = out.band_gain[c][band];
                 let off = m * crate::celt_rate_alloc::band_edge(band) as usize;
@@ -3205,6 +3394,7 @@ impl OpusDecoder {
                 }
             }
         }
+        let freq = fold_spectrum_channels(freq, stream_channels, channels, n);
         let blocks = if out.transient { m } else { 1 };
         let synth = self.celt_synth.as_mut().expect("built above");
         let mut red_pcm = vec![0i32; channels * n];
@@ -3411,6 +3601,38 @@ fn apply_transition_fill<T: OutSample>(
                 region[idx] = mix(region[idx], fill[idx], f);
             }
         }
+    }
+}
+
+/// §4.2.8 for one stereo SILK frame: the left / right unmixing, or
+/// with `mid_only` (a mono output) the delayed mid channel in both.
+fn silk_unmix(
+    mid_only: bool,
+    fs_khz: usize,
+    mid: &[i16],
+    side: Option<&[i16]>,
+    weights: crate::silk_stereo::StereoWeightsQ13,
+    state: &mut crate::silk_stereo::StereoUnmixStateI16,
+) -> Result<crate::silk_stereo::StereoFrameI16, Error> {
+    if mid_only {
+        let left = state.mid_only(mid);
+        return Ok(crate::silk_stereo::StereoFrameI16 {
+            right: left.clone(),
+            left,
+        });
+    }
+    crate::silk_stereo::stereo_ms_to_lr_i16(fs_khz, mid, side, weights, state)
+}
+
+/// Bring a CELT frame's planar spectrum (`from` channels of `n` bins)
+/// to the synthesis channel count `to`, as the Appendix A decoder does
+/// right before its inverse MDCT: a mono spectrum feeds both channels
+/// of a stereo synthesis, a stereo one is averaged for a mono one.
+fn fold_spectrum_channels(freq: Vec<f64>, from: usize, to: usize, n: usize) -> Vec<f64> {
+    match (from, to) {
+        (1, 2) => freq.repeat(2),
+        (2, 1) => (0..n).map(|i| 0.5 * (freq[i] + freq[n + i])).collect(),
+        _ => freq,
     }
 }
 
@@ -4479,5 +4701,37 @@ mod tests {
             r_stream > 30.0 * r_fresh.max(1e-9),
             "side clamp must lift the streamed gain: fresh {r_fresh:.2}, streamed {r_stream:.2}"
         );
+    }
+
+    #[test]
+    fn spectrum_folds_onto_the_synthesis_channels() {
+        let n = 3;
+        let mono = vec![1.0, 2.0, 3.0];
+        assert_eq!(
+            fold_spectrum_channels(mono.clone(), 1, 2, n),
+            vec![1.0, 2.0, 3.0, 1.0, 2.0, 3.0]
+        );
+        assert_eq!(fold_spectrum_channels(mono.clone(), 1, 1, n), mono);
+        let stereo = vec![1.0, 2.0, 3.0, 3.0, 0.0, -3.0];
+        assert_eq!(
+            fold_spectrum_channels(stereo.clone(), 2, 1, n),
+            vec![2.0, 1.0, 0.0]
+        );
+        assert_eq!(fold_spectrum_channels(stereo.clone(), 2, 2, n), stereo);
+    }
+
+    #[test]
+    fn output_channels_survive_reset_and_setting_resets() {
+        let mut dec = OpusDecoder::with_channels(ChannelMapping::Stereo);
+        assert_eq!(dec.out_ch(1), 2);
+        dec.last_channels = Some(1);
+        dec.reset();
+        assert_eq!(dec.output_channels(), Some(ChannelMapping::Stereo));
+        dec.last_channels = Some(1);
+        dec.set_output_channels(Some(ChannelMapping::Mono));
+        assert_eq!(dec.last_channels, None, "the setting resets");
+        assert_eq!(dec.out_ch(2), 1);
+        dec.set_output_channels(None);
+        assert_eq!((dec.out_ch(1), dec.out_ch(2)), (1, 2));
     }
 }

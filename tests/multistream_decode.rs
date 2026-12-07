@@ -20,7 +20,9 @@
 //! No external library source is consulted; the only inputs are RFC 7845
 //! §3 / §5.1.1, RFC 6716 §3.2 / Appendix B, and the committed fixtures.
 
-use oxideav_opus::{ChannelMappingTable, MultistreamDecoder, OpusHead, OpusTocByte};
+use oxideav_opus::{
+    ChannelMapping, ChannelMappingTable, MultistreamDecoder, OpusHead, OpusTocByte,
+};
 
 const FIXTURE_NB_MONO: &[u8] = include_bytes!("fixtures/silk-nb-mono-16kbps.opus");
 const FIXTURE_MB_60MS: &[u8] = include_bytes!("fixtures/silk-mb-60ms-mono-20kbps.opus");
@@ -406,11 +408,13 @@ fn multistream_51_fixture_decodes_at_the_float_noise_floor() {
 }
 
 #[test]
-fn stereo_packet_in_mono_stream_is_averaged() {
+fn stereo_packet_in_mono_stream_is_folded_down() {
     // §5.1.1 item 2: streams M..N are decoded as mono whatever the
-    // packet's stereo flag; RFC 6716 §2.1.2: a stereo frame in a mono
-    // decoder outputs the average of left and right. N = 2, M = 0:
-    // stream 0 mono NB, stream 1 the stereo WB packet (both 20 ms).
+    // packet's stereo flag. The stream's decoder is a mono decoder
+    // (RFC 6716 §2.1.2), which for a stereo SILK frame outputs the
+    // mid channel, as the Appendix A decoder opened for mono does.
+    // N = 2, M = 0: stream 0 mono NB, stream 1 the stereo WB packet
+    // (both 20 ms).
     let mono = fixture_audio_packets();
     let stereo = wb_stereo_audio_packets();
     let mut packet = self_delimit_code0(&mono[5]);
@@ -418,15 +422,15 @@ fn stereo_packet_in_mono_stream_is_averaged() {
 
     let mut ms = MultistreamDecoder::new(ChannelMappingTable::new(2, 0, vec![1, 0]));
     let out = ms.decode_packet(&packet).unwrap();
-    let want = oxideav_opus::OpusDecoder::new()
+    let want = oxideav_opus::OpusDecoder::with_channels(ChannelMapping::Mono)
         .decode_packet(&stereo[5])
-        .unwrap()
-        .into_channels(1);
+        .unwrap();
+    assert_eq!(want.channels, 1);
     assert_eq!(out.samples_per_channel, want.pcm.len());
     for s in 0..out.samples_per_channel {
-        assert_eq!(out.pcm[s * 2], want.pcm[s], "averaged sample {s}");
+        assert_eq!(out.pcm[s * 2], want.pcm[s], "folded sample {s}");
     }
-    // ...and the averaged channel is not just the left channel.
+    // ...and the folded channel is not just the left channel.
     let left = oxideav_opus::OpusDecoder::new()
         .decode_packet(&stereo[5])
         .unwrap();
@@ -547,7 +551,7 @@ fn float_output_routes_like_i16_and_is_exact_on_silk() {
     let mono = fixture_audio_packets();
     let stereo = wb_stereo_audio_packets();
     // N = 3, M = 1: stream 0 coupled (stereo WB), stream 1 mono (NB),
-    // stream 2 mono carrying a stereo packet (averaged).
+    // stream 2 mono carrying a stereo packet (folded down).
     let table = ChannelMappingTable::new(3, 1, vec![1, 0, 2, 255, 3, 2]);
     let mut int_dec = MultistreamDecoder::new(table.clone());
     let mut flt_dec = MultistreamDecoder::new(table);
@@ -562,27 +566,20 @@ fn float_output_routes_like_i16_and_is_exact_on_silk() {
         assert_eq!(f.samples_per_channel, i.samples_per_channel);
         assert_eq!(f.pcm.len(), i.pcm.len());
         for (n, (&a, &b)) in i.pcm.iter().zip(&f.pcm).enumerate() {
-            let ch = n % 6;
-            if ch == 4 {
-                // The averaged channel: the float average is not
-                // truncated to an integer, so it sits within half a
-                // step of the 16-bit one.
-                assert!((f64::from(b) * 32768.0 - f64::from(a)).abs() <= 0.5);
-            } else {
-                assert_eq!(f64::from(b) * 32768.0, f64::from(a), "packet {k} idx {n}");
-            }
+            // SILK-only streams: the float output is the 16-bit one
+            // exactly, the folded-down stereo stream included.
+            assert_eq!(f64::from(b) * 32768.0, f64::from(a), "packet {k} idx {n}");
         }
         for s in 0..f.samples_per_channel {
             assert_eq!(f.pcm[s * 6 + 3], 0.0, "255 is silent");
             assert_eq!(f.pcm[s * 6 + 2], f.pcm[s * 6 + 5], "duplicated index");
         }
-        // The averaged channel matches a fresh plain float decode of
-        // the stereo packet, averaged (stream state is fresh at k = 0).
+        // The folded channel matches a fresh mono float decode of the
+        // stereo packet (stream state is fresh at k = 0).
         if k == 0 {
-            let want = oxideav_opus::OpusDecoder::new()
+            let want = oxideav_opus::OpusDecoder::with_channels(ChannelMapping::Mono)
                 .decode_packet_f32(&stereo[k + 1])
-                .unwrap()
-                .into_channels(1);
+                .unwrap();
             for s in 0..f.samples_per_channel {
                 assert_eq!(f.pcm[s * 6 + 4], want.pcm[s]);
             }

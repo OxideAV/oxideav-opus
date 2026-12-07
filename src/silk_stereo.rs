@@ -545,6 +545,23 @@ impl StereoUnmixStateI16 {
             w1_q13: self.pred_prev_q13[1],
         }
     }
+
+    /// A stereo SILK frame decoded for a **mono** output: the reference
+    /// listing skips the unmixing and buffers the mid channel like a
+    /// mono stream — the output is `mid` delayed by one sample through
+    /// the carried mid history, which then takes `mid`'s last two
+    /// samples (the side history and the weights stand still).
+    pub(crate) fn mid_only(&mut self, mid: &[i16]) -> Vec<i16> {
+        let n = mid.len();
+        if n < 2 {
+            return mid.to_vec();
+        }
+        let mut out = Vec::with_capacity(n);
+        out.push(self.s_mid[1]);
+        out.extend_from_slice(&mid[..n - 1]);
+        self.s_mid = [mid[n - 2], mid[n - 1]];
+        out
+    }
 }
 
 /// One frame of fixed-point stereo output (left, right), each `n`
@@ -659,6 +676,20 @@ pub fn stereo_ms_to_lr_i16(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mid_only_delays_the_mid_channel_through_the_history() {
+        let mut st = StereoUnmixStateI16::with_mid_history([7, 9]);
+        st.pred_prev_q13 = [100, -200];
+        st.s_side = [3, 4];
+        assert_eq!(st.mid_only(&[1, 2, 3, 4]), vec![9, 1, 2, 3]);
+        assert_eq!(st.mid_history(), [3, 4]);
+        assert_eq!(st.mid_only(&[5, 6]), vec![4, 5]);
+        assert_eq!(st.mid_history(), [5, 6]);
+        // The unmixing state stands still.
+        assert_eq!(st.pred_prev_q13, [100, -200]);
+        assert_eq!(st.s_side, [3, 4]);
+    }
 
     fn approx(a: f32, b: f32) {
         assert!(

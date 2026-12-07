@@ -157,6 +157,26 @@ and packets 15–20 replaced by zero-length (lost) entries.
 packet 30 and packets 34–39 dropped. Both drive
 `tests/celt_loss_concealment.rs`.
 
+## Mono / stereo packet seams
+
+`channel-seams-{celt,hybrid,silk}.bits` are this crate's encoder
+output (demo capture format, final ranges recorded) for 0.2 s of a
+stereo source: 20 packets of 10 ms with
+`OpusEncoder::set_force_channels` alternating stereo / mono every five
+packets (`Some(2)` for packets 0–4, `Some(1)` for 5–9, …; the switch
+lands one packet later, so packets 6 and 16 are the first mono ones
+and packet 11 the first stereo one again). CELT-only FB at 32 kb/s,
+Hybrid at 24 kb/s, SILK-only at 16 kb/s (NB stereo / WB mono).
+`channel-seams.expected48.pcm` is the reference listing decoder (RFC
+8251 patches applied) opened for **stereo** output: per capture, in
+that order, its 48 kHz decode of packets 6–7 then 16–17.
+`channel-seams-mono.expected48.pcm` is the same decoder opened for
+**mono** output: per capture, packets 11–12.
+`cv01-loss.expected48.pcm` is the stereo reference decode of
+`conformance/cv01-celt-modes.bit` cut to its first 180 packets, with
+packets 160–165 and 170 (2.5 ms mono FB CELT) lost, over packets
+155–179. All three drive `tests/channel_layout_seams.rs`.
+
 ## §4.4 loss-pattern captures (round 450)
 
 `loss-silkwb.bits` / `loss-celt.bits` / `loss-hybrid.bits` are

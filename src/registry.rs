@@ -419,7 +419,18 @@ impl OpusStreamDecoder {
         }
 
         match &mut engine {
-            DecodeEngine::Single(dec) => dec.set_soft_clip(opts.soft_clip),
+            DecodeEngine::Single(dec) => {
+                // The stream's channel count is known: decode every
+                // packet onto it with per-output-channel state, as the
+                // RFC 6716 Appendix A decoder does (a stream may mix
+                // mono and stereo packets).
+                dec.set_output_channels(Some(if channels == 1 {
+                    crate::toc::ChannelMapping::Mono
+                } else {
+                    crate::toc::ChannelMapping::Stereo
+                }));
+                dec.set_soft_clip(opts.soft_clip);
+            }
             DecodeEngine::Multi(dec) => dec.set_soft_clip(opts.soft_clip),
         }
 
