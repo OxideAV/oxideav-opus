@@ -40,6 +40,12 @@ All notable changes to `oxideav-opus` are recorded here.
   `ogg_audio_packet_limit` (§6), `OPUS_TAGS_MAX_LEN` (§5.2, enforced by
   `OpusTags::parse`), `PRE_ROLL_SAMPLES_48K` and `pre_roll_start`
   (§4.6).
+- Fixed decoder output layout: `OpusDecoder::with_channels`,
+  `set_output_channels`, `output_channels`. Every packet then decodes to
+  that channel count with per-channel state kept as the Appendix A
+  decoder keeps it, so mono/stereo packet seams match the reference
+  (worst seam error 1474 → 1 LSB). The registry and every
+  `MultistreamDecoder` stream use it.
 - `OpusEncoder::set_force_channels`, `force_channels`, `coded_channels`.
 - Encoder: DC removal on the SILK input (the RFC 6716 Figure 20
   high-pass reduced to DC); zero-mean input is unchanged.
@@ -49,6 +55,9 @@ All notable changes to `oxideav-opus` are recorded here.
 
 ### Changed
 
+- `MultistreamDecoder`: a stereo packet in an uncoupled (mono) stream
+  now outputs the mid channel, as a mono reference decoder does, instead
+  of the average of the stereo output.
 - Hard CBR packets are now exactly bitrate × duration in every
   configuration. A frame that cannot fit first drops to coarser SILK
   coding, then sheds in-band FEC, then transition redundancy, and as a
