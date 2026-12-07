@@ -188,9 +188,14 @@ fn onset_gate_thins_redundancy_and_buys_primary_quality() {
     // Equal elected rate; the freed redundancy bits go to the primary
     // encoding (measured on this content: 143 -> 10 carriers and
     // +2.0 dB steady-state clean quality at a slightly LOWER average
-    // rate; gated at +0.15 dB).
+    // rate; gated at +0.15 dB). The rate gate allows 3 B: the
+    // onset-gated arm's packets are mostly primary-only, whose
+    // election on this tonal content lands a little further under
+    // the 40 B target than a packet whose LBRR part absorbs the
+    // remainder (measured 37.2 vs 39.5 B once the gain symbols
+    // became rate-distortion optimized, hence cheaper).
     assert!(
-        (rate_5 - rate_0).abs() < 2.0,
+        (rate_5 - rate_0).abs() < 3.0,
         "rate drifted: {rate_5:.2} vs {rate_0:.2} B/pkt"
     );
     assert!(

@@ -161,11 +161,11 @@ const PULSE_TARGET_MAX: f64 = 64.0;
 /// Attempt budget of the [`SilkEncoderMono::encode_packet_elected`]
 /// quality search (each attempt is one full-packet trial encode on a
 /// cloned state).
-const ELECT_MAX_ATTEMPTS: usize = 6;
+const ELECT_MAX_ATTEMPTS: usize = 10;
 
 /// The election accepts a packet no larger than the target whose size
 /// reaches this fraction of it.
-const ELECT_ACCEPT_FRACTION: f64 = 0.94;
+const ELECT_ACCEPT_FRACTION: f64 = 0.985;
 
 /// Rate-controlled gain floor: the per-subframe residual estimate is
 /// floored at this fraction of the subframe's signal RMS (see the
@@ -1590,8 +1590,12 @@ impl ChannelAnalyzer {
                     self.prev_log_gain
                 },
             };
-            let (gain_symbols, gains) =
-                SubframeGains::quantize(gains_cfg, &desired[..num_subframes])?;
+            // LBRR re-encoders keep the exact per-subframe gain plan.
+            let (gain_symbols, gains) = if self.force_unvoiced {
+                SubframeGains::quantize(gains_cfg, &desired[..num_subframes])?
+            } else {
+                quantize_gains_rd(gains_cfg, &desired[..num_subframes])?
+            };
             let gains_q16_arr = gains.dequant_q16();
             // The fresh-decoder packet writer will reproduce these exact
             // gains; carry the last for the next packet's floor.
@@ -2931,7 +2935,25 @@ where
             q * (target / size).clamp(0.25, 4.0)
         };
         let next = next.clamp(q / 4.0, q * 4.0);
-        let next = next.clamp(PULSE_TARGET_MIN, PULSE_TARGET_MAX);
+        let mut next = next.clamp(PULSE_TARGET_MIN, PULSE_TARGET_MAX);
+        // Once the target is bracketed (a knob that fits and a larger
+        // one that overshoots), keep the step strictly inside the
+        // bracket: the size response is only roughly affine, and a
+        // secant step out of the bracket wastes the remaining trials.
+        let under = evals
+            .iter()
+            .filter(|e| e.1 <= target)
+            .max_by(|a, b| a.0.total_cmp(&b.0));
+        let over = evals
+            .iter()
+            .filter(|e| e.1 > target)
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let (Some(&(q_lo, _)), Some(&(q_hi, _))) = (under, over)
+            && q_lo < q_hi
+            && !(next > q_lo && next < q_hi)
+        {
+            next = (q_lo * q_hi).sqrt();
+        }
         if (next - q).abs() < 1e-6 {
             break;
         }
@@ -2997,6 +3019,99 @@ fn prediction_gain(a: &[f32]) -> f64 {
         }
     }
     energy.sqrt()
+}
+
+/// Table 13 delta-gain PDF (§4.2.7.4), in 1/256 units.
+const GAIN_DELTA_PDF: [u8; 41] = [
+    6, 5, 11, 31, 132, 21, 8, 4, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+];
+
+/// Weight of one squared `log_gain` step of deviation from the desired
+/// gain, in bits, for [`quantize_gains_rd`]. A step is about 1.4 dB of
+/// quantization step size; the closed loop reproduces the signal
+/// whatever the gain, so a one-step deviation only moves the coding
+/// noise by that much, while a gain walk costs 2–5 bits per step.
+const GAIN_RD_STEP_BITS: f64 = 1.0;
+
+/// The §4.2.7.4 delta-path reconstruction
+/// `log_gain = clamp(0, max(2*delta - 16, prev + delta - 4), 63)`.
+fn delta_log_gain(delta: u8, prev: u8) -> u8 {
+    let delta = i32::from(delta);
+    (2 * delta - 16)
+        .max(i32::from(prev) + delta - 4)
+        .clamp(0, 63) as u8
+}
+
+/// Rate–distortion choice of the §4.2.7.4 gain symbols for a desired
+/// per-subframe `log_gain` plan: a trellis over the decoded gain that
+/// minimizes the Table 13 symbol cost plus [`GAIN_RD_STEP_BITS`] per
+/// squared step of deviation. Among symbols decoding to the same gain
+/// (the clamps at either end of the range alias several) it takes the
+/// most probable one. Returns the symbols and the gains the decoder
+/// reconstructs from them.
+fn quantize_gains_rd(
+    cfg: SubframeGainsConfig,
+    desired: &[u8],
+) -> Result<(Vec<GainSymbol>, SubframeGains), Error> {
+    let num = usize::from(cfg.num_subframes);
+    if desired.len() != num || desired.iter().any(|&g| g > 63) {
+        return Err(Error::MalformedPacket);
+    }
+    let bits: Vec<f64> = GAIN_DELTA_PDF
+        .iter()
+        .map(|&p| (256.0 / f64::from(p)).log2())
+        .collect();
+    // Starting state: the independent first gain is coded as desired
+    // (the decoder's clamp may raise it); otherwise the carried gain.
+    let (start, first_delta) = if cfg.first_subframe_is_independent {
+        let d = match cfg.previous_log_gain {
+            Some(p) => desired[0].max(p.saturating_sub(16)),
+            None => desired[0],
+        };
+        (d, 1usize)
+    } else {
+        (cfg.previous_log_gain.ok_or(Error::MalformedPacket)?, 0usize)
+    };
+    let mut cost = [f64::INFINITY; 64];
+    cost[usize::from(start)] = 0.0;
+    // back[k][gain] = (previous gain, delta symbol)
+    let mut back = vec![[(0u8, 0u8); 64]; num];
+    for k in first_delta..num {
+        let want = f64::from(desired[k]);
+        let mut next = [f64::INFINITY; 64];
+        for p in 0..64u8 {
+            let c0 = cost[usize::from(p)];
+            if !c0.is_finite() {
+                continue;
+            }
+            for delta in 0..=40u8 {
+                let g = delta_log_gain(delta, p);
+                let err = f64::from(g) - want;
+                let c = c0 + bits[usize::from(delta)] + GAIN_RD_STEP_BITS * err * err;
+                if c < next[usize::from(g)] {
+                    next[usize::from(g)] = c;
+                    back[k][usize::from(g)] = (p, delta);
+                }
+            }
+        }
+        cost = next;
+    }
+    let mut state = (0..64)
+        .min_by(|&a, &b| cost[a].total_cmp(&cost[b]))
+        .unwrap_or(0) as u8;
+    let mut symbols = vec![GainSymbol::Delta(0); num];
+    for k in (first_delta..num).rev() {
+        let (p, delta) = back[k][usize::from(state)];
+        symbols[k] = GainSymbol::Delta(delta);
+        state = p;
+    }
+    if first_delta == 1 {
+        symbols[0] = GainSymbol::Independent(desired[0]);
+    }
+    let mut scratch = crate::range_encoder::RangeEncoder::new();
+    let gains = SubframeGains::encode(&mut scratch, cfg, &symbols)?;
+    Ok((symbols, gains))
 }
 
 /// Map a desired linear Q16 gain to the §4.2.7.4 `log_gain` index
