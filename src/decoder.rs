@@ -381,10 +381,13 @@ pub enum FecDecodeStatus {
     /// The packet has no LBRR frame for the requested channel(s) (the
     /// §4.2.4 LBRR flags are clear), so no FEC data is available. Silence
     /// of the requested duration was emitted; the caller should fall back
-    /// to its own packet-loss concealment.
+    /// to [`OpusDecoder::conceal_loss`], which then conceals the lost frame
+    /// as the reference decoder's FEC decode of this packet does.
     NoLbrr,
     /// The packet is not a SILK-bearing mode (CELT-only carries no LBRR),
-    /// so FEC recovery is not possible. Silence was emitted.
+    /// so FEC recovery is not possible. Silence was emitted; as for
+    /// [`Self::NoLbrr`], [`OpusDecoder::conceal_loss`] then follows the
+    /// reference decoder's FEC decode of this packet.
     NotSilk,
     /// The packet's §4.2 LBRR bitstream was malformed / truncated. Silence
     /// of the requested duration was emitted in its place.
@@ -618,14 +621,13 @@ pub struct OpusDecoder {
     /// writes its twin here (SILK samples convert exactly; CELT
     /// samples come straight from the synthesis).
     flt: Option<Vec<f32>>,
-    /// The last [`Self::decode_packet_fec`] found no LBRR data in a
-    /// SILK-only / Hybrid carrier of the previous frame's mode: the
-    /// SILK bandwidth of that carrier. The concealment that stands in
-    /// for the recovery (the next [`Self::conceal_loss`]) is then the
-    /// Appendix A decoder's own FEC-without-LBRR path: SILK
-    /// concealment at the carrier's internal rate, with the gain clamp
-    /// kept. Cleared by any decode.
-    fec_plc_bandwidth: Option<crate::toc::Bandwidth>,
+    /// The last [`Self::decode_packet_fec`] found no LBRR data in its
+    /// carrier (or the carrier is CELT-only): the carrier's routing.
+    /// The concealment that stands in for the recovery (the next
+    /// [`Self::conceal_loss`]) is then the Appendix A decoder's own
+    /// FEC decode of that carrier (see [`Self::conceal_fec_carrier`]).
+    /// Cleared by any decode.
+    fec_carrier: Option<OpusFrameRouting>,
 }
 
 impl OpusDecoder {
@@ -981,22 +983,15 @@ impl OpusDecoder {
         }
     }
 
-    /// Shared decode body for both the regular ([`Self::decode_packet`])
-    /// and self-delimited ([`Self::decode_self_delimited_packet`]) entry
-    /// points: applies the §4.5.2 cross-packet state resets, then runs
-    /// the §4.5 multi-frame loop over the already-sliced frames.
-    fn decode_parsed_packet(&mut self, parsed: OpusPacket<'_>) -> Result<DecodedAudio, Error> {
-        self.fec_plc_bandwidth = None;
-        let routing = OpusFrameRouting::from_toc(parsed.toc);
-        let channels = routing.channel_count();
-        let out_channels = self.out_ch(channels);
-        let per_frame_samples = self.out_samples(routing.frame_size_tenths_ms);
-
-        // §4.5 seam bookkeeping for the packet's first frame (all frames
-        // of a packet share a mode, so only the first can transition).
-        // The transition fill is worked out BEFORE the boundary resets:
-        // it extrapolates the previous mode's decoder states, which a
-        // SILK/Hybrid→CELT reset is about to drop.
+    /// §4.5 seam bookkeeping before the first frame of a packet of
+    /// `routing` (all frames of a packet share a mode, so only the
+    /// first can transition): arms the Hybrid → SILK overlap flush and
+    /// the transition fill of a CELT-only ↔ SILK / Hybrid switch. The
+    /// fill is worked out BEFORE the boundary resets: it extrapolates
+    /// the previous mode's decoder states, which a SILK/Hybrid → CELT
+    /// reset is about to drop. `coded_head`: the first frame is a coded
+    /// one (more than one byte).
+    fn arm_seam(&mut self, routing: &OpusFrameRouting, out_channels: u8, coded_head: bool) {
         self.hybrid_to_silk_flush = None;
         self.transition_fill = None;
         if let Some(prev) = self.prev_mode {
@@ -1022,11 +1017,9 @@ impl OpusDecoder {
                 };
                 // The fill is the previous mode's own concealment (the
                 // Appendix A decoder's transition path), when its
-                // states allow it and the frame is a coded one (a
-                // frame of at most one byte is concealed outright and
-                // takes no fill): into CELT-only the SILK-only /
-                // Hybrid concealment, out of it the CELT one.
-                let coded_head = parsed.frames().first().is_some_and(|f| f.len() > 1);
+                // states allow it and the frame is a coded one: into
+                // CELT-only the SILK-only / Hybrid concealment, out of
+                // it the CELT one.
                 let ready = if !coded_head {
                     None
                 } else if to_celt {
@@ -1042,6 +1035,25 @@ impl OpusDecoder {
                 });
             }
         }
+    }
+
+    /// Shared decode body for both the regular ([`Self::decode_packet`])
+    /// and self-delimited ([`Self::decode_self_delimited_packet`]) entry
+    /// points: applies the §4.5.2 cross-packet state resets, then runs
+    /// the §4.5 multi-frame loop over the already-sliced frames.
+    fn decode_parsed_packet(&mut self, parsed: OpusPacket<'_>) -> Result<DecodedAudio, Error> {
+        self.fec_carrier = None;
+        let routing = OpusFrameRouting::from_toc(parsed.toc);
+        let channels = routing.channel_count();
+        let out_channels = self.out_ch(channels);
+        let per_frame_samples = self.out_samples(routing.frame_size_tenths_ms);
+
+        // §4.5 seam bookkeeping for the packet's first frame (all frames
+        // of a packet share a mode, so only the first can transition).
+        // A frame of at most one byte is concealed outright and takes
+        // no fill.
+        let coded_head = parsed.frames().first().is_some_and(|f| f.len() > 1);
+        self.arm_seam(&routing, out_channels, coded_head);
 
         self.apply_boundary_resets(routing.operating_mode, true);
 
@@ -1099,12 +1111,29 @@ impl OpusDecoder {
     /// The concealed duration is the last decoded packet's §3.1 frame
     /// duration (a loss in a stream is overwhelmingly likely to have
     /// the neighbouring packets' geometry); with no decode history at
-    /// all this emits 20 ms of silence. Per §4.5 the concealment is
+    /// all this emits 20 ms of silence. Right after a
+    /// [`Self::decode_packet_fec`] that found no LBRR data (or a
+    /// CELT-only packet), the loss is concealed as that packet's FEC
+    /// decode instead, with the packet's frame duration and channel
+    /// count (see [`FecDecodeStatus::NoLbrr`]). Per §4.5 the concealment is
     /// for *actual loss*: normative mode transitions in a fully
     /// received stream must not route through PLC (they either need no
     /// treatment or carry §4.5.1 redundancy).
     pub fn conceal_loss(&mut self) -> DecodedAudio {
         self.final_range = 0;
+        if let Some(carrier) = self.fec_carrier.take() {
+            let chunk = self.conceal_fec_carrier(&carrier);
+            self.flt_extend(&chunk);
+            return DecodedAudio {
+                pcm: chunk.pcm,
+                channels: self.out_ch(carrier.channel_count()),
+                sample_rate_hz: self.output_rate_hz(),
+                frame_outcomes: vec![FrameOutcome {
+                    samples_per_channel: self.out_samples(carrier.frame_size_tenths_ms),
+                    status: FrameDecodeStatus::Concealed,
+                }],
+            };
+        }
         let tenths = self.last_frame_tenths_ms.unwrap_or(200);
         let per_channel = self.out_samples(tenths);
         let channels = self.out_ch(self.last_channels.unwrap_or(1));
@@ -1183,16 +1212,7 @@ impl OpusDecoder {
         // of the previous mode's concealment (already concealed from
         // its decoder states, or extrapolated from its output BEFORE
         // this frame's output joins the history).
-        let want_float = self.flt.is_some();
-        let fill = self.transition_fill.take().and_then(|fill| match fill {
-            TransitionFill::Ready(fill) => Some(fill),
-            TransitionFill::Extrapolate(flavor) => {
-                let f5 = self.out_samples(50);
-                self.plc
-                    .extrapolate_dual(f5, channels as usize, flavor, want_float)
-                    .map(|(pcm, flt)| DualPcm { pcm, flt })
-            }
-        });
+        let fill = self.take_transition_fill(channels as usize);
 
         let start = pcm.len();
         if routing.operating_mode == OperatingMode::SilkOnly {
@@ -1221,11 +1241,7 @@ impl OpusDecoder {
                 crate::celt_redundancy::RedundancyDecision::Present { .. }
             );
             if !redundant {
-                let ds = self.downsample();
-                apply_transition_fill(&mut pcm[start..], &fill.pcm, channels as usize, ds);
-                if let (Some(flt), Some(fill)) = (self.flt.as_mut(), fill.flt.as_ref()) {
-                    apply_transition_fill(&mut flt[start..], fill, channels as usize, ds);
-                }
+                self.apply_fill(pcm, start, &fill, channels as usize);
             }
         }
         // §4.4 bookkeeping for a coded frame: cross-lap a pending
@@ -1238,6 +1254,32 @@ impl OpusDecoder {
         self.plc.feed_decoded(&pcm[start..], channels as usize);
         self.celt_loss_count = 0;
         outcome
+    }
+
+    /// Resolve the pending §4.5 transition fill (if any) for a frame of
+    /// `channels` output channels: concealed up front, or extrapolated
+    /// from the output history now, BEFORE the frame joins it.
+    fn take_transition_fill(&mut self, channels: usize) -> Option<DualPcm> {
+        let want_float = self.flt.is_some();
+        self.transition_fill.take().and_then(|fill| match fill {
+            TransitionFill::Ready(fill) => Some(fill),
+            TransitionFill::Extrapolate(flavor) => {
+                let f5 = self.out_samples(50);
+                self.plc
+                    .extrapolate_dual(f5, channels, flavor, want_float)
+                    .map(|(pcm, flt)| DualPcm { pcm, flt })
+            }
+        })
+    }
+
+    /// Apply a §4.5 transition fill to the head of the frame at
+    /// `start` in both the i16 output and its float twin.
+    fn apply_fill(&mut self, pcm: &mut [i16], start: usize, fill: &DualPcm, channels: usize) {
+        let ds = self.downsample();
+        apply_transition_fill(&mut pcm[start..], &fill.pcm, channels, ds);
+        if let (Some(flt), Some(fill)) = (self.flt.as_mut(), fill.flt.as_ref()) {
+            apply_transition_fill(&mut flt[start..], fill, channels, ds);
+        }
     }
 
     /// §4.5 Hybrid → SILK-only seam: extract "the final contents of the
@@ -2090,7 +2132,13 @@ impl OpusDecoder {
     ///
     /// Returns `false` (nothing written) when there is no SILK state
     /// of this channel layout to extrapolate from.
-    fn conceal_silk_layer(&mut self, frame_tenths_ms: u16, channels: u8, out: &mut [i16]) -> bool {
+    fn conceal_silk_layer(
+        &mut self,
+        frame_tenths_ms: u16,
+        channels: u8,
+        out: &mut [i16],
+        fec_plc: Option<crate::toc::Bandwidth>,
+    ) -> bool {
         use crate::silk_excitation::SilkFrameSize;
         let (frame_size, count) = match frame_tenths_ms {
             100 => (SilkFrameSize::TenMs, 1),
@@ -2108,12 +2156,11 @@ impl OpusDecoder {
         if self.output_channels.is_none() && internal != channels {
             return false;
         }
-        // Standing in for a FEC recovery whose carrier had no LBRR
-        // data: the Appendix A decoder has already moved to the
+        // `fec_plc`: standing in for a FEC recovery whose carrier had
+        // no LBRR data, the Appendix A decoder has already moved to the
         // carrier's internal rate (and so conceals there, from the
         // states the rate change leaves), and its LBRR path keeps the
         // gain clamp a plain loss releases.
-        let fec_plc = self.fec_plc_bandwidth.take();
         if let Some(bw) = fec_plc {
             let moved = match (
                 internal,
@@ -2376,7 +2423,7 @@ impl OpusDecoder {
     ) -> Option<DualPcm> {
         let ch = channels as usize;
         let mut silk = vec![0i16; self.out_samples(100) * ch];
-        if !self.conceal_silk_layer(100, channels, &mut silk) {
+        if !self.conceal_silk_layer(100, channels, &mut silk, None) {
             return None;
         }
         silk.truncate(self.out_samples(tenths) * ch);
@@ -2395,6 +2442,139 @@ impl OpusDecoder {
             self.soft_clip = soft_clip;
         }
         Some(DualPcm { pcm: out, flt })
+    }
+
+    /// The Appendix A decoder's FEC decode of a carrier frame without
+    /// LBRR data (`opus_decode` with `decode_fec` set, on the packet
+    /// after the loss), which this decoder's fallback concealment
+    /// reproduces: the lost frame is decoded as a frame of the
+    /// CARRIER's mode, channel count, bandwidth and duration in which
+    /// every layer is concealed. So the §4.5 seam handling of a coded
+    /// frame of that mode applies (the transition fill of a CELT-only
+    /// ↔ SILK / Hybrid switch, the Hybrid → SILK overlap flush, the
+    /// §4.5.2 resets — the CELT layer then conceals on its reset
+    /// state), the SILK layer conceals at the carrier's channel count
+    /// and internal rate with the gain clamp kept (the LBRR path, not
+    /// the loss path), and the CELT layer conceals the carrier's band
+    /// range. The concealed frame then stands as the previous frame:
+    /// the carrier's own decode continues from it without a further
+    /// transition.
+    fn conceal_fec_carrier(&mut self, routing: &OpusFrameRouting) -> DualPcm {
+        let mode = routing.operating_mode;
+        let stream_channels = routing.channel_count();
+        let channels = self.out_ch(stream_channels);
+        let ch = channels as usize;
+        let tenths = routing.frame_size_tenths_ms;
+        let want_float = self.flt.is_some();
+
+        self.arm_seam(routing, channels, true);
+        self.apply_boundary_resets(mode, false);
+        self.last_channels = Some(stream_channels);
+        self.prev_mode = Some(mode);
+        self.last_frame_tenths_ms = Some(tenths);
+        // No redundant frame is decoded in a FEC decode.
+        self.last_redundancy = crate::celt_redundancy::RedundancyDecision::NotPresent;
+        let fill = self.take_transition_fill(ch);
+
+        let mut out = vec![0i16; self.out_samples(tenths) * ch];
+        if mode == OperatingMode::SilkOnly {
+            self.soft_clip.reset();
+        }
+        if mode != OperatingMode::CeltOnly {
+            // Nothing to conceal from (no SILK state, or one just reset
+            // after CELT-only) leaves the SILK layer silent, as the
+            // listing's concealment of a fresh state is.
+            self.silk_adopt_channel_count(stream_channels);
+            let bandwidth = routing.silk_bandwidth.map(|b| b.to_bandwidth());
+            // The listing's SILK decoder always exists: a layer that
+            // never ran conceals from (and leaves its loss bookkeeping
+            // in) a fresh state.
+            if let Some(bw) = bandwidth {
+                use crate::silk_synthesis::SilkSynthState;
+                if stream_channels == 2 {
+                    if self.silk_synth_stereo.is_none() {
+                        self.silk_synth_stereo = SilkSynthState::new(bw)
+                            .ok()
+                            .zip(SilkSynthState::new(bw).ok());
+                    }
+                    self.silk_stereo_unmix
+                        .get_or_insert_with(crate::silk_stereo::StereoUnmixStateI16::new);
+                } else if self.silk_synth_mono.is_none() {
+                    self.silk_synth_mono = SilkSynthState::new(bw).ok();
+                }
+            }
+            self.conceal_silk_layer(tenths, channels, &mut out, bandwidth);
+        }
+        let mut flt = want_float.then(|| out.iter().map(|&s| f32::from(s)).collect::<Vec<_>>());
+        self.fec_finish_frame(routing, fill, &mut out, flt.as_mut());
+        // Keep the output-rate history continuous for a later
+        // output-history extrapolation.
+        self.plc.feed_decoded(&out, ch);
+        DualPcm { pcm: out, flt }
+    }
+
+    /// The rest of the Appendix A decoder's FEC decode of a carrier
+    /// frame of `routing` once its SILK layer (recovered or concealed)
+    /// is in `out`: a Hybrid → SILK-only seam adds the CELT overlap
+    /// flush; a CELT-bearing carrier adds the CELT layer's concealment
+    /// of the carrier's bands (on the reset state when the mode change
+    /// reset it); the transition `fill` joins the head.
+    fn fec_finish_frame(
+        &mut self,
+        routing: &OpusFrameRouting,
+        fill: Option<DualPcm>,
+        out: &mut [i16],
+        mut flt: Option<&mut Vec<f32>>,
+    ) {
+        let mode = routing.operating_mode;
+        let tenths = routing.frame_size_tenths_ms;
+        let ch = self.out_ch(routing.channel_count()) as usize;
+        if mode == OperatingMode::SilkOnly {
+            if self.hybrid_to_silk_flush.take().is_some()
+                && let Some(flush) = self.celt_overlap_flush(ch)
+            {
+                add_into_head(out, &flush.pcm);
+                if let Some(flt) = flt.as_mut() {
+                    match &flush.flt {
+                        Some(f) => add_into_head(flt, f),
+                        None => {
+                            let f: Vec<f32> = flush.pcm.iter().map(|&s| f32::from(s)).collect();
+                            add_into_head(flt, &f);
+                        }
+                    }
+                }
+            }
+        } else {
+            if self.celt_synth.is_none() {
+                let n = output_samples_per_channel(tenths);
+                self.celt_synth = Some(crate::celt_mdct_synthesis::CeltSynthesis::new(ch, n));
+                self.celt_loss_count = 0;
+            }
+            self.celt_energy.get_or_insert_with(Default::default);
+            let start = if mode == OperatingMode::Hybrid {
+                crate::celt_band_layout::HYBRID_FIRST_CODED_BAND
+            } else {
+                0
+            };
+            let end = Self::celt_end_band(routing.toc_bandwidth);
+            self.conceal_celt_layer(
+                start,
+                end,
+                tenths,
+                ch,
+                out,
+                flt.as_deref_mut().map(|f| &mut f[..]),
+            );
+            self.celt_last_end = end;
+        }
+        self.hybrid_to_silk_flush = None;
+        if let Some(fill) = fill {
+            let ds = self.downsample();
+            apply_transition_fill(out, &fill.pcm, ch, ds);
+            if let (Some(flt), Some(fill)) = (flt, fill.flt.as_ref()) {
+                apply_transition_fill(flt, fill, ch, ds);
+            }
+        }
     }
 
     /// One concealed frame of `frame_tenths_ms` in the given mode:
@@ -2430,7 +2610,7 @@ impl OpusDecoder {
         }
         if mode != OperatingMode::CeltOnly {
             let mut out = vec![0i16; per_channel * ch];
-            if self.conceal_silk_layer(frame_tenths_ms, channels, &mut out) {
+            if self.conceal_silk_layer(frame_tenths_ms, channels, &mut out, None) {
                 let mut flt =
                     want_float.then(|| out.iter().map(|&s| f32::from(s)).collect::<Vec<_>>());
                 if mode == OperatingMode::Hybrid {
@@ -2637,13 +2817,23 @@ impl OpusDecoder {
     /// ([`FecDecodeStatus::NotSilk`]), or is malformed
     /// ([`FecDecodeStatus::DecodeError`]), silence of the lost frame's
     /// duration is returned and the caller falls back to its own
-    /// concealment.
+    /// concealment. After `NoLbrr` / `NotSilk` the next
+    /// [`Self::conceal_loss`] (with no decode in between) conceals the
+    /// lost frame as the RFC 6716 Appendix A decoder's FEC decode of the
+    /// same packet does: as a frame of the carrier's mode, channel
+    /// count, bandwidth and duration whose layers are all concealed,
+    /// including the §4.5 transition handling into that mode.
+    ///
+    /// A recovered frame of a Hybrid carrier also carries the CELT
+    /// layer's concealment above the SILK band, and a recovery right
+    /// after a CELT-only frame takes the §4.5 transition (as for a
+    /// decoded frame of the carrier's mode), as in that decoder.
     ///
     /// Returns [`Error::EmptyPacket`] for a zero-length packet and
     /// [`Error::MalformedPacket`] for a §3.2 framing violation in the
     /// carrier packet.
     pub fn decode_packet_fec(&mut self, packet: &[u8]) -> Result<FecRecovered, Error> {
-        self.fec_plc_bandwidth = None;
+        self.fec_carrier = None;
         let parsed = OpusPacket::parse(packet)?;
         let routing = OpusFrameRouting::from_toc(parsed.toc);
         let stream_channels = routing.channel_count();
@@ -2661,6 +2851,12 @@ impl OpusDecoder {
             routing.operating_mode,
             OperatingMode::SilkOnly | OperatingMode::Hybrid
         ) {
+            // The Appendix A decoder still runs this carrier's FEC
+            // decode (CELT concealment as a frame of the carrier's
+            // mode): the fallback concealment follows it.
+            if parsed.frames().first().is_some_and(|f| f.len() > 1) {
+                self.fec_carrier = Some(routing);
+            }
             return Ok(FecRecovered {
                 pcm,
                 channels,
@@ -2711,8 +2907,13 @@ impl OpusDecoder {
                         .any(|i| h.mid_has_lbrr(i) || (stream_channels == 2 && h.side_has_lbrr(i)))
                 })
         };
+        // The §4.5 seam handling of a coded frame of the carrier's mode
+        // applies too (transition fill, Hybrid → SILK flush).
+        let mut fill = None;
         if probe_ok {
+            self.arm_seam(&routing, channels, true);
             self.apply_boundary_resets(routing.operating_mode, false);
+            fill = self.take_transition_fill(channels as usize);
         }
 
         let status = if stream_channels == 2 {
@@ -2736,14 +2937,10 @@ impl OpusDecoder {
             }
         };
 
-        // No LBRR in a carrier of the previous frame's mode and channel
-        // count: the fallback concealment follows the carrier's
-        // internal rate (see `fec_plc_bandwidth`).
-        if status == FecDecodeStatus::NoLbrr
-            && self.prev_mode == Some(routing.operating_mode)
-            && self.silk_internal_channels == Some(stream_channels)
-        {
-            self.fec_plc_bandwidth = routing.silk_bandwidth.map(|b| b.to_bandwidth());
+        // No LBRR in the carrier: the fallback concealment is the
+        // carrier's FEC decode (see `fec_carrier`).
+        if status == FecDecodeStatus::NoLbrr {
+            self.fec_carrier = Some(routing);
         }
 
         // A real recovery is stream audio: record it as §4.4
@@ -2751,6 +2948,10 @@ impl OpusDecoder {
         // so a further loss immediately after the recovered frame
         // extrapolates from the recovered signal, not from before it.
         if status == FecDecodeStatus::Recovered {
+            // The Appendix A decoder's FEC decode conceals the carrier's
+            // CELT layer (and joins the seam) around the recovered SILK
+            // layer.
+            self.fec_finish_frame(&routing, fill, &mut pcm, None);
             // A pending concealment tail joins the recovered frame (the
             // first real audio after the concealment run), as it would
             // a decoded one.
@@ -3038,35 +3239,48 @@ impl OpusDecoder {
         };
         let mut left: Vec<i16> = Vec::new();
         let mut right: Vec<i16> = Vec::new();
+        // The LBRR pass runs the side channel whenever the previous
+        // interval coded one (the Appendix A decoder's `has_side`
+        // outside regular decoding): a side channel without LBRR data
+        // is then concealed, not muted, even when the mid LBRR frame
+        // says mid-only.
+        let mut prev_mid_only = self.silk_prev_mid_only;
         for (idx, mid_frame) in mid_frames.iter().enumerate() {
             let mid_out =
                 synthesize_silk_frame_i16(bandwidth, frame_size, mid_frame, &mut mid_synth)?;
             let weights = interval_weights[idx];
-            let stereo = match &side_frames[idx] {
-                Some(side_frame) => {
-                    let side_out = synthesize_silk_frame_i16(
-                        bandwidth,
-                        frame_size,
-                        side_frame,
-                        &mut side_synth,
-                    )?;
-                    silk_unmix(
-                        mid_only_out,
-                        fs_khz,
-                        &mid_out,
-                        Some(&side_out),
-                        weights,
-                        &mut unmix,
-                    )?
+            let side_out = match &side_frames[idx] {
+                Some(side_frame) => Some(synthesize_silk_frame_i16(
+                    bandwidth,
+                    frame_size,
+                    side_frame,
+                    &mut side_synth,
+                )?),
+                None if !prev_mid_only => {
+                    let side = side_synth.conceal_frame_i16(frame_size);
+                    // The interval is mid-only from here on: the side
+                    // channel restarts at its next coded frame.
+                    side_synth.reset_prediction_memory();
+                    Some(side)
                 }
                 None => {
                     side_synth.reset_prediction_memory();
-                    silk_unmix(mid_only_out, fs_khz, &mid_out, None, weights, &mut unmix)?
+                    None
                 }
             };
+            let stereo = silk_unmix(
+                mid_only_out,
+                fs_khz,
+                &mid_out,
+                side_out.as_deref(),
+                weights,
+                &mut unmix,
+            )?;
+            prev_mid_only = mid_frame.mid_only_flag == Some(true);
             left.extend_from_slice(&stereo.left);
             right.extend_from_slice(&stereo.right);
         }
+        self.silk_prev_mid_only = prev_mid_only;
 
         self.silk_synth_stereo = Some((mid_synth, side_synth));
         self.silk_stereo_unmix = Some(unmix);

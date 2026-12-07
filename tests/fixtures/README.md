@@ -253,3 +253,26 @@ windows (8-10 packets around the gap) of the §A reference listing
 decoder's mono decode, RFC 8251 patches applied; `silk-fec-seam` is
 decoded with that program's `-inbandfec` option (one packet of delay,
 recovery from the next packet). Drives `tests/silk_loss_seams.rs`.
+
+## FEC decodes across mode / channel changes
+
+Captures (demo capture format, lost packets as zero-length entries),
+10-16 packets each, cut from longer streams whose segments were coded
+separately and concatenated, so the mode / bandwidth changes carry no
+redundancy:
+
+| capture | source | lost | carrier (next packet) |
+| --- | --- | --- | --- |
+| `fec-celt-to-silk-stereo.bits` | §A reference encoder with `-inbandfec`, stereo, `audio` CELT SWB / `voip` SILK WB segments | last CELT packet | SILK WB stereo, no LBRR, first SILK frame of the stream |
+| `fec-hybrid-to-celt.bits` | as `silk-loss-to-celt` | last Hybrid packet | CELT-only |
+| `fec-celt-to-hybrid.bits` | same | last CELT packet | Hybrid FB, no LBRR |
+| `fec-silk-to-hybrid-stereo.bits` | §A reference encoder, `voip 48000 2 40000`, SWB / WB / NB / FB segments | last SILK NB packet | Hybrid FB stereo, no LBRR |
+| `fec-hybrid-bandwidth.bits` | this crate's encoder, Hybrid FB / SWB | last FB packet | Hybrid SWB, no LBRR |
+| `fec-lbrr-hybrid.bits` | this crate's encoder with FEC, Hybrid SWB / FB | first SWB packet | Hybrid SWB with LBRR |
+| `fec-lbrr-celt-to-silk.bits` | this crate's encoder with FEC, 10 ms frames, CELT WB / SILK MB segments | first SILK packet | SILK MB with LBRR |
+| `fec-lbrr-stereo-side.bits` | this crate's encoder with FEC, stereo, Hybrid FB / SILK WB segments | first SILK packet | SILK WB stereo, mid-only LBRR |
+
+`fec-*.expectedNN.pcm` are windows (4-6 packets around the gap) of the
+§A reference listing decoder's decode with `-inbandfec` (RFC 8251
+patches applied) at NN kHz, mono or stereo as the capture name says.
+Drives `tests/fec_mode_seams.rs`.
