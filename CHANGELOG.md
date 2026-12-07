@@ -40,6 +40,7 @@ All notable changes to `oxideav-opus` are recorded here.
   `ogg_audio_packet_limit` (§6), `OPUS_TAGS_MAX_LEN` (§5.2, enforced by
   `OpusTags::parse`), `PRE_ROLL_SAMPLES_48K` and `pre_roll_start`
   (§4.6).
+- `OpusEncoder::set_force_channels`, `force_channels`, `coded_channels`.
 - Encoder: DC removal on the SILK input (the RFC 6716 Figure 20
   high-pass reduced to DC); zero-mean input is unchanged.
 - Tests: framing, decoder and encoder compliance sweeps; a waveform gate
@@ -74,6 +75,11 @@ All notable changes to `oxideav-opus` are recorded here.
   never skipped, so a tone gets real pulses instead of folded noise.
   A −12 dBFS sweep at 8–16 kb/s now peaks at about 2.5× the input
   instead of 6× (no samples past full scale).
+- Stereo input below 11 kb/s is sent as mono packets of the `(L+R)/2`
+  downmix, returning to stereo packets from 12 kb/s (hysteresis in
+  between; `set_force_channels` overrides). At 6–8 kb/s stereo CELT had
+  almost no bits left for the waveform. Direct decodes return mono for
+  those packets; use `into_channels(2)` (the registry already does).
 - SILK input decimators are phase-equalised against the decoder's
   resampler, so SILK-only streams land within 0.5 samples of the
   declared 120-sample delay (was up to 1.5).
@@ -102,6 +108,11 @@ All notable changes to `oxideav-opus` are recorded here.
   gap with the previous mode's own concealment, as the Appendix A
   listing does (was a generic extrapolation): third-party libopus
   streams went from 27–51 dB to 50–95 dB against the reference decoder.
+- CELT loss concealment follows the Appendix A listing (pitch-based
+  periodic extension with LPC continuation, then band noise), also used
+  for the CELT → SILK/Hybrid switch fill: concealed CELT frames went
+  from 14–34 dB to 54–82 dB against the reference decoder, and the
+  frame after a loss from 4–15 dB to 74–103 dB.
 - `decode_packet_fec` continues the decode state instead of starting
   from a fresh SILK decoder: the recovered frame went from 1 dB to
   30 dB SNR against the loss-free decode on `fec-on.opus`.
