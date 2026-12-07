@@ -192,3 +192,53 @@ fn fec_on_stereo_stream_routes_cleanly() {
         }
     }
 }
+
+fn snr_db(want: &[i16], got: &[i16]) -> f64 {
+    let (mut s, mut e) = (0.0f64, 0.0f64);
+    for (&a, &b) in want.iter().zip(got) {
+        s += f64::from(a).powi(2);
+        e += (f64::from(a) - f64::from(b)).powi(2);
+    }
+    10.0 * (s / e.max(1e-9)).log10()
+}
+
+/// The recovered frame continues the decode timeline: its LBRR frame
+/// is synthesized on the carried SILK history (the lost frame directly
+/// follows the last decoded one), through the carried §4.2.9
+/// resampler and §4.2.8 delay sample, and the carrier's own decode
+/// then continues from the recovered state. Both the recovered frame
+/// and the carrier track the loss-free decode closely (measured ~30 /
+/// ~28 dB; a fresh-state recovery measured ~1 / ~2 dB).
+#[test]
+fn fec_recovery_continues_the_decode_timeline() {
+    let packets = ogg_audio_packets(FIXTURE_FEC);
+    let mut clean = OpusDecoder::new();
+    let want: Vec<Vec<i16>> = packets
+        .iter()
+        .map(|p| clean.decode_packet(p).expect("decode").pcm)
+        .collect();
+    let mut dec = OpusDecoder::new();
+    let (mut fec_w, mut fec_g, mut next_w, mut next_g) = (vec![], vec![], vec![], vec![]);
+    let mut k = 0;
+    while k < packets.len() {
+        if k % 5 == 4 && k + 1 < packets.len() {
+            let fec = dec.decode_packet_fec(&packets[k + 1]).expect("fec");
+            if fec.status == FecDecodeStatus::Recovered {
+                fec_w.extend_from_slice(&want[k]);
+                fec_g.extend_from_slice(&fec.pcm);
+                let next = dec.decode_packet(&packets[k + 1]).expect("decode");
+                next_w.extend_from_slice(&want[k + 1]);
+                next_g.extend_from_slice(&next.pcm);
+                k += 2;
+                continue;
+            }
+        }
+        dec.decode_packet(&packets[k]).expect("decode");
+        k += 1;
+    }
+    assert!(!fec_w.is_empty(), "the fixture must exercise a recovery");
+    let fec = snr_db(&fec_w, &fec_g);
+    let next = snr_db(&next_w, &next_g);
+    assert!(fec > 20.0, "recovered frames: {fec:.1} dB");
+    assert!(next > 20.0, "carrier after recovery: {next:.1} dB");
+}

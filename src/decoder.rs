@@ -789,15 +789,12 @@ impl OpusDecoder {
         }
     }
 
-    /// Shared decode body for both the regular ([`Self::decode_packet`])
-    /// and self-delimited ([`Self::decode_self_delimited_packet`]) entry
-    /// points: applies the §4.5.2 cross-packet state resets, then runs
-    /// the §4.5 multi-frame loop over the already-sliced frames.
-    fn decode_parsed_packet(&mut self, parsed: OpusPacket<'_>) -> Result<DecodedAudio, Error> {
-        let routing = OpusFrameRouting::from_toc(parsed.toc);
-        let channels = routing.channel_count();
-        let per_frame_samples = self.out_samples(routing.frame_size_tenths_ms);
-
+    /// §4.5.2 state resets at an Opus-packet boundary into a frame of
+    /// `next_mode`, keyed on the recorded previous operating mode and
+    /// the previous frame's §4.5.1 redundancy. With `defer_hybrid`, a
+    /// CELT reset before a Hybrid frame is deferred past the frame's
+    /// beginning-position redundant CELT frame (Figure 18 `R & |H`).
+    fn apply_boundary_resets(&mut self, next_mode: OperatingMode, defer_hybrid: bool) {
         // §4.5.2 state resets at the Opus-packet boundary, using the
         // recorded previous operating mode and the §4.5.1 redundancy
         // decision of the previous frame (rule 3: an end-position
@@ -807,7 +804,7 @@ impl OpusDecoder {
         if let Some(prev_mode) = self.prev_mode {
             let reset = crate::mode_transition_reset::decide_state_resets(
                 prev_mode,
-                routing.operating_mode,
+                next_mode,
                 self.last_redundancy,
             );
             if reset.silk {
@@ -843,7 +840,7 @@ impl OpusDecoder {
             }
             match reset.celt {
                 crate::mode_transition_reset::CeltResetPlacement::BeforeFrame => {
-                    if routing.operating_mode == OperatingMode::Hybrid {
+                    if defer_hybrid && next_mode == OperatingMode::Hybrid {
                         // Defer: a beginning-position redundant CELT
                         // frame inside the Hybrid frame decodes on the
                         // un-reset state first (§4.5.2 rule 4 /
@@ -867,6 +864,18 @@ impl OpusDecoder {
                 | crate::mode_transition_reset::CeltResetPlacement::None => {}
             }
         }
+    }
+
+    /// Shared decode body for both the regular ([`Self::decode_packet`])
+    /// and self-delimited ([`Self::decode_self_delimited_packet`]) entry
+    /// points: applies the §4.5.2 cross-packet state resets, then runs
+    /// the §4.5 multi-frame loop over the already-sliced frames.
+    fn decode_parsed_packet(&mut self, parsed: OpusPacket<'_>) -> Result<DecodedAudio, Error> {
+        let routing = OpusFrameRouting::from_toc(parsed.toc);
+        let channels = routing.channel_count();
+        let per_frame_samples = self.out_samples(routing.frame_size_tenths_ms);
+
+        self.apply_boundary_resets(routing.operating_mode, true);
 
         // §4.5 seam bookkeeping for the packet's first frame (all frames
         // of a packet share a mode, so only the first can transition).
@@ -2195,10 +2204,14 @@ impl OpusDecoder {
     /// frames are decoded and synthesized (the packet's own regular frames
     /// are decoded later by an ordinary [`Self::decode_packet`] call).
     ///
-    /// On success ([`FecDecodeStatus::Recovered`]) the SILK synthesis
-    /// history is advanced to the recovered frame's state, so a subsequent
-    /// [`Self::decode_packet`] on the same packet continues smoothly from
-    /// the reconstructed signal. When the packet carries no LBRR data
+    /// The lost frame directly follows the last decoded (or concealed)
+    /// one, so the recovery continues the carried SILK history (LTP /
+    /// LPC, §4.2.8 delay, §4.2.9 resampler), after the §4.5.2 resets a
+    /// frame of the carrier's mode would take. On success
+    /// ([`FecDecodeStatus::Recovered`]) the recovered frame becomes the
+    /// previous frame of the stream: a pending §4.4 concealment tail is
+    /// cross-lapped into it, and a subsequent [`Self::decode_packet`] on
+    /// the same packet continues smoothly from it. When the packet carries no LBRR data
     /// ([`FecDecodeStatus::NoLbrr`]), is CELT-only
     /// ([`FecDecodeStatus::NotSilk`]), or is malformed
     /// ([`FecDecodeStatus::DecodeError`]), silence of the lost frame's
@@ -2256,16 +2269,31 @@ impl OpusDecoder {
             });
         }
 
+        // The recovered frame takes its place in the decode timeline
+        // as a frame of the carrier's mode: the §4.5.2 resets of that
+        // transition apply before it (no redundant frame to defer to).
+        // Run on a copy first: a carrier without LBRR must leave the
+        // state untouched.
+        let probe_ok = {
+            let mut rd = crate::range_decoder::RangeDecoder::new(frame);
+            routing
+                .silk_frames_per_channel
+                .and_then(|n| {
+                    crate::silk_header::SilkHeaderBits::decode(&mut rd, n, channels == 2).ok()
+                })
+                .is_some_and(|h| {
+                    let n = routing.silk_frames_per_channel.unwrap_or(0);
+                    (0..n).any(|i| h.mid_has_lbrr(i) || (channels == 2 && h.side_has_lbrr(i)))
+                })
+        };
+        if probe_ok {
+            self.apply_boundary_resets(routing.operating_mode, false);
+        }
+
         let status = if channels == 2 {
             match self.decode_silk_fec_stereo(frame, &routing) {
                 Ok(Some((left, right, bandwidth))) => {
-                    resample_stereo_to_output_i16(
-                        &left,
-                        &right,
-                        bandwidth,
-                        self.output_rate_hz(),
-                        &mut pcm,
-                    );
+                    self.resample_silk_stereo_into(&left, &right, bandwidth, &mut pcm);
                     FecDecodeStatus::Recovered
                 }
                 Ok(None) => FecDecodeStatus::NoLbrr,
@@ -2274,12 +2302,7 @@ impl OpusDecoder {
         } else {
             match self.decode_silk_fec_mono(frame, &routing) {
                 Ok(Some((internal, bandwidth))) => {
-                    resample_internal_to_output_i16(
-                        &internal,
-                        bandwidth,
-                        self.output_rate_hz(),
-                        &mut pcm,
-                    );
+                    self.resample_silk_mono_into(&internal, bandwidth, &mut pcm);
                     FecDecodeStatus::Recovered
                 }
                 Ok(None) => FecDecodeStatus::NoLbrr,
@@ -2292,7 +2315,21 @@ impl OpusDecoder {
         // so a further loss immediately after the recovered frame
         // extrapolates from the recovered signal, not from before it.
         if status == FecDecodeStatus::Recovered {
+            // A pending concealment tail joins the recovered frame (the
+            // first real audio after the concealment run), as it would
+            // a decoded one.
+            self.plc.apply_tail(&mut pcm, channels as usize);
             self.plc.feed_decoded(&pcm, channels as usize);
+            self.celt_loss_count = 0;
+            // The recovered frame is now the previous frame: the
+            // carrier's own decode continues from it with no further
+            // transition handling (SILK state, §4.5 fill / flush).
+            self.prev_mode = Some(routing.operating_mode);
+            self.last_redundancy = crate::celt_redundancy::RedundancyDecision::NotPresent;
+            self.last_channels = Some(channels);
+            self.last_frame_tenths_ms = Some(routing.frame_size_tenths_ms);
+            self.soft_clip.reset();
+            self.final_range = 0;
         }
 
         Ok(FecRecovered {
@@ -2313,10 +2350,9 @@ impl OpusDecoder {
     ///
     /// Unlike [`Self::decode_silk_layer_mono`], which only consumed the
     /// LBRR bits to keep the range coder aligned, this path actually runs
-    /// the §4.2.7.9 synthesis on the LBRR parameters. Per §4.2.5 the LBRR
-    /// frames form their own independent sequence covering the prior
-    /// interval(s), so synthesis starts from a **fresh** state (the lost
-    /// frame's true history is, by definition, unavailable). On success
+    /// the §4.2.7.9 synthesis on the LBRR parameters, continuing the
+    /// carried synthesis history (fresh only when none of this bandwidth
+    /// is carried). On success
     /// the decoder's carried mono synthesis state is replaced with the
     /// recovered-frame history so the next real packet continues smoothly.
     fn decode_silk_fec_mono(
@@ -2388,11 +2424,14 @@ impl OpusDecoder {
         // same interval).
         self.silk_carry_mono = lbrr_chan.to_carry(bandwidth);
 
-        // §4.2.7.9 synthesis from a fresh state: the lost frame's true
-        // history is unavailable, so the recovered signal is reconstructed
-        // self-contained. The resulting history then becomes the carried
-        // mono synthesis state for the following real packet.
-        let mut state = SilkSynthState::new(bandwidth)?;
+        // §4.2.7.9 synthesis continuing the carried history: the lost
+        // frame directly follows the last decoded one, and its LBRR
+        // re-encode predicts (LTP / LPC) from that same past. A fresh
+        // state stands in when none of this bandwidth is carried.
+        let mut state = match self.silk_synth_mono.take() {
+            Some(s) if s.bandwidth() == bandwidth => s,
+            _ => SilkSynthState::new(bandwidth)?,
+        };
         let mut internal: Vec<i16> = Vec::new();
         for decoded in &lbrr_frames {
             let frame_out = synthesize_silk_frame_i16(bandwidth, frame_size, decoded, &mut state)?;
@@ -2401,12 +2440,12 @@ impl OpusDecoder {
         self.silk_synth_mono = Some(state);
 
         // §4.2.8 mono one-sample delay, so the recovered interval sits
-        // on the same delayed timeline as the surrounding stream. The
-        // lost frame's true trailing sample is unavailable — use zero
-        // (the reset value) and seed the carry for the next packet.
+        // on the same delayed timeline as the surrounding stream: it
+        // continues from the last decoded frame's final sample (zero
+        // after a reset) and seeds the carry for the next packet.
         if let Some(&last) = internal.last() {
             internal.rotate_right(1);
-            internal[0] = 0;
+            internal[0] = self.silk_mono_delay;
             self.silk_mono_delay = last;
             self.silk_mono_prev2 = internal[internal.len() - 1];
         }
@@ -2418,8 +2457,8 @@ impl OpusDecoder {
     ///
     /// Mirrors [`Self::decode_silk_fec_mono`] for stereo: the §4.2.5 LBRR
     /// frames are interleaved (mid then side per 20 ms interval), each
-    /// channel is synthesized from a fresh state, and the pair is unmixed
-    /// to left/right via §4.2.8 with a fresh unmix history. The §4.2.7.1
+    /// channel continues its carried synthesis history, and the pair is
+    /// unmixed to left/right via §4.2.8 on the carried unmix history. The §4.2.7.1
     /// stereo prediction weights ride on the mid LBRR frame; the §4.2.7.2
     /// mid-only flag governs whether a side LBRR frame is present for the
     /// interval (mirroring the regular stereo path).
@@ -2438,7 +2477,7 @@ impl OpusDecoder {
         use crate::silk_decode::{SilkFrameDecoded, StereoHeaderContext, decode_silk_frame};
         use crate::silk_excitation::SilkFrameSize;
         use crate::silk_header::SilkHeaderBits;
-        use crate::silk_stereo::{StereoUnmixStateI16, StereoWeightsQ13, stereo_ms_to_lr_i16};
+        use crate::silk_stereo::{StereoWeightsQ13, stereo_ms_to_lr_i16};
         use crate::silk_synthesis::{SilkSynthState, synthesize_silk_frame_i16};
 
         self.silk_adopt_channel_count(2);
@@ -2537,10 +2576,20 @@ impl OpusDecoder {
             return Ok(None);
         }
 
-        // §4.2.7.9 synthesis + §4.2.8 unmix from fresh state.
-        let mut mid_synth = SilkSynthState::new(bandwidth)?;
-        let mut side_synth = SilkSynthState::new(bandwidth)?;
-        let mut unmix = StereoUnmixStateI16::new();
+        // §4.2.7.9 synthesis + §4.2.8 unmix continuing the carried
+        // histories (as in the mono path); fresh when none of this
+        // bandwidth is carried.
+        let (mut mid_synth, mut side_synth) = match self.silk_synth_stereo.take() {
+            Some((m, sd)) if m.bandwidth() == bandwidth => (m, sd),
+            _ => (
+                SilkSynthState::new(bandwidth)?,
+                SilkSynthState::new(bandwidth)?,
+            ),
+        };
+        let mut unmix = self
+            .silk_stereo_unmix
+            .take()
+            .unwrap_or_default();
         let fs_khz = match bandwidth {
             crate::toc::Bandwidth::Nb => 8usize,
             crate::toc::Bandwidth::Mb => 12,
@@ -3374,59 +3423,6 @@ fn resample_linear_i16(internal: &[i16], out: &mut [i16]) {
         let s1 = f64::from(internal[(i0 + 1).min(in_len - 1)]);
         let v = s0 + (s1 - s0) * frac;
         *o = v.round_ties_even().clamp(-32768.0, 32767.0) as i16;
-    }
-}
-
-/// Resample one frame's internal-rate SILK samples to 48 kHz through a
-/// **fresh** §4.2.9 upsampler (no carried history) — the FEC recovery
-/// path, which reconstructs a lost frame from a fresh SILK state per
-/// §4.2.5 (mirroring the fresh `SilkSynthState` it synthesizes with).
-fn resample_internal_to_output_i16(
-    internal: &[i16],
-    bandwidth: crate::toc::Bandwidth,
-    output_rate_hz: u32,
-    out: &mut [i16],
-) {
-    let path = crate::silk_resampler::SilkChannelPath::Mono;
-    match crate::silk_resampler::SilkUpsampler::new_to_rate(bandwidth, path, output_rate_hz) {
-        Some(mut up) => resample_through_upsampler_i16(&mut up, internal, out),
-        None => resample_linear_i16(internal, out),
-    }
-}
-
-/// Stereo variant of [`resample_internal_to_output_i16`]: fresh §4.2.9
-/// upsamplers per channel, output **interleaved** (`[L0, R0, L1, R1,
-/// …]`) into `out` (length `2 × per_channel`).
-fn resample_stereo_to_output_i16(
-    left: &[i16],
-    right: &[i16],
-    bandwidth: crate::toc::Bandwidth,
-    output_rate_hz: u32,
-    out: &mut [i16],
-) {
-    let per_channel = out.len() / 2;
-    if per_channel == 0 {
-        return;
-    }
-    let path = crate::silk_resampler::SilkChannelPath::Stereo;
-    // Resample each channel into a scratch buffer, then interleave.
-    let mut l = vec![0i16; per_channel];
-    let mut r = vec![0i16; per_channel];
-    match crate::silk_resampler::SilkUpsampler::new_to_rate(bandwidth, path, output_rate_hz).zip(
-        crate::silk_resampler::SilkUpsampler::new_to_rate(bandwidth, path, output_rate_hz),
-    ) {
-        Some((mut ul, mut ur)) => {
-            resample_through_upsampler_i16(&mut ul, left, &mut l);
-            resample_through_upsampler_i16(&mut ur, right, &mut r);
-        }
-        None => {
-            resample_linear_i16(left, &mut l);
-            resample_linear_i16(right, &mut r);
-        }
-    }
-    for i in 0..per_channel {
-        out[2 * i] = l[i];
-        out[2 * i + 1] = r[i];
     }
 }
 
