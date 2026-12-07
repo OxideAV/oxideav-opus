@@ -465,8 +465,9 @@ pub use multistream::{
 };
 pub use opus_encoder::{Application, OpusEncoder};
 pub use opus_head::{
-    ChannelMappingTable, OPUS_HEAD_MAGIC, OPUS_HEAD_MAX_VERSION, OPUS_HEAD_MIN_LEN, OpusHead,
-    OpusHeadError, PreSkip, apply_output_gain,
+    ChannelMappingTable, OPUS_HEAD_MAGIC, OPUS_HEAD_MAX_VERSION, OPUS_HEAD_MIN_LEN,
+    OPUS_TAGS_MAGIC, OpusHead, OpusHeadError, OpusTags, OpusTagsError, PreSkip, SpeakerPosition,
+    apply_output_gain,
 };
 pub use packet_compose::{
     compose_packet, compose_packet_code3, compose_plc_gap_packets, compose_self_delimited,
