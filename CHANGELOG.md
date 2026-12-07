@@ -4,6 +4,15 @@ All notable changes to `oxideav-opus` are recorded here.
 
 ## [Unreleased]
 
+## [0.0.17](https://github.com/OxideAV/oxideav-opus/compare/v0.0.16...v0.0.17) - 2026-12-07
+
+### Other
+
+- registry feature: make oxideav-core optional
+- concise README and crate docs with a Stability section
+- cargo-semver-checks against the last crates.io release
+- make the public surface safe to grow
+
 ### Changed (breaking)
 
 - `Error` and `OpusHeadError` are no longer `Copy` (both stay `Clone`), so a
