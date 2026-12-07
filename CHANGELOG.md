@@ -52,6 +52,18 @@ All notable changes to `oxideav-opus` are recorded here.
   configuration. A frame that cannot fit first drops to coarser SILK
   coding, then sheds in-band FEC, then transition redundancy, and as a
   last resort is sent as a padded zero-length frame (concealed).
+- Tiny hard-CBR budgets (e.g. forced SILK 10 ms at 6 kb/s) now carry
+  real frames: when the normal attempts overshoot, SILK falls back to
+  progressively cheaper side information (cost-aware NLSF indices, one
+  gain per frame, cheaper stereo weights), and a 7-byte stereo SILK
+  packet narrows to NB. Concealed frames in the forced-budget census
+  fell from 31% to 0.7%.
+- SILK input decimators are phase-equalised against the decoder's
+  resampler, so SILK-only streams land within 0.5 samples of the
+  declared 120-sample delay (was up to 1.5).
+- Hybrid with nothing above 8 kHz gives the SILK layer the larger share
+  of the packet (12 → 3 or 6 bytes of CELT tail); Hybrid FB 10 ms
+  stereo at 24 kb/s gains 3 dB.
 - `set_bitrate` / `set_frame_tenths_ms` accept every bitrate × duration
   combination (they failed at e.g. 6 kb/s × 2.5 ms and left the rate
   controller stale).
@@ -82,6 +94,13 @@ All notable changes to `oxideav-opus` are recorded here.
 - RFC 8251 §4: the padding-length chain is bounded as it is read (no
   overflow on 32-bit targets); the composers return `MalformedPacket`
   for unallocatable padding instead of aborting.
+- The Hybrid encoder no longer drops a planned redundant frame after
+  coding it when fewer than 37 bits remain; the frame is re-coded
+  without redundancy.
+- `RangeDecoder::shrink_buffer` (§4.5.1.3) no longer fails when the
+  range coder has already read ahead past the reduced end, matching the
+  Appendix A listing; Hybrid frames with a short CELT part before their
+  redundant frame decoded as errors.
 - RFC 8251 §6: SILK LPC step-down saturates before the 32-bit range
   test.
 - Encoder: SILK 40/60 ms frames (with redundancy) stay within 1275

@@ -134,12 +134,18 @@ impl<'a> RangeDecoder<'a> {
     /// using this new, reduced size" — the trailing bytes belong to
     /// the byte-aligned redundant frame, which uses its own coder.
     ///
-    /// Latches the sticky error when the shrink is impossible: the
-    /// range coder has already read past `new_len`, raw bits were
-    /// already consumed from the discarded tail, or `new_len` exceeds
-    /// the current buffer (all only reachable on a corrupt frame).
+    /// The range coder may already have read ahead past `new_len` (its
+    /// normalisation pulls up to a couple of bytes beyond `tell`): as in
+    /// the Appendix A listing, which only lowers `storage`, those bytes
+    /// stay consumed and every later forward read past the new end
+    /// yields zero. Whether the frame still holds the bits already used
+    /// (`8 * new_len >= tell`) is the caller's §4.5.1.3 check.
+    ///
+    /// Latches the sticky error when the shrink is impossible: raw bits
+    /// were already consumed from the discarded tail, or `new_len`
+    /// exceeds the current buffer (only reachable on a corrupt frame).
     pub fn shrink_buffer(&mut self, new_len: usize) {
-        if new_len > self.buf.len() || self.fwd > new_len || self.back != 0 {
+        if new_len > self.buf.len() || self.back != 0 {
             self.error = true;
             return;
         }
@@ -507,6 +513,40 @@ impl<'a> RangeDecoder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Shrinking below the bytes the coder has already read ahead is
+    /// not an error (Appendix A lowers `storage` only); later forward
+    /// reads past the new end see zeros, and raw bits come from the new
+    /// end.
+    #[test]
+    fn shrink_below_read_ahead_matches_the_listing() {
+        let buf = [0x5au8, 0xc3, 0x17, 0x88, 0x42, 0xf1, 0x09, 0x6e];
+        let mut rd = RangeDecoder::new(&buf);
+        let _ = rd.dec_bit_logp(1);
+        assert!(rd.fwd > 1);
+        rd.shrink_buffer(1);
+        assert!(!rd.has_error());
+        // Same symbols as a decoder whose input was zero past byte 1.
+        let mut zeros = [0u8; 8];
+        zeros[..rd.fwd].copy_from_slice(&buf[..rd.fwd]);
+        let mut want = RangeDecoder::new(&zeros);
+        let _ = want.dec_bit_logp(1);
+        for _ in 0..16 {
+            assert_eq!(rd.dec_bit_logp(2), want.dec_bit_logp(2));
+        }
+        // Raw bits read from the reduced end: byte 0 here.
+        let mut rd = RangeDecoder::new(&buf);
+        rd.shrink_buffer(1);
+        assert_eq!(rd.dec_bits(8), u32::from(buf[0]));
+        // Growing, or shrinking after raw bits were read, still fails.
+        let mut rd = RangeDecoder::new(&buf);
+        rd.shrink_buffer(9);
+        assert!(rd.has_error());
+        let mut rd = RangeDecoder::new(&buf);
+        let _ = rd.dec_bits(3);
+        rd.shrink_buffer(4);
+        assert!(rd.has_error());
+    }
 
     /// §4.1.1 initialization over an empty buffer must still satisfy
     /// the §4.1.2.1 invariant and report `ec_tell() == 1`
