@@ -44,7 +44,7 @@
 //!      * remaining_bands
 //!      * (1 << LM)
 //!      * 8
-//!      / 64
+//!      >> 6            (floor division by 64)
 //! trim_offsets[b] = base - (if n_per_channel == 1 { 8 * channels } else { 0 })
 //! ```
 //!
@@ -63,17 +63,13 @@
 //!   band layout, the channel count, and the frame size. The
 //!   range-coder reads for `alloc_trim` itself live in
 //!   [`crate::celt_alloc_trim::decode_alloc_trim`].
-//! * The "number of remaining bands" choice. The §4.3.3 RFC narrative
-//!   phrases the factor as "the number of remaining bands" per coded
-//!   band; the natural reading is a band-position-dependent quantity
-//!   (= bands remaining to be processed at the current band's
-//!   position in the §4.3.3 Table 57 search). Because the §4.3.3
-//!   search is not yet wired up, this module accepts
-//!   `remaining_bands` as an explicit caller-supplied parameter and
-//!   defers the choice to the consumer site (the round that lands
-//!   the Table 57 static-allocation search). Both readings of the
-//!   spec phrasing fit through the same `band_trim_offset()`
-//!   signature.
+//! * The "number of remaining bands" choice. The Appendix A listing
+//!   (`compute_allocation()`) pins it: for band `j` of a frame coding
+//!   `start..end` it is `end - j - 1`, the bands above `j`. The
+//!   decoder's allocation ([`crate::celt_rate_alloc`]) computes the
+//!   whole `trim_offsets[]` vector inline with that factor; this
+//!   module is a standalone per-band helper and takes
+//!   `remaining_bands` from its caller.
 //! * The §4.3.3 Table 57 static-allocation search itself. That search
 //!   consumes the working `total` budget (from round 34
 //!   [`crate::celt_reservations::ReservationOutcome::total_remaining_eighth_bits`]),
@@ -148,9 +144,11 @@ pub const TRIM_OFFSETS_BIAS: i32 = 5;
 pub const TRIM_OFFSETS_NUMERATOR_SCALE: i32 = 8;
 
 /// §4.3.3 divisor applied to the trim-offsets numerator (RFC 6716
-/// §4.3.3 p. 115: "divide this value by 64"). The integer division
-/// is exact in the spec's wording — it is a truncating divide on the
-/// signed numerator, with the sign carried by `(alloc_trim - 5 - LM)`.
+/// §4.3.3 p. 115: "divide this value by 64"). The prose does not say
+/// how a negative numerator rounds; the Appendix A listing
+/// (`compute_allocation()`) divides with an arithmetic `>> 6`, i.e.
+/// rounds toward negative infinity, and so does this module (and the
+/// decoder's own allocation, [`crate::celt_rate_alloc`]).
 pub const TRIM_OFFSETS_DIVISOR: i32 = 64;
 
 /// §4.3.3 trigger value for the width-1 correction (RFC 6716 §4.3.3
@@ -258,7 +256,7 @@ pub fn band_n_shortest(band: usize) -> Option<u16> {
 ///
 /// ```text
 /// base = (alloc_trim - 5 - LM) * channels * n_shortest *
-///        remaining_bands * (1 << LM) * 8 / 64
+///        remaining_bands * (1 << LM) * 8 >> 6   (floor)
 /// trim_offsets[b] = base - (if n_per_channel == 1
 ///                          { 8 * channels } else { 0 })
 /// ```
@@ -306,7 +304,8 @@ pub fn band_trim_offset(
         * (remaining_bands as i32)
         * two_pow_lm
         * TRIM_OFFSETS_NUMERATOR_SCALE;
-    let base = numerator / TRIM_OFFSETS_DIVISOR;
+    // Floor division, as the listing's arithmetic `>> 6`.
+    let base = numerator.div_euclid(TRIM_OFFSETS_DIVISOR);
 
     // §4.3.3 width-1 correction.
     let offset = if n_per_channel == TRIM_OFFSETS_WIDTH_ONE_BINS_PER_CHANNEL {
@@ -497,7 +496,7 @@ mod tests {
         // channels = 1, n_shortest = 1, remaining_bands = 1,
         // 1 << 0 = 1, scale = 8, divisor = 64.
         // numerator = 5 * 1 * 1 * 1 * 1 * 8 = 40.
-        // base = 40 / 64 = 0 (truncating).
+        // base = 40 / 64 = 0 (rounded down).
         // n_per_channel = 2 ⇒ no subtraction.
         let v = band_trim_offset(10, CeltFrameSize::Ms2_5, false, 1, 2, 1).unwrap();
         assert_eq!(v, 0);
@@ -509,7 +508,7 @@ mod tests {
         // column 0), remaining_bands = 21 (full coded layer):
         // trim_term = 5. channels = 2.
         // numerator = 5 * 2 * 22 * 21 * 1 * 8 = 36_960.
-        // base = 36_960 / 64 = 577 (truncating: 36_960 = 577*64 +
+        // base = 36_960 / 64 = 577 (rounded down: 36_960 = 577*64 +
         // 32).
         // n_per_channel = 22 ⇒ no subtraction.
         let v = band_trim_offset(10, CeltFrameSize::Ms2_5, true, 22, 22, 21).unwrap();
@@ -582,7 +581,7 @@ mod tests {
     #[test]
     fn n_shortest_factor_scales_linearly() {
         // numerator is linear in n_shortest; result scales linearly
-        // when the integer-division truncation lines up.
+        // when the integer division lines up.
         let v_n16 = band_trim_offset(10, CeltFrameSize::Ms20, false, 16, 32, 1).unwrap();
         let v_n8 = band_trim_offset(10, CeltFrameSize::Ms20, false, 8, 32, 1).unwrap();
         // v_n16 numerator = 2 * 1 * 16 * 1 * 8 * 8 = 2_048; base = 32.
@@ -681,12 +680,13 @@ mod tests {
         assert_eq!(triggered, 128 - 16);
     }
 
-    // ---- Truncating-division behaviour (toward-zero) ----
+    // ---- Division rounding (floor, as the listing's `>> 6`) ----
 
     #[test]
-    fn negative_division_truncates_toward_zero() {
-        // Rust's i32 `/` is toward-zero (= C's truncating div),
-        // which matches the §4.3.3 integer-division convention.
+    fn negative_numerator_rounds_down_like_the_listing() {
+        // The Appendix A listing divides by 64 with an arithmetic
+        // `>> 6`: a negative numerator rounds toward negative
+        // infinity, not toward zero.
         //
         // alloc_trim = 0, LM = 3 ⇒ trim_term = -8.
         // channels = 1, n_shortest = 1, remaining = 1,
@@ -696,21 +696,20 @@ mod tests {
         let v_exact = band_trim_offset(0, CeltFrameSize::Ms20, false, 1, 2, 1).unwrap();
         assert_eq!(v_exact, -8);
 
-        // Truncating-toward-zero behaviour: alloc_trim = 4, LM = 0
-        // ⇒ trim_term = -1. n_shortest = 1, remaining = 1,
-        // (1 << 0) = 1, scale = 8.
+        // alloc_trim = 4, LM = 0 ⇒ trim_term = -1. n_shortest = 1,
+        // remaining = 1, (1 << 0) = 1, scale = 8.
         // numerator = -1 * 1 * 1 * 1 * 1 * 8 = -8.
-        // base = -8 / 64 = 0 (toward zero, since |-8| < 64).
+        // base = -8 >> 6 = -1 (a truncating divide would give 0).
         let v_small = band_trim_offset(4, CeltFrameSize::Ms2_5, false, 1, 2, 1).unwrap();
-        assert_eq!(v_small, 0);
+        assert_eq!(v_small, -1);
 
         // A case with |numerator| > 64 but not a multiple of 64:
         // alloc_trim = 3, LM = 0 ⇒ trim_term = -2. n_shortest = 5,
         // remaining = 1, (1 << 0) = 1, scale = 8.
         // numerator = -2 * 1 * 5 * 1 * 1 * 8 = -80.
-        // base = -80 / 64 = -1 (toward zero; -2 would be away).
-        let v_truncating = band_trim_offset(3, CeltFrameSize::Ms2_5, false, 5, 2, 1).unwrap();
-        assert_eq!(v_truncating, -1);
+        // base = -80 >> 6 = -2 (a truncating divide would give -1).
+        let v_floor = band_trim_offset(3, CeltFrameSize::Ms2_5, false, 5, 2, 1).unwrap();
+        assert_eq!(v_floor, -2);
     }
 
     // ---- Error paths ----
