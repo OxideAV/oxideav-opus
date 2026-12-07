@@ -13,8 +13,10 @@
 //!   the TOC is a Table 2 row whose mode / bandwidth combination is one
 //!   the mode can code (SILK-only NB/MB/WB, Hybrid SWB/FB at 10/20 ms,
 //!   CELT-only never MB; 2.5 / 5 ms only in CELT-only); the TOC's
-//!   channel flag matches the stream; the packet's total duration is
-//!   the requested one (and at most 120 ms, R5);
+//!   channel flag matches the encoder's coded channels (§2.1.2: mono
+//!   packets for stereo input below 11 kb/s, stereo ones from 12
+//!   kb/s); the packet's total duration is the requested one (and at
+//!   most 120 ms, R5);
 //! * the forced mode / bandwidth knobs are honoured where §2.1 allows;
 //! * hard CBR packets are exactly the requested size (§2.1.8), except
 //!   §2.1.9 DTX packets;
@@ -291,8 +293,26 @@ impl Stream {
         ensure_eq!(dur, usize::from(cfg.tenths), "{ctx}: packet duration");
         ensure!(dur <= 1200, "{ctx}: R5");
         check_toc_row(toc.mode, toc.bandwidth, toc.frame_size_tenths_ms, ctx)?;
+        // §2.1.2: stereo input travels as mono packets below 11 kb/s
+        // and as stereo ones from 12 kb/s (either in between, by
+        // hysteresis); mono input is always mono.
         let stereo = toc.channels == ChannelMapping::Stereo;
-        ensure_eq!(stereo, cfg.channels == 2, "{ctx}: TOC channel flag");
+        ensure_eq!(
+            1 + usize::from(stereo),
+            self.enc.coded_channels(),
+            "{ctx}: coded channels"
+        );
+        ensure!(
+            !stereo || cfg.channels == 2,
+            "{ctx}: stereo TOC, mono input"
+        );
+        if settled && cfg.channels == 2 {
+            if cfg.bitrate >= 12_000 {
+                ensure!(stereo, "{ctx}: mono packets at {} b/s", cfg.bitrate);
+            } else if cfg.bitrate < 11_000 {
+                ensure!(!stereo, "{ctx}: stereo packets at {} b/s", cfg.bitrate);
+            }
+        }
         let dtx = parsed.frames().iter().all(|f| f.is_empty());
         if std::env::var("SWEEP_TRACE").is_ok_and(|w| ctx.starts_with(&w)) {
             let lens: Vec<usize> = parsed.frames().iter().map(|f| f.len()).collect();

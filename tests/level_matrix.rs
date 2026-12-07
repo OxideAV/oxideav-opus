@@ -128,7 +128,8 @@ struct Cell {
 
 /// Encode `x` (duplicated to `channels`, the second channel 3 dB
 /// down so the stereo path has a real side signal) and measure the
-/// decode of channel 0 against the source.
+/// decode (its downmix, rescaled to channel 0, for stereo) against the
+/// source.
 fn run(
     x: &[f64],
     mode: Mode,
@@ -156,13 +157,18 @@ fn run(
         };
         let p = enc.encode_frame(&inter).unwrap();
         bytes += p.len();
-        let d = dec.decode_packet(&p).unwrap();
-        assert_eq!(d.pcm.len(), fl * d.channels as usize);
-        out.extend(
-            d.pcm
-                .chunks_exact(d.channels as usize)
-                .map(|c| f64::from(c[0]) / 32_768.0),
-        );
+        // Below 11 kb/s stereo input travels as mono packets (the
+        // `(L+R)/2` downmix, RFC 6716 §2.1.2): measure the decode's
+        // downmix against the source's, scaled back to channel 0.
+        let d = dec.decode_packet(&p).unwrap().into_channels(channels as u8);
+        assert_eq!(d.pcm.len(), fl * channels);
+        out.extend(d.pcm.chunks_exact(channels).map(|c| {
+            if channels == 1 {
+                f64::from(c[0]) / 32_768.0
+            } else {
+                (f64::from(c[0]) + f64::from(c[1])) / 1.708 / 32_768.0
+            }
+        }));
     }
     let n = out.len().min(x.len());
     // Skip the first 120 ms (encoder start-up, codec delay).

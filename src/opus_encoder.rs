@@ -42,6 +42,14 @@
 //! and go through exactly the same §4.5 transition machinery as
 //! knob-driven ones, so every switch stays conformant.
 //!
+//! §2.1.2: stereo input below 11 kb/s is coded as **mono packets**
+//! (the `(L+R)/2` downmix; stereo again from 12 kb/s — see
+//! [`OpusEncoder::set_force_channels`]). The switch is an ordinary
+//! configuration change: the carried CELT state converts the way the
+//! decoder's does (no §4.5.2 reset applies), the SILK mid channel
+//! continues as the mono one and back, and the stereo width fades
+//! across the seam (§4.5: the encoder "SHOULD" vary it smoothly).
+//!
 //! §2.1.4 / §3.2: 40 and 60 ms packets are native single frames on
 //! the SILK-only arm and **code-3 multi-frame packets** of 20 ms frames
 //! on the CELT-only and Hybrid arms (two or three frames sharing one
@@ -63,6 +71,7 @@
 
 use crate::Error;
 use crate::celt_frame_encode::CeltEncoderState;
+use crate::celt_mdct_window::CELT_OVERLAP_48K;
 use crate::celt_packet_encode::{
     CeltEncoder, REDUNDANT_FRAME_MAX_BYTES, REDUNDANT_FRAME_MIN_BYTES, REDUNDANT_FRAME_SAMPLES,
     encode_redundant_celt_frame,
@@ -76,7 +85,8 @@ use crate::mode_transition_reset::{CeltResetPlacement, decide_state_resets};
 use crate::packet_compose::{compose_packet, compose_packet_code3, pad_packet_to};
 use crate::pcm_sample::PcmSample;
 use crate::signal_analysis::{SignalAnalyser, SignalClass, SignalVerdict};
-use crate::silk_encoder::{DtxState, SilkEncoderMono, SilkEncoderStereo};
+use crate::silk_encoder::{ChannelAnalyzer, DtxState, SilkEncoderMono, SilkEncoderStereo};
+use crate::silk_stereo::StereoDownmixState;
 use crate::toc::{Bandwidth, FrameCountCode, Mode, OpusTocByte};
 use crate::vbr::{TransientPredetect, VbrRateControl};
 
@@ -87,6 +97,16 @@ const ONSET_BOOST_FRACTION: f64 = 0.5;
 
 /// §3.2.1 maximum Opus frame payload.
 const MAX_FRAME_BYTES: usize = 1275;
+
+/// Stereo input is coded as mono packets (RFC 6716 §2.1.2) below this
+/// stream bitrate, once it is coding stereo ones...
+const MONO_BELOW_BPS: u32 = 11_000;
+
+/// ...and goes back to stereo packets from this rate on once it is
+/// coding mono ones (the 1 kb/s band between the two keeps whatever is
+/// being coded, so a rate hovering at the threshold does not make the
+/// stream flap between channel counts).
+const STEREO_FROM_BPS: u32 = 12_000;
 
 /// Smallest electable code-0 packet (TOC + 2-byte CELT minimum).
 const MIN_PACKET_BYTES: usize = 3;
@@ -157,11 +177,12 @@ pub enum Application {
 
 /// The knob settings [`OpusEncoder::decide`] reads besides the
 /// analyser's verdict: bitrate, forced mode, forced bandwidth,
-/// bandwidth ceiling, FEC, DTX, packet duration.
+/// forced channel count, bandwidth ceiling, FEC, DTX, packet duration.
 type KnobInputs = (
     u32,
     Option<Mode>,
     Option<Bandwidth>,
+    Option<usize>,
     Bandwidth,
     bool,
     bool,
@@ -173,6 +194,8 @@ type KnobInputs = (
 struct StreamConfig {
     mode: Mode,
     bandwidth: Bandwidth,
+    /// The packets carry two channels (§3.1 stereo flag).
+    stereo: bool,
 }
 
 impl StreamConfig {
@@ -182,6 +205,11 @@ impl StreamConfig {
             Mode::Hybrid => OperatingMode::Hybrid,
             Mode::CeltOnly => OperatingMode::CeltOnly,
         }
+    }
+
+    /// Coded channels.
+    fn channels(self) -> usize {
+        1 + usize::from(self.stereo)
     }
 
     /// The SILK layer's internal bandwidth, when the mode has one.
@@ -240,6 +268,19 @@ enum Arm {
 /// See the module docs for the §4.5 transition machinery. Every knob
 /// below only affects the encoder (§2.1: "any impact they have on
 /// the bitstream is signaled in-band").
+///
+/// **Stereo input at very low rates is sent as mono packets** (RFC
+/// 6716 §2.1.2): below 11 kb/s a stereo encoder codes the `(L+R)/2`
+/// downmix with the TOC stereo flag clear, and from 12 kb/s it codes
+/// stereo again (in between, the channel count in use stays). At such
+/// rates a stereo frame spends nearly all of its bits on the two
+/// channels' band energies, and one well-coded channel measures
+/// better than two starved ones (see [`Self::set_force_channels`],
+/// which also overrides the choice). Decoders that output each
+/// packet's own channel count — [`crate::OpusDecoder::decode_packet`]
+/// does — then return mono audio for those packets;
+/// [`crate::DecodedAudio::into_channels`] restores a fixed layout, and
+/// the registry decoder already outputs the stream's channel count.
 #[derive(Debug, Clone)]
 pub struct OpusEncoder {
     channels: usize,
@@ -248,6 +289,8 @@ pub struct OpusEncoder {
     bitrate_bps: u32,
     forced_mode: Option<Mode>,
     forced_bandwidth: Option<Bandwidth>,
+    /// Forced coded channel count (`None` = by bitrate).
+    forced_channels: Option<usize>,
     /// Ceiling on the automatically decided audio bandwidth: the
     /// signal's own band limit when the 48 kHz input was upsampled
     /// from a lower rate (§2.1.3 — there is nothing to code above the
@@ -315,6 +358,11 @@ pub struct OpusEncoder {
     /// [`Self::set_frame_tenths_ms`] since then re-frames the arm
     /// before the next packet.
     arm_packet_tenths: u16,
+    /// The first stereo packet after mono ones is due: it fades the
+    /// stereo width in (§4.5).
+    width_fade_in: bool,
+    /// Channel count of the most recent packet.
+    last_coded_channels: Option<usize>,
 }
 
 impl OpusEncoder {
@@ -333,6 +381,7 @@ impl OpusEncoder {
             bitrate_bps,
             forced_mode: None,
             forced_bandwidth: None,
+            forced_channels: None,
             max_bandwidth: Bandwidth::Fb,
             vbr: true,
             constrained_vbr: false,
@@ -362,6 +411,8 @@ impl OpusEncoder {
             final_range: 0,
             forced_suppression: false,
             arm_packet_tenths: frame_tenths_ms,
+            width_fade_in: false,
+            last_coded_channels: None,
         })
     }
 
@@ -415,15 +466,66 @@ impl OpusEncoder {
         usize::from(self.frame_tenths_ms) * 48 / 10
     }
 
-    /// Channel count.
+    /// Input channel count (the PCM layout [`Self::encode_frame`]
+    /// takes). The packets may carry fewer: see
+    /// [`Self::coded_channels`].
     #[must_use]
     pub fn channels(&self) -> usize {
         self.channels
     }
 
+    /// Channel count of the packets being coded (the §3.1 TOC stereo
+    /// flag): that of the most recent packet, or the one the first
+    /// packet will have before any was coded. Equal to
+    /// [`Self::channels`] except when stereo input is sent as mono
+    /// packets (see [`Self::set_force_channels`]).
+    #[must_use]
+    pub fn coded_channels(&self) -> usize {
+        self.last_coded_channels
+            .unwrap_or_else(|| self.decide(None).channels())
+    }
+
+    /// Force the packets' channel count (`None`, the default =
+    /// automatic). RFC 6716 §2.1.2 lets a stereo stream carry mono
+    /// packets, "because the bitrate is too low to encode stereo with
+    /// sufficient quality"; automatically, stereo input is coded as
+    /// mono packets (the `(L+R)/2` downmix) below 11 kb/s, and goes
+    /// back to stereo packets from 12 kb/s (in between, the channel
+    /// count in use stays, so a rate hovering at the threshold does
+    /// not flap). `Some(2)` keeps stereo packets at every rate;
+    /// `Some(1)` always sends mono ones.
+    ///
+    /// A change takes effect one packet later, like every other
+    /// configuration change, and the stereo width fades across the
+    /// seam (§4.5). Every decoder handles the switch (§2.1.2: "When
+    /// decoding a mono frame in a stereo decoder, the left and right
+    /// channels are identical"); a decoder that outputs each packet's
+    /// own channel count, like [`crate::OpusDecoder::decode_packet`],
+    /// returns mono audio for mono packets — use
+    /// [`crate::DecodedAudio::into_channels`] for a fixed layout.
+    ///
+    /// Fails for a count other than 1 or 2, or 2 on mono input.
+    pub fn set_force_channels(&mut self, channels: Option<usize>) -> Result<(), Error> {
+        if let Some(c) = channels
+            && !(1..=self.channels).contains(&c)
+        {
+            return Err(Error::MalformedPacket);
+        }
+        self.forced_channels = channels;
+        Ok(())
+    }
+
+    /// The forced channel count set by [`Self::set_force_channels`].
+    #[must_use]
+    pub fn force_channels(&self) -> Option<usize> {
+        self.forced_channels
+    }
+
     /// §2.1.1 target bitrate (clamped to 6 000..=510 000 b/s; takes
     /// effect from the next packet — with the §4.5 one-packet
     /// transition latency when it moves the mode/bandwidth decision).
+    /// On stereo input it also decides whether the packets carry
+    /// stereo (see [`Self::set_force_channels`]).
     pub fn set_bitrate(&mut self, bitrate_bps: u32) -> Result<(), Error> {
         self.bitrate_bps = bitrate_bps.clamp(6_000, 510_000);
         self.rc = Self::rate_control(self.bitrate_bps, self.frame_tenths_ms, self.constrained_vbr);
@@ -588,9 +690,10 @@ impl OpusEncoder {
     /// verdict. Pure in its inputs: the decision only moves when a
     /// knob or the verdict does.
     fn decide(&self, verdict: Option<SignalVerdict>) -> StreamConfig {
+        let stereo = self.decide_stereo();
         // Stereo spends bits on the second channel; compare on an
         // effective per-stream rate so stereo switches up later.
-        let eff = if self.channels == 2 {
+        let eff = if stereo {
             self.bitrate_bps.saturating_mul(2) / 3
         } else {
             self.bitrate_bps
@@ -648,25 +751,28 @@ impl OpusEncoder {
             };
         }
         let bandwidth = match mode {
-            Mode::SilkOnly => self.silk_fit_bandwidth(match self.forced_bandwidth {
-                Some(Bandwidth::Nb) => Bandwidth::Nb,
-                Some(Bandwidth::Mb) => Bandwidth::Mb,
-                Some(_) => Bandwidth::Wb,
-                None => {
-                    let ladder = if eff < 12_000 {
-                        Bandwidth::Nb
-                    } else if eff < 16_000 {
-                        Bandwidth::Mb
-                    } else {
-                        Bandwidth::Wb
-                    };
-                    match cap {
-                        Bandwidth::Nb => Bandwidth::Nb,
-                        Bandwidth::Mb if ladder != Bandwidth::Nb => Bandwidth::Mb,
-                        _ => ladder,
+            Mode::SilkOnly => self.silk_fit_bandwidth(
+                stereo,
+                match self.forced_bandwidth {
+                    Some(Bandwidth::Nb) => Bandwidth::Nb,
+                    Some(Bandwidth::Mb) => Bandwidth::Mb,
+                    Some(_) => Bandwidth::Wb,
+                    None => {
+                        let ladder = if eff < 12_000 {
+                            Bandwidth::Nb
+                        } else if eff < 16_000 {
+                            Bandwidth::Mb
+                        } else {
+                            Bandwidth::Wb
+                        };
+                        match cap {
+                            Bandwidth::Nb => Bandwidth::Nb,
+                            Bandwidth::Mb if ladder != Bandwidth::Nb => Bandwidth::Mb,
+                            _ => ladder,
+                        }
                     }
-                }
-            }),
+                },
+            ),
             Mode::Hybrid => match self.forced_bandwidth {
                 Some(Bandwidth::Fb) => Bandwidth::Fb,
                 Some(_) => Bandwidth::Swb,
@@ -693,7 +799,13 @@ impl OpusEncoder {
                     // noise 16 kb/s: 16.1 / 5.7 / 1.6), because the
                     // bands above the cut cost little more than their
                     // energy. Narrowband never pays (8 kb/s speech:
-                    // 9.3 dB at NB, 5.2 at WB, same segmental SNR).
+                    // 9.3 dB at NB, 5.2 at WB, same segmental SNR) —
+                    // nor on the mono packets of stereo input at 6–8
+                    // kb/s: against WB, NB gains 0–1 dB of segmental
+                    // SNR and 0.7–1.3 dB of noise-to-mask ratio, and
+                    // loses 3.7–11 dB of LSD (speech 6.3 → 10.0, music
+                    // 6.8 → 11.6, noise 16.9 → 28.0, sweep 15.6 →
+                    // 23.9 dB at 6 kb/s).
                     let ladder = if self.bitrate_bps < 10_000 {
                         Bandwidth::Wb
                     } else if self.bitrate_bps < 16_000 {
@@ -715,7 +827,54 @@ impl OpusEncoder {
                 }
             },
         };
-        StreamConfig { mode, bandwidth }
+        StreamConfig {
+            mode,
+            bandwidth,
+            stereo,
+        }
+    }
+
+    /// Whether the packets carry stereo (§2.1.2: "it is desirable to
+    /// encode a stereo input stream in mono ... because the bitrate is
+    /// too low to encode stereo with sufficient quality").
+    ///
+    /// Stereo input goes to mono packets below [`MONO_BELOW_BPS`] and
+    /// back to stereo ones from [`STEREO_FROM_BPS`] (in between, the
+    /// current channel count stays). Measured on 6 s stereo speech,
+    /// music, noise and a −12 dBFS sweep against the stereo source
+    /// (the mono decode upmixed), stereo vs. mono packets:
+    ///
+    /// * at 6–8 kb/s the stereo MDCT frame spends nearly all its bits
+    ///   on the two channels' band energies: mono packets cut the
+    ///   noise-to-mask figure by 1–10 dB (sweep 8 kb/s 17.1 → 6.6 dB,
+    ///   music 13.7 → 11.3 dB), lift segmental SNR by 1–5 dB on
+    ///   music, noise and tones, and take the tonal overshoot down
+    ///   (sweep peaks 4.0× → 2.2× the input, no samples clipped); on
+    ///   the LP layer the noise-to-mask figure drops 0.5–3 dB with
+    ///   segmental SNR up to 1.5 dB better;
+    /// * at 10 kb/s mono still wins every figure on music and noise,
+    ///   on LP-coded speech and on MDCT-coded tones; LP-coded tones
+    ///   keep 3 dB more segmental SNR in stereo but 2 dB more
+    ///   noise-to-mask, and on MDCT-coded speech the figures split;
+    /// * from 12 kb/s stereo packets win segmental SNR on speech and
+    ///   tones (by 1–4 dB) and keep the stereo image, which mono
+    ///   packets lose (a panned voice pair: 0.7 dB of inter-channel
+    ///   level error with stereo packets, 4.8 dB with mono ones).
+    ///
+    /// [`Self::set_force_channels`] overrides the decision.
+    fn decide_stereo(&self) -> bool {
+        if self.channels == 1 {
+            return false;
+        }
+        if let Some(forced) = self.forced_channels {
+            return forced == 2;
+        }
+        let stereo_now = self.cur.is_none_or(|c| c.stereo);
+        if stereo_now {
+            self.bitrate_bps >= MONO_BELOW_BPS
+        } else {
+            self.bitrate_bps >= STEREO_FROM_BPS
+        }
     }
 
     /// The (Hybrid-from, CELT-from) rate thresholds for the signal
@@ -754,6 +913,12 @@ impl OpusEncoder {
     /// figure favours it by 1.3–2.1 dB at 12–16 kb/s while the
     /// log-spectral distance favours the MDCT layer, and the LP layer
     /// is what carries FEC and comfort noise.
+    ///
+    /// Two-channel speech sent as mono packets (below 11 kb/s, see
+    /// [`Self::decide_stereo`]) stays on the two-channel ladder: on the
+    /// panned speech pair at 6 kb/s the mono MDCT layer measures 3.95
+    /// dB segmental SNR and 6.3 dB LSD against the mono LP layer's 2.4
+    /// and 9.8 dB (noise-to-mask 13.8 vs. 12.9 dB).
     fn rate_ladder(&self, class: SignalClass, analysed: bool) -> (u32, u32) {
         let lp_speech = match self.application {
             Application::Voip => (24_000, 48_000),
@@ -776,7 +941,7 @@ impl OpusEncoder {
     /// packet at the lowest rates holds a narrowband frame where a
     /// wideband one could only be sent as a zero-length frame the
     /// decoder conceals. The bandwidth knob is honoured otherwise.
-    fn silk_fit_bandwidth(&self, bw: Bandwidth) -> Bandwidth {
+    fn silk_fit_bandwidth(&self, stereo: bool, bw: Bandwidth) -> Bandwidth {
         if self.vbr {
             return bw;
         }
@@ -790,13 +955,9 @@ impl OpusEncoder {
                 _ => 2,
             };
             let ten_ms = usize::from(self.frame_tenths_ms == 100);
-            let per_frame = SILK_FLOOR_BITS[ten_ms][row]
-                + if self.channels == 2 {
-                    SILK_FLOOR_STEREO_BITS
-                } else {
-                    0
-                };
-            2 * self.channels + frames * per_frame
+            let per_frame =
+                SILK_FLOOR_BITS[ten_ms][row] + if stereo { SILK_FLOOR_STEREO_BITS } else { 0 };
+            2 * (1 + usize::from(stereo)) + frames * per_frame
         };
         let mut fit = bw;
         while floor_bits(fit) > budget_bits {
@@ -1017,6 +1178,7 @@ impl OpusEncoder {
             self.bitrate_bps,
             self.forced_mode,
             self.forced_bandwidth,
+            self.forced_channels,
             self.max_bandwidth,
             self.fec,
             self.dtx,
@@ -1053,8 +1215,31 @@ impl OpusEncoder {
         }
 
         let elected = self.elect_packet_bytes(onset, cur.mode);
-        let (packet, end_r_carried, red_extra, marker) =
-            self.encode_in_current(pcm, cur, elected, plan_end)?;
+        // §4.5: "When changing the channel count for SILK-only or
+        // Hybrid packets, the encoder can avoid glitches by smoothly
+        // varying the stereo width of the input signal before or after
+        // the transition, and it SHOULD do so" — done on every mode:
+        // the last stereo packet before mono ones narrows to the
+        // downmix, the first one after them widens from it.
+        let width = if self.channels == 1 {
+            None
+        } else if !cur.stereo {
+            Some((0.0, 0.0))
+        } else if std::mem::take(&mut self.width_fade_in) {
+            Some((0.0, 1.0))
+        } else if switching && !target.stereo {
+            Some((1.0, 0.0))
+        } else {
+            None
+        };
+        self.last_coded_channels = Some(cur.channels());
+        let (packet, end_r_carried, red_extra, marker) = match width {
+            None => self.encode_in_current(pcm, cur, elected, plan_end)?,
+            Some((from, to)) => {
+                let shaped = shape_width(pcm, cur.stereo, from, to);
+                self.encode_in_current(&shaped, cur, elected, plan_end)?
+            }
+        };
         // §4.5.3: the transition side information is "the extra
         // bitrate required for redundancy" — charged on top of the
         // election, not to the drift ledger (repaying ~5 ms of CELT
@@ -1167,10 +1352,11 @@ impl OpusEncoder {
         &mut self,
         config: StreamConfig,
         celt_state: Option<CeltEncoderState>,
-        silk_from: Option<Arm>,
+        mut silk_from: Option<Arm>,
     ) -> Result<Arm, Error> {
-        let stereo = self.channels == 2;
+        let stereo = config.stereo;
         self.arm_packet_tenths = self.frame_tenths_ms;
+        let hist = self.coded_history(stereo);
         let arm = match config.mode {
             Mode::CeltOnly => {
                 let mut enc =
@@ -1197,27 +1383,12 @@ impl OpusEncoder {
                     if let Some(state) = celt_state {
                         h.adopt_celt_state(state);
                     }
-                    h.prime_decimators(&self.hist48[0], &self.hist48[1]);
-                    match silk_from {
-                        Some(Arm::SilkStereo(mut prev)) => {
-                            let (pm, ps, pd, pp) = prev.enc.stereo_parts_mut();
-                            let (m, s2, d, p) = h.silk_stereo_parts_mut();
-                            *m = pm.clone();
-                            *s2 = ps.clone();
-                            *d = *pd;
-                            *p = *pp;
+                    h.prime_decimators(&hist[0], &hist[1]);
+                    if let Some(mut prev) = silk_from {
+                        let (m, s2, d, p) = h.silk_stereo_parts_mut();
+                        if Self::carry_silk_stereo(&mut prev, m, s2, d, p) {
                             h.drop_pending_fec();
                         }
-                        Some(Arm::HybridStereo(mut prev)) => {
-                            let (pm, ps, pd, pp) = prev.silk_stereo_parts_mut();
-                            let (m, s2, d, p) = h.silk_stereo_parts_mut();
-                            *m = pm.clone();
-                            *s2 = ps.clone();
-                            *d = *pd;
-                            *p = *pp;
-                            h.drop_pending_fec();
-                        }
-                        _ => {}
                     }
                     Arm::HybridStereo(Box::new(h))
                 } else {
@@ -1232,17 +1403,10 @@ impl OpusEncoder {
                     if let Some(state) = celt_state {
                         h.adopt_celt_state(state);
                     }
-                    h.prime_decimator(&self.hist48[0]);
-                    match silk_from {
-                        Some(Arm::SilkMono(mut prev)) => {
-                            *h.silk_analyzer_mut() = prev.enc.analyzer_mut().clone();
-                            h.drop_pending_fec();
-                        }
-                        Some(Arm::HybridMono(mut prev)) => {
-                            *h.silk_analyzer_mut() = prev.silk_analyzer_mut().clone();
-                            h.drop_pending_fec();
-                        }
-                        _ => {}
+                    h.prime_decimator(&hist[0]);
+                    if let Some(mid) = silk_from.as_mut().and_then(Self::silk_mid_mut) {
+                        *h.silk_analyzer_mut() = mid.clone();
+                        h.drop_pending_fec();
                     }
                     Arm::HybridMono(Box::new(h))
                 }
@@ -1260,34 +1424,19 @@ impl OpusEncoder {
                     enc.set_fec(self.fec);
                     enc.set_packet_loss_perc(self.loss_perc);
                     enc.set_complexity(self.complexity);
-                    match silk_from {
-                        Some(Arm::HybridStereo(mut prev)) => {
-                            let (pm, ps, pd, pp) = prev.silk_stereo_parts_mut();
-                            let (m, s2, d, p) = enc.stereo_parts_mut();
-                            *m = pm.clone();
-                            *s2 = ps.clone();
-                            *d = *pd;
-                            *p = *pp;
+                    if let Some(mut prev) = silk_from {
+                        let (m, s2, d, p) = enc.stereo_parts_mut();
+                        if Self::carry_silk_stereo(&mut prev, m, s2, d, p) {
                             enc.drop_pending_fec();
                         }
-                        Some(Arm::SilkStereo(mut prev)) => {
-                            let (pm, ps, pd, pp) = prev.enc.stereo_parts_mut();
-                            let (m, s2, d, p) = enc.stereo_parts_mut();
-                            *m = pm.clone();
-                            *s2 = ps.clone();
-                            *d = *pd;
-                            *p = *pp;
-                            enc.drop_pending_fec();
-                        }
-                        _ => {}
                     }
                     let mut decim_l = Decimator48::aligned(ratio, stereo_decim_taps(ratio), 2);
                     let mut decim_r = Decimator48::aligned(ratio, stereo_decim_taps(ratio), 2);
-                    decim_l.prime(&self.hist48[0]);
-                    decim_r.prime(&self.hist48[1]);
+                    decim_l.prime(&hist[0]);
+                    decim_r.prime(&hist[1]);
                     let held = (
-                        decim_l.sample_before(&self.hist48[0]),
-                        decim_r.sample_before(&self.hist48[1]),
+                        decim_l.sample_before(&hist[0]),
+                        decim_r.sample_before(&hist[1]),
                     );
                     Arm::SilkStereo(Box::new(SilkArmStereo {
                         enc,
@@ -1305,24 +1454,82 @@ impl OpusEncoder {
                     enc.set_fec(self.fec);
                     enc.set_packet_loss_perc(self.loss_perc);
                     enc.set_complexity(self.complexity);
-                    match silk_from {
-                        Some(Arm::HybridMono(mut prev)) => {
-                            *enc.analyzer_mut() = prev.silk_analyzer_mut().clone();
-                            enc.drop_pending_fec();
-                        }
-                        Some(Arm::SilkMono(mut prev)) => {
-                            *enc.analyzer_mut() = prev.enc.analyzer_mut().clone();
-                            enc.drop_pending_fec();
-                        }
-                        _ => {}
+                    if let Some(mid) = silk_from.as_mut().and_then(Self::silk_mid_mut) {
+                        *enc.analyzer_mut() = mid.clone();
+                        enc.drop_pending_fec();
                     }
                     let mut decim = Decimator48::aligned(ratio, mono_decim_taps(ratio), 1);
-                    decim.prime(&self.hist48[0]);
+                    decim.prime(&hist[0]);
                     Arm::SilkMono(Box::new(SilkArmMono { enc, decim }))
                 }
             }
         };
         Ok(arm)
+    }
+
+    /// The raw 48 kHz input history as the arm for `stereo` packets
+    /// sees it: per channel, or the `(L+R)/2` downmix of stereo input
+    /// for mono packets.
+    fn coded_history(&self, stereo: bool) -> Vec<Vec<f64>> {
+        if stereo || self.channels == 1 {
+            return self.hist48.clone();
+        }
+        vec![
+            self.hist48[0]
+                .iter()
+                .zip(&self.hist48[1])
+                .map(|(l, r)| 0.5 * (l + r))
+                .collect(),
+        ]
+    }
+
+    /// The SILK channel a mono packet continues from: the mono
+    /// analyzer, or the stereo MID one — the decoder keeps a single
+    /// channel's state across a channel-count change, the mid channel
+    /// of stereo packets being the mono channel of mono ones.
+    fn silk_mid_mut(arm: &mut Arm) -> Option<&mut ChannelAnalyzer> {
+        match arm {
+            Arm::SilkMono(a) => Some(a.enc.analyzer_mut()),
+            Arm::HybridMono(h) => Some(h.silk_analyzer_mut()),
+            Arm::SilkStereo(a) => Some(a.enc.stereo_parts_mut().0),
+            Arm::HybridStereo(h) => Some(h.silk_stereo_parts_mut().0),
+            Arm::Celt(_) => None,
+        }
+    }
+
+    /// Carry the stereo SILK front end from `prev` into a new stereo
+    /// arm's parts. From a stereo arm everything carries; from a mono
+    /// one only the mid channel does, the side channel, the §4.2.7.1
+    /// previous weights and the downmix history starting fresh as the
+    /// decoder's do ("the previous weights are reset to zeros on any
+    /// transition from mono to stereo"). Returns whether anything
+    /// carried.
+    fn carry_silk_stereo(
+        prev: &mut Arm,
+        mid: &mut ChannelAnalyzer,
+        side: &mut ChannelAnalyzer,
+        downmix: &mut StereoDownmixState,
+        prev_mid: &mut f32,
+    ) -> bool {
+        let parts = match prev {
+            Arm::SilkStereo(a) => Some(a.enc.stereo_parts_mut()),
+            Arm::HybridStereo(h) => Some(h.silk_stereo_parts_mut()),
+            _ => None,
+        };
+        if let Some((pm, ps, pd, pp)) = parts {
+            *mid = pm.clone();
+            *side = ps.clone();
+            *downmix = *pd;
+            *prev_mid = *pp;
+            return true;
+        }
+        match Self::silk_mid_mut(prev) {
+            Some(pm) => {
+                *mid = pm.clone();
+                true
+            }
+            None => false,
+        }
     }
 
     /// Encode one packet through the current arm, embedding the
@@ -1350,7 +1557,7 @@ impl OpusEncoder {
             let marker = packet.len() == 1;
             return Ok((packet, end_carried, red, marker));
         }
-        let ch = self.channels;
+        let ch = cur.channels();
         let sub = usize::from(self.arm_tenths(cur.mode)) * 48 / 10 * ch;
         // Framing: TOC + count byte + up to two length bytes per
         // non-final frame; each frame's own election keeps a TOC byte
@@ -1542,7 +1749,7 @@ impl OpusEncoder {
         red_bytes: usize,
         reset_after_begin: bool,
     ) -> Result<(Vec<u8>, bool, usize), Error> {
-        let ch = self.channels;
+        let ch = cur.channels();
         if reset_after_begin && !begin_r {
             // The beginning-position frame was dropped: the §4.5.2
             // main-layer reset it deferred lands now.
@@ -1778,13 +1985,14 @@ impl OpusEncoder {
         bytes: usize,
         reset_before: bool,
     ) -> Result<Vec<u8>, Error> {
-        let channels = self.channels;
+        // The packet's own channel count (§4.5.1.4); a carried state
+        // coded at the other count converts as the decoder's does.
+        let channels = pcm.len() / REDUNDANT_FRAME_SAMPLES;
         let state = self
             .celt_carry
             .get_or_insert_with(|| CeltEncoderState::new(channels, REDUNDANT_FRAME_SAMPLES));
-        if state.channels() != channels {
-            *state = CeltEncoderState::new(channels, REDUNDANT_FRAME_SAMPLES);
-        }
+        let n = state.frame_len();
+        state.set_geometry(channels, n);
         if reset_before {
             state.reset();
         }
@@ -1862,8 +2070,48 @@ impl OpusEncoder {
         };
 
         self.arm = Some(self.build_arm(new, celt_state, silk_from)?);
+        self.width_fade_in = new.stereo && !old.stereo;
         self.begin_r_pending = begin_r;
         self.begin_r_bytes = self.redundant_frame_bytes();
         Ok(())
     }
+}
+
+/// Stereo input as the packet codes it: `stereo` packets get
+/// `M ± g·S` (mid `M = (L+R)/2`, side `S = (L−R)/2`) with the width
+/// `g` ramping linearly from `from` to `to`; mono packets get the
+/// downmix `M`. Samples stay on the input's 16-bit amplitude scale
+/// (every output is a convex mix of `L` and `R`).
+///
+/// A ramp down to mono completes [`CELT_OVERLAP_48K`] samples before the
+/// end of the frame (when the frame is long enough): the MDCT overlap
+/// the following mono frame shares then holds identical channels, so
+/// its time-domain aliasing cancels in each output channel alike —
+/// whether the decoder carries the two channels' overlap or their
+/// average across the channel-count change.
+fn shape_width<S: PcmSample>(pcm: &[S], stereo: bool, from: f64, to: f64) -> Vec<f32> {
+    let n = pcm.len() / 2;
+    if !stereo {
+        return pcm
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| (0.5 * (p[0].to_f64() + p[1].to_f64())) as f32)
+            .collect();
+    }
+    let span = if to < from && n >= 2 * CELT_OVERLAP_48K {
+        n - CELT_OVERLAP_48K
+    } else {
+        n
+    };
+    let mut out = Vec::with_capacity(pcm.len());
+    for (i, p) in pcm.as_chunks::<2>().0.iter().enumerate() {
+        let t = ((i + 1) as f64 / span as f64).min(1.0);
+        let g = from + (to - from) * t;
+        let (l, r) = (p[0].to_f64(), p[1].to_f64());
+        let (m, s) = (0.5 * (l + r), 0.5 * (l - r));
+        out.push((m + g * s) as f32);
+        out.push((m - g * s) as f32);
+    }
+    out
 }

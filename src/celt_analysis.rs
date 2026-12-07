@@ -156,12 +156,33 @@ impl CeltAnalysis {
     /// the 5 ms §4.5.1 redundant frame shares the stream's one CELT
     /// state with the 10/20 ms frames around it). The §4.3.7 overlap
     /// history is the same 120 samples at every size ≥ 2.5 ms, so
-    /// only the frame length changes; a channel-count change (never a
-    /// state-preserving transition) re-creates the buffers zeroed.
+    /// only the frame length changes.
+    ///
+    /// A channel-count change (a stereo stream sending mono packets,
+    /// RFC 6716 §2.1.2) keeps the history: stereo → mono averages the
+    /// two channels' buffers (the history of the `(L+R)/2` downmix the
+    /// mono frames code, every stage here being linear), mono → stereo
+    /// copies the one channel into both (what the decoder's two
+    /// channels overlap the first stereo frame with).
     pub fn set_geometry(&mut self, channels: usize, n: usize) {
         if channels != self.channels {
-            *self = Self::new(channels, n);
-            return;
+            let overlap = CELT_OVERLAP_48K.min(self.n);
+            let maxp = crate::celt_prefilter::COMBFILTER_MAXPERIOD;
+            let old = self.channels;
+            let fold = |buf: &[f64], len: usize| -> Vec<f64> {
+                let mut one = vec![0.0f64; len];
+                for c in 0..old {
+                    for (v, &x) in one.iter_mut().zip(&buf[c * len..(c + 1) * len]) {
+                        *v += x / old as f64;
+                    }
+                }
+                one.repeat(channels)
+            };
+            self.in_mem = fold(&self.in_mem, overlap);
+            self.prefilter_mem = fold(&self.prefilter_mem, maxp);
+            let mem = self.preemph_mem[..old].iter().sum::<f64>() / old as f64;
+            self.preemph_mem = [mem; 2];
+            self.channels = channels;
         }
         let old_overlap = CELT_OVERLAP_48K.min(self.n);
         let overlap = CELT_OVERLAP_48K.min(n);

@@ -176,11 +176,23 @@ impl CeltEncoderState {
     /// redundant 5 ms frame is coded on the same state as the frames
     /// around it, and the energy / tonality / pre-filter carries are
     /// geometry-independent.
+    ///
+    /// A channel-count change keeps the state too, as the decoder
+    /// does when a stereo stream sends mono packets (RFC 6716 §2.1.2;
+    /// no §4.5.2 reset applies): a mono frame after stereo ones
+    /// predicts its coarse energies from the louder of the two
+    /// channels' (the decoder folds its history the same way), and a
+    /// stereo frame after mono ones from the mono history in both
+    /// (already mirrored after every mono frame).
     pub fn set_geometry(&mut self, channels: usize, n: usize) {
         if channels != self.channels {
-            // Channel-count changes are never state-preserving.
-            *self = Self::new(channels, n);
-            return;
+            if channels == 1 {
+                for i in 0..CELT_NUM_BANDS {
+                    self.old_band_e[0][i] = self.old_band_e[0][i].max(self.old_band_e[1][i]);
+                }
+            }
+            self.old_band_e[1] = self.old_band_e[0];
+            self.channels = channels;
         }
         self.analysis.set_geometry(channels, n);
         self.n = n;
