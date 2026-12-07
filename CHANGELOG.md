@@ -69,6 +69,11 @@ All notable changes to `oxideav-opus` are recorded here.
   bits), and each channel shapes noise for its own share of the bits.
   Stereo music gains 4–8 dB segmental SNR at 16–96 kb/s and a near-mono
   sweep now codes within 1 dB of mono; mono output is unchanged.
+- Low-rate CELT on tonal content: a frame whose loudest band stands 24 dB
+  above the median gets that band (and near-equal ones) boosted and
+  never skipped, so a tone gets real pulses instead of folded noise.
+  A −12 dBFS sweep at 8–16 kb/s now peaks at about 2.5× the input
+  instead of 6× (no samples past full scale).
 - SILK input decimators are phase-equalised against the decoder's
   resampler, so SILK-only streams land within 0.5 samples of the
   declared 120-sample delay (was up to 1.5).
@@ -93,6 +98,10 @@ All notable changes to `oxideav-opus` are recorded here.
   by `OpusPacket::parse`, `parse_self_delimited` and every decode path.
   The frame count was only capped at 48 regardless of frame size, so
   `[0x1b, 0x30]` (48 × 60 ms) decoded to 2.88 s of audio from 2 bytes.
+- SILK/Hybrid → CELT-only switches without a redundant frame fill the
+  gap with the previous mode's own concealment, as the Appendix A
+  listing does (was a generic extrapolation): third-party libopus
+  streams went from 27–51 dB to 50–95 dB against the reference decoder.
 - `decode_packet_fec` continues the decode state instead of starting
   from a fresh SILK decoder: the recovered frame went from 1 dB to
   30 dB SNR against the loss-free decode on `fec-on.opus`.
