@@ -96,3 +96,10 @@ path = "fuzz_targets/unified_encode_roundtrip.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "packet_framing"
+path = "fuzz_targets/packet_framing.rs"
+test = false
+doc = false
+bench = false
