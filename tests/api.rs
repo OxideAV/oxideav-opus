@@ -13,7 +13,7 @@ use oxideav_opus::{
 };
 // Reachable through the public `opus_head` module (not re-exported at
 // the crate root).
-use oxideav_opus::opus_head::SpeakerPosition;
+use oxideav_opus::opus_head::{OpusTags, OpusTagsError, SpeakerPosition};
 #[cfg(feature = "registry")]
 use oxideav_opus::{OpusEncoderOptions, OpusStreamDecoder, OpusStreamEncoder};
 
@@ -52,6 +52,8 @@ const _: () = {
         OpusFrameRouting,
         OpusHead,
         OpusHeadError,
+        OpusTags,
+        OpusTagsError,
         OpusPacket<'static>,
         OpusTocByte,
         OperatingMode,
@@ -65,6 +67,10 @@ const _: () = {
     // Errors are real `std::error::Error`s that cross threads.
     error::<Error>();
     error::<OpusHeadError>();
+    error::<OpusTagsError>();
+    eq::<OpusTagsError>();
+    eq::<OpusTags>();
+    clone::<OpusTags>();
     eq::<Error>();
     eq::<OpusHeadError>();
 

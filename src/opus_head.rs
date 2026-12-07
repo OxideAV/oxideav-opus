@@ -1,4 +1,5 @@
-//! `OpusHead` identification-header parsing — RFC 7845 §5.1 + §5.1.1.
+//! `OpusHead` identification-header parsing — RFC 7845 §5.1 + §5.1.1 —
+//! and the `OpusTags` comment header (§5.2).
 //!
 //! Every Ogg-Opus logical stream begins with an *identification header*
 //! (the "OpusHead" packet, RFC 7845 §5.1, Figure 2). It is the Opus
@@ -723,6 +724,308 @@ impl PreSkip {
     }
 }
 
+/// The fixed 8-octet magic signature `"OpusTags"` opening the comment
+/// header (RFC 7845 §5.2, item 1).
+pub const OPUS_TAGS_MAGIC: &[u8; 8] = b"OpusTags";
+
+/// Errors that can arise parsing or composing an `OpusTags` comment
+/// header (RFC 7845 §5.2 / §5.2.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OpusTagsError {
+    /// The packet ends before a REQUIRED fixed field (the magic, the
+    /// vendor string length, the user comment list length, or a
+    /// comment's own length field).
+    TooShort {
+        /// Length supplied.
+        got: usize,
+        /// Length the next required field needs.
+        need: usize,
+    },
+    /// The leading 8 octets are not the [`OPUS_TAGS_MAGIC`] signature.
+    BadMagic,
+    /// The vendor string length claims more bytes than the rest of the
+    /// packet holds (§5.2 item 2: it "MUST NOT indicate that the vendor
+    /// string is longer than the rest of the packet").
+    VendorOverrun {
+        /// The declared vendor string length.
+        length: u32,
+        /// Bytes actually left in the packet.
+        available: usize,
+    },
+    /// The user comment list length claims more comments than the rest
+    /// of the packet could hold even if every one were empty (§5.2
+    /// item 4: it "MUST NOT indicate that there are so many comments
+    /// that the comment string lengths would require more data than is
+    /// available").
+    CommentCountOverrun {
+        /// The declared number of user comments.
+        count: u32,
+        /// Bytes actually left in the packet.
+        available: usize,
+    },
+    /// A user comment's length claims more bytes than the rest of the
+    /// packet holds (§5.2 item 5).
+    CommentOverrun {
+        /// Zero-based index of the comment.
+        index: u32,
+        /// The declared string length.
+        length: u32,
+        /// Bytes actually left in the packet.
+        available: usize,
+    },
+    /// The vendor string (`index == None`) or a user comment is not
+    /// valid UTF-8 (§5.2 items 3 and 6 are "UTF-8 vector"s).
+    InvalidUtf8 {
+        /// `None` for the vendor string, `Some(i)` for user comment `i`.
+        index: Option<u32>,
+    },
+    /// A string or the comment list is too long for its 32-bit length
+    /// field (compose only).
+    FieldTooLong,
+    /// A gain tag occurs more than once (§5.2.1: a stream "MUST NOT
+    /// have more than one of each of these tags").
+    DuplicateTag {
+        /// The tag name (`"R128_TRACK_GAIN"` or `"R128_ALBUM_GAIN"`).
+        name: &'static str,
+    },
+    /// A gain tag's value is not an integer in -32768..=32767 written
+    /// as at most 6 characters of optional sign plus decimal digits
+    /// (§5.2.1).
+    InvalidGainValue {
+        /// The tag name (`"R128_TRACK_GAIN"` or `"R128_ALBUM_GAIN"`).
+        name: &'static str,
+    },
+}
+
+impl core::fmt::Display for OpusTagsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            OpusTagsError::TooShort { got, need } => {
+                write!(f, "OpusTags too short: {got} bytes, need {need}")
+            }
+            OpusTagsError::BadMagic => write!(f, "OpusTags missing 'OpusTags' magic signature"),
+            OpusTagsError::VendorOverrun { length, available } => write!(
+                f,
+                "OpusTags vendor string length {length} exceeds the {available} bytes left"
+            ),
+            OpusTagsError::CommentCountOverrun { count, available } => write!(
+                f,
+                "OpusTags claims {count} comments but only {available} bytes are left"
+            ),
+            OpusTagsError::CommentOverrun {
+                index,
+                length,
+                available,
+            } => write!(
+                f,
+                "OpusTags comment {index} length {length} exceeds the {available} bytes left"
+            ),
+            OpusTagsError::InvalidUtf8 { index: None } => {
+                write!(f, "OpusTags vendor string is not valid UTF-8")
+            }
+            OpusTagsError::InvalidUtf8 { index: Some(i) } => {
+                write!(f, "OpusTags comment {i} is not valid UTF-8")
+            }
+            OpusTagsError::FieldTooLong => {
+                write!(f, "OpusTags field does not fit its 32-bit length")
+            }
+            OpusTagsError::DuplicateTag { name } => {
+                write!(f, "OpusTags carries more than one {name} tag")
+            }
+            OpusTagsError::InvalidGainValue { name } => write!(
+                f,
+                "OpusTags {name} is not a base-10 integer in -32768..=32767 of at most 6 characters"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for OpusTagsError {}
+
+/// A decoded `OpusTags` comment header (RFC 7845 §5.2).
+///
+/// The comment header is the second mandatory header packet of an
+/// Ogg Opus stream (§3). It carries Vorbis-comment-style metadata: a
+/// vendor string and a list of `NAME=value` user comments, optionally
+/// followed by unspecified binary data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OpusTags {
+    /// The vendor string (§5.2 item 3).
+    pub vendor: String,
+    /// The user comments in packet order (§5.2 item 6), normally
+    /// `NAME=value` strings (§5.2.1).
+    pub comments: Vec<String>,
+    /// Any bytes following the user comment list (§5.2: "zero-padding
+    /// or other binary data that is not specified here"). See
+    /// [`Self::trailing_data_should_be_preserved`].
+    pub trailing: Vec<u8>,
+}
+
+impl OpusTags {
+    /// Build `OpusTags` from every field, in declaration order.
+    pub fn new(vendor: String, comments: Vec<String>, trailing: Vec<u8>) -> Self {
+        Self {
+            vendor,
+            comments,
+            trailing,
+        }
+    }
+
+    /// Parse and validate a comment-header packet per RFC 7845 §5.2.
+    ///
+    /// Enforces the magic signature and every length MUST of §5.2: the
+    /// vendor length, the comment count (checked against the space the
+    /// comment length fields alone would need, *before* anything is
+    /// allocated, as §5.2 advises against small headers claiming huge
+    /// lists) and each comment length must all fit in the packet. The
+    /// strings must be UTF-8. Anything after the comment list is kept
+    /// verbatim in [`Self::trailing`].
+    pub fn parse(packet: &[u8]) -> Result<Self, OpusTagsError> {
+        fn read_u32(packet: &[u8], off: usize) -> Result<u32, OpusTagsError> {
+            let bytes = packet.get(off..off + 4).ok_or(OpusTagsError::TooShort {
+                got: packet.len(),
+                need: off + 4,
+            })?;
+            Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        }
+
+        if packet.len() < OPUS_TAGS_MAGIC.len() {
+            return Err(OpusTagsError::TooShort {
+                got: packet.len(),
+                need: 16,
+            });
+        }
+        if &packet[..8] != OPUS_TAGS_MAGIC.as_slice() {
+            return Err(OpusTagsError::BadMagic);
+        }
+        let vendor_len = read_u32(packet, 8)?;
+        let mut off = 12;
+        let available = packet.len() - off;
+        if vendor_len as usize > available {
+            return Err(OpusTagsError::VendorOverrun {
+                length: vendor_len,
+                available,
+            });
+        }
+        let vendor = core::str::from_utf8(&packet[off..off + vendor_len as usize])
+            .map_err(|_| OpusTagsError::InvalidUtf8 { index: None })?
+            .to_owned();
+        off += vendor_len as usize;
+
+        let count = read_u32(packet, off)?;
+        off += 4;
+        let available = packet.len() - off;
+        // Each comment needs at least its 4-byte length field.
+        if u64::from(count) * 4 > available as u64 {
+            return Err(OpusTagsError::CommentCountOverrun { count, available });
+        }
+        let mut comments = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let length = read_u32(packet, off)?;
+            off += 4;
+            let available = packet.len() - off;
+            if length as usize > available {
+                return Err(OpusTagsError::CommentOverrun {
+                    index,
+                    length,
+                    available,
+                });
+            }
+            let comment = core::str::from_utf8(&packet[off..off + length as usize])
+                .map_err(|_| OpusTagsError::InvalidUtf8 { index: Some(index) })?;
+            comments.push(comment.to_owned());
+            off += length as usize;
+        }
+        Ok(OpusTags {
+            vendor,
+            comments,
+            trailing: packet[off..].to_vec(),
+        })
+    }
+
+    /// Compose the comment-header packet — the write-side mirror of
+    /// [`Self::parse`]; the output always reparses equal.
+    pub fn compose(&self) -> Result<Vec<u8>, OpusTagsError> {
+        fn len32(n: usize) -> Result<[u8; 4], OpusTagsError> {
+            u32::try_from(n)
+                .map(u32::to_le_bytes)
+                .map_err(|_| OpusTagsError::FieldTooLong)
+        }
+        let total = 16
+            + self.vendor.len()
+            + self.comments.iter().map(|c| 4 + c.len()).sum::<usize>()
+            + self.trailing.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(OPUS_TAGS_MAGIC);
+        out.extend_from_slice(&len32(self.vendor.len())?);
+        out.extend_from_slice(self.vendor.as_bytes());
+        out.extend_from_slice(&len32(self.comments.len())?);
+        for c in &self.comments {
+            out.extend_from_slice(&len32(c.len())?);
+            out.extend_from_slice(c.as_bytes());
+        }
+        out.extend_from_slice(&self.trailing);
+        Ok(out)
+    }
+
+    /// The values of every user comment named `name`, in packet order.
+    ///
+    /// A comment is `NAME=value` (§5.2.1, the Vorbis-comment format);
+    /// names compare ASCII case-insensitively. Comments without an `=`
+    /// never match.
+    pub fn values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.comments.iter().filter_map(move |c| {
+            let (n, v) = c.split_once('=')?;
+            n.eq_ignore_ascii_case(name).then_some(v)
+        })
+    }
+
+    /// The `R128_TRACK_GAIN` tag (§5.2.1) as a Q7.8 dB value, or
+    /// `None` when absent. A player using it MUST apply it *in
+    /// addition to* the identification header's output gain.
+    ///
+    /// Errors if the tag occurs more than once or its value breaks the
+    /// §5.2.1 syntax (optional `+`/`-`, decimal digits only, at most 6
+    /// characters, within -32768..=32767).
+    pub fn r128_track_gain(&self) -> Result<Option<i16>, OpusTagsError> {
+        self.r128_gain("R128_TRACK_GAIN")
+    }
+
+    /// The `R128_ALBUM_GAIN` tag (§5.2.1); same rules as
+    /// [`Self::r128_track_gain`].
+    pub fn r128_album_gain(&self) -> Result<Option<i16>, OpusTagsError> {
+        self.r128_gain("R128_ALBUM_GAIN")
+    }
+
+    fn r128_gain(&self, name: &'static str) -> Result<Option<i16>, OpusTagsError> {
+        let mut values = self.values(name);
+        let Some(value) = values.next() else {
+            return Ok(None);
+        };
+        if values.next().is_some() {
+            return Err(OpusTagsError::DuplicateTag { name });
+        }
+        let invalid = OpusTagsError::InvalidGainValue { name };
+        let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+        if value.len() > 6 || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid);
+        }
+        // ≤ 6 characters always fit an i32; the range check is §5.2.1's.
+        let n: i32 = value.parse().map_err(|_| invalid.clone())?;
+        i16::try_from(n).map(Some).map_err(|_| invalid)
+    }
+
+    /// Whether editors SHOULD preserve [`Self::trailing`] when
+    /// rewriting the tags: §5.2 — the data is significant when the
+    /// least-significant bit of its first byte is 1; otherwise it MAY
+    /// be treated as padding and dropped.
+    pub fn trailing_data_should_be_preserved(&self) -> bool {
+        self.trailing.first().is_some_and(|b| b & 1 == 1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1309,6 +1612,146 @@ mod tests {
             ChannelMappingTable::new(1, 0, vec![0; 256])
                 .validate()
                 .is_err()
+        );
+    }
+
+    /// Build an OpusTags packet from raw parts.
+    fn tags_packet(vendor: &[u8], comments: &[&[u8]], trailing: &[u8]) -> Vec<u8> {
+        let mut p = OPUS_TAGS_MAGIC.to_vec();
+        p.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+        p.extend_from_slice(vendor);
+        p.extend_from_slice(&(comments.len() as u32).to_le_bytes());
+        for c in comments {
+            p.extend_from_slice(&(c.len() as u32).to_le_bytes());
+            p.extend_from_slice(c);
+        }
+        p.extend_from_slice(trailing);
+        p
+    }
+
+    #[test]
+    fn opus_tags_roundtrip() {
+        let bytes = tags_packet(
+            b"vendor \xC3\xA9",
+            &[b"TITLE=x", b"ARTIST=y", b""],
+            &[1, 0, 0],
+        );
+        let tags = OpusTags::parse(&bytes).unwrap();
+        assert_eq!(tags.vendor, "vendor \u{e9}");
+        assert_eq!(tags.comments, vec!["TITLE=x", "ARTIST=y", ""]);
+        assert_eq!(tags.trailing, vec![1, 0, 0]);
+        assert!(tags.trailing_data_should_be_preserved());
+        assert_eq!(tags.compose().unwrap(), bytes);
+        assert_eq!(tags.values("title").collect::<Vec<_>>(), vec!["x"]);
+
+        // Zero comments, no trailing data: the minimal 16-byte header.
+        let bytes = tags_packet(b"", &[], &[]);
+        assert_eq!(bytes.len(), 16);
+        let tags = OpusTags::parse(&bytes).unwrap();
+        assert!(tags.comments.is_empty() && !tags.trailing_data_should_be_preserved());
+        assert_eq!(OpusTags::new(String::new(), vec![], vec![]), tags);
+        // LSB 0 trailing data is padding.
+        let tags = OpusTags::parse(&tags_packet(b"v", &[], &[0, 0xFF])).unwrap();
+        assert!(!tags.trailing_data_should_be_preserved());
+    }
+
+    /// Every §5.2 length MUST is enforced before allocation.
+    #[test]
+    fn opus_tags_rejects_malformed_lengths() {
+        let good = tags_packet(b"vend", &[b"A=1"], &[]);
+        assert_eq!(
+            OpusTags::parse(&good[..6]),
+            Err(OpusTagsError::TooShort { got: 6, need: 16 })
+        );
+        let mut bad = good.clone();
+        bad[0] = b'X';
+        assert_eq!(OpusTags::parse(&bad), Err(OpusTagsError::BadMagic));
+        // Missing vendor length / comment count fields.
+        assert!(matches!(
+            OpusTags::parse(&good[..10]),
+            Err(OpusTagsError::TooShort { .. })
+        ));
+        assert!(matches!(
+            OpusTags::parse(&good[..17]),
+            Err(OpusTagsError::TooShort { .. })
+        ));
+        // Vendor length past the end.
+        let mut bad = good.clone();
+        bad[8..12].copy_from_slice(&1000u32.to_le_bytes());
+        assert!(matches!(
+            OpusTags::parse(&bad),
+            Err(OpusTagsError::VendorOverrun { length: 1000, .. })
+        ));
+        // A huge comment count in a tiny packet fails before allocating.
+        let mut bad = tags_packet(b"vend", &[], &[]);
+        bad[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            OpusTags::parse(&bad),
+            Err(OpusTagsError::CommentCountOverrun {
+                count: u32::MAX,
+                ..
+            })
+        ));
+        // Comment length past the end.
+        let mut bad = good.clone();
+        bad[20..24].copy_from_slice(&4u32.to_le_bytes());
+        assert!(matches!(
+            OpusTags::parse(&bad),
+            Err(OpusTagsError::CommentOverrun {
+                index: 0,
+                length: 4,
+                ..
+            })
+        ));
+        // Invalid UTF-8.
+        assert_eq!(
+            OpusTags::parse(&tags_packet(b"\xFF", &[], &[])),
+            Err(OpusTagsError::InvalidUtf8 { index: None })
+        );
+        assert_eq!(
+            OpusTags::parse(&tags_packet(b"v", &[b"A=1", b"B=\xC3"], &[])),
+            Err(OpusTagsError::InvalidUtf8 { index: Some(1) })
+        );
+    }
+
+    /// §5.2.1 R128 gain tag syntax and uniqueness.
+    #[test]
+    fn opus_tags_r128_gains() {
+        let tags = |c: &[&str]| {
+            OpusTags::new(
+                "v".into(),
+                c.iter().map(|s| s.to_string()).collect(),
+                vec![],
+            )
+        };
+        let t = tags(&["R128_TRACK_GAIN=-573", "r128_album_gain=111"]);
+        assert_eq!(t.r128_track_gain(), Ok(Some(-573)));
+        assert_eq!(t.r128_album_gain(), Ok(Some(111)));
+        assert_eq!(tags(&[]).r128_track_gain(), Ok(None));
+        for ok in ["+32767", "-32768", "000001", "0", "+0"] {
+            let want: i16 = ok.parse().unwrap();
+            assert_eq!(
+                tags(&[&format!("R128_TRACK_GAIN={ok}")]).r128_track_gain(),
+                Ok(Some(want)),
+                "{ok}"
+            );
+        }
+        for bad in [
+            "32768", "-32769", "0000001", "", "+", "1.5", " 1", "1 ", "0x10", "--1",
+        ] {
+            assert_eq!(
+                tags(&[&format!("R128_TRACK_GAIN={bad}")]).r128_track_gain(),
+                Err(OpusTagsError::InvalidGainValue {
+                    name: "R128_TRACK_GAIN"
+                }),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            tags(&["R128_ALBUM_GAIN=1", "R128_ALBUM_GAIN=1"]).r128_album_gain(),
+            Err(OpusTagsError::DuplicateTag {
+                name: "R128_ALBUM_GAIN"
+            })
         );
     }
 
