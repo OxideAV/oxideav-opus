@@ -1080,3 +1080,35 @@ fn multistream_float_layouts_take_the_float_decode() {
     ));
     assert_eq!(got_s16, want_i, "S16 stays the 16-bit decode");
 }
+
+/// RFC 8486: a family-3 stream is decoded through its demixing matrix,
+/// even a single-stream one the plain decoder could otherwise take, and
+/// an undefined mapping family is refused (§5.2).
+#[test]
+fn family3_extradata_applies_the_demixing_matrix() {
+    let x = signal(48_000, 1, 48_000 / 5);
+    let (packets, out) = encode(&params(1, 48_000, SampleFormat::S16), &x, Some(0));
+    let (plain, _) = decode(&packets, &out.extradata, SampleFormat::S16);
+    let head = OpusHead::parse(&out.extradata).unwrap();
+
+    // Same header as family 3: C = 1, N = 1, M = 0, D = [−1].
+    let mut fam3 = out.extradata[..18].to_vec();
+    fam3.push(3);
+    fam3.extend_from_slice(&[1, 0]);
+    fam3.extend_from_slice(&(-32_768i16).to_le_bytes());
+    let parsed = OpusHead::parse(&fam3).unwrap();
+    assert_eq!(parsed.pre_skip, head.pre_skip);
+    let (demixed, _) = decode(&packets, &fam3, SampleFormat::S16);
+    let want: Vec<i16> = s16(&plain[0]).iter().map(|&v| v.saturating_neg()).collect();
+    assert_eq!(s16(&demixed[0]), want);
+    assert!(want.iter().any(|&v| v != 0));
+
+    // Mapping family 4 is not defined: not decoded.
+    let mut fam4 = out.extradata[..18].to_vec();
+    fam4.push(4);
+    fam4.extend_from_slice(&[1, 0, 0]);
+    assert!(OpusHead::parse(&fam4).is_ok());
+    let mut p = CodecParameters::audio(CodecId::new("opus"));
+    p.extradata = fam4;
+    assert!(make_decoder(&p).is_err());
+}

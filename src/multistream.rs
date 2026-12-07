@@ -243,9 +243,10 @@ pub fn assemble_multistream_packet(packets: &[&[u8]]) -> Result<Vec<u8>, Error> 
 ///
 /// For mapping family 3 (RFC 8486 §3.2) a [`DemixingMatrix`] replaces
 /// the routing: the `C` outputs are the matrix times the `M + N`
-/// decoded channels. Build the decoder with [`Self::from_head_packet`]
-/// or call [`Self::set_demixing_matrix`]; without the matrix a family-3
-/// table (all indices 255) decodes to silence.
+/// decoded channels. [`Self::from_head`] and [`Self::from_head_packet`]
+/// apply the matrix of a parsed header ([`OpusHead::demixing`]);
+/// [`Self::set_demixing_matrix`] sets one by hand. Without a matrix a
+/// family-3 table (all indices 255) decodes to silence.
 #[derive(Debug)]
 pub struct MultistreamDecoder {
     mapping: ChannelMappingTable,
@@ -302,22 +303,28 @@ impl MultistreamDecoder {
                 family: head.mapping_family,
             });
         }
-        let mut dec = Self::from_head(&head);
-        if head.mapping_family == 3 {
-            dec.set_demixing_matrix(Some(DemixingMatrix::from_head_packet(packet)?))?;
-        }
+        let mut dec = Self::new(head.mapping.clone());
+        dec.set_demixing_matrix(head.demixing)?;
         Ok(dec)
     }
 
     /// Build a multistream decoder straight from a parsed
-    /// [`OpusHead`] identification header.
+    /// [`OpusHead`] identification header, applying its family-3
+    /// demixing matrix ([`OpusHead::demixing`]) when it has one. A
+    /// matrix that does not fit the header's table (possible only for a
+    /// hand-built `OpusHead`; [`OpusHead::parse`] validates it) is left
+    /// out, as [`Self::set_demixing_matrix`] would refuse it.
     pub fn from_head(head: &OpusHead) -> Self {
-        Self::new(head.mapping.clone())
+        let mut dec = Self::new(head.mapping.clone());
+        let _ = dec.set_demixing_matrix(head.demixing.clone());
+        dec
     }
 
     /// [`Self::from_head`] at a reduced output rate.
     pub fn from_head_with_output_rate(head: &OpusHead, output_rate_hz: u32) -> Option<Self> {
-        Self::with_output_rate(head.mapping.clone(), output_rate_hz)
+        let mut dec = Self::with_output_rate(head.mapping.clone(), output_rate_hz)?;
+        let _ = dec.set_demixing_matrix(head.demixing.clone());
+        Some(dec)
     }
 
     /// The output sample rate in Hz this decoder produces.

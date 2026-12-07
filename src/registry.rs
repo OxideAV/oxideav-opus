@@ -359,6 +359,14 @@ impl OpusStreamDecoder {
             // channel geometry, pre-skip, and output gain.
             let head = OpusHead::parse(&params.extradata)
                 .map_err(|e| oxideav_core::Error::invalid(format!("opus extradata: {e}")))?;
+            // RFC 8486 §5.2: a demuxer "SHOULD NOT attempt to decode the
+            // packets" of a mapping family it does not recognise.
+            if !head.is_defined_mapping_family() {
+                return Err(oxideav_core::Error::unsupported(format!(
+                    "opus: channel mapping family {} is not defined",
+                    head.mapping_family
+                )));
+            }
             if let Some(c) = params.channels
                 && c != u16::from(head.channel_count)
             {
@@ -380,7 +388,12 @@ impl OpusStreamDecoder {
             // through the plain packet decoder (identical output, no
             // §3 self-delimited split); anything mapped goes through
             // the multistream assembly.
-            engine = if head.mapping.stream_count == 1 && head.channel_count <= 2 {
+            // A family-3 demixing matrix always needs the multistream
+            // assembly, which applies it.
+            engine = if head.mapping.stream_count == 1
+                && head.channel_count <= 2
+                && head.demixing.is_none()
+            {
                 DecodeEngine::Single(Box::new(
                     OpusDecoder::with_output_rate(rate).expect("rate validated above"),
                 ))
@@ -1149,21 +1162,21 @@ impl OpusStreamEncoder {
         // §5.1 pre-skip counts 48 kHz samples).
         let pre_skip = ENCODE_PRE_SKIP + upsampler.as_ref().map_or(0, |u| u.delay_samples() as u16);
 
-        let head = OpusHead {
-            version: 1,
-            channel_count: channels as u8,
+        let head = OpusHead::new(
+            1,
+            channels as u8,
             pre_skip,
             // RFC 7845 §5.1: the original input rate, informational
             // for players that want to restore it on output.
-            input_sample_rate: input_rate,
-            output_gain_q7_8: 0,
-            mapping_family: 0,
-            mapping: crate::opus_head::ChannelMappingTable {
-                stream_count: 1,
-                coupled_count: if stereo { 1 } else { 0 },
-                mapping: if stereo { vec![0, 1] } else { vec![0] },
-            },
-        };
+            input_rate,
+            0,
+            0,
+            crate::opus_head::ChannelMappingTable::new(
+                1,
+                if stereo { 1 } else { 0 },
+                if stereo { vec![0, 1] } else { vec![0] },
+            ),
+        );
         // Family 0 synthesizes the mapping on parse; compose validates.
         let extradata = head
             .compose()

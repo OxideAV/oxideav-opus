@@ -41,8 +41,10 @@ oxideav-opus = { version = "0.1", default-features = false }
 - In-band FEC (`decode_packet_fec`), loss concealment (`conceal_loss`),
   DTX, and the §4.5 mode-transition machinery.
 - RFC 7845: `OpusHead` and `OpusTags` parse/compose, channel mapping
-  families 0 / 1 / 255 (reserved families read as 255), speaker
-  positions, `MultistreamDecoder`, pre-skip and output gain.
+  families 0 / 1 / 255, speaker positions, stereo downmix,
+  `MultistreamDecoder`, pre-skip, output gain and seek pre-roll.
+- RFC 8486 Ambisonics: families 2 and 3, including the family-3
+  demixing matrix.
 - Float output straight from the synthesis (`decode_packet_f32`): no
   16-bit rounding, no clipping.
 - Output formats via the registry: S16 (default), S32, F32, F64, packed

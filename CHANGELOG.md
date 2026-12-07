@@ -28,6 +28,18 @@ All notable changes to `oxideav-opus` are recorded here.
 - `SpeakerPosition` and `OpusHead::speaker_positions`,
   `OpusHead::is_defined_mapping_family`, `ChannelMappingTable::validate`,
   `MultistreamDecoder::conceal_loss`.
+- RFC 8486 Ambisonics: mapping families 2 and 3. `OpusHead::parse`
+  enforces the §3.3 channel counts and reads the family-3 demixing
+  matrix into `OpusHead::demixing` (`DemixingMatrix`); `compose` writes
+  it back. `MultistreamDecoder::from_head` and the registry decoder apply
+  it to i16 and f32 output. Undefined families are refused by the
+  registry and `MultistreamDecoder::from_head_packet` (RFC 8486 §5.2).
+- RFC 7845 §5.1.1.5 / RFC 8486 §4 stereo downmix:
+  `stereo_downmix_matrix`, `downmix_to_stereo`, `downmix_to_stereo_f32`.
+- RFC 7845 limits: `MAX_AUDIO_PACKET_BYTES_PER_STREAM` and
+  `ogg_audio_packet_limit` (§6), `OPUS_TAGS_MAX_LEN` (§5.2, enforced by
+  `OpusTags::parse`), `PRE_ROLL_SAMPLES_48K` and `pre_roll_start`
+  (§4.6).
 - Encoder: DC removal on the SILK input (the RFC 6716 Figure 20
   high-pass reduced to DC); zero-mean input is unchanged.
 - Tests: framing, decoder and encoder compliance sweeps; a waveform gate

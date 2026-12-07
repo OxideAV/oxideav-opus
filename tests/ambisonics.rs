@@ -184,8 +184,16 @@ fn family3_parse_and_compose() {
     matrix.validate_for(&head.mapping).unwrap();
 
     assert_eq!(head.compose_with_demixing(&matrix).unwrap(), h);
-    // The matrix is not in the OpusHead: plain compose cannot write it.
-    assert_eq!(head.compose(), Err(OpusHeadError::DemixingMatrixConflict));
+    // The parsed header carries the matrix, so plain compose writes it;
+    // without one it cannot.
+    assert_eq!(head.demixing.as_ref(), Some(&matrix));
+    assert_eq!(head.compose().unwrap(), h);
+    let stripped = head.clone().with_demixing(None);
+    assert_eq!(
+        stripped.compose(),
+        Err(OpusHeadError::DemixingMatrixConflict)
+    );
+    assert_eq!(stripped.with_demixing(Some(matrix.clone())), head);
     // A matrix for another family is a conflict either way.
     let fam2 = OpusHead::parse(&family2(1, 0, &[0])).unwrap();
     assert_eq!(
@@ -395,19 +403,41 @@ fn family3_decode_applies_the_demixing_matrix() {
     assert_eq!(s.pcm.len(), 4 * s.samples_per_channel);
 }
 
-/// Without its matrix a family-3 table routes nothing (all 255), and a
-/// matrix that does not fit the decoder's table is refused.
+/// `from_head` applies a parsed header's matrix; without one a family-3
+/// table routes nothing (all 255), and a matrix that does not fit the
+/// decoder's table is refused.
 #[test]
 fn family3_matrix_is_required_and_checked() {
     let mono = audio(FIXTURE_NB_MONO);
-    let h = family3(1, 1, 0, &[32_767]);
+    let h = family3(1, 1, 0, &[-32_768]);
     let head = OpusHead::parse(&h).unwrap();
-    let mut bare = MultistreamDecoder::from_head(&head);
+    let mut from_head = MultistreamDecoder::from_head(&head);
+    assert_eq!(
+        from_head.demixing_matrix(),
+        Some(&DemixingMatrix::new(1, 1, vec![-32_768]))
+    );
+    let mut reduced = MultistreamDecoder::from_head_with_output_rate(&head, 16_000).unwrap();
+    assert!(reduced.demixing_matrix().is_some());
+    let mut plain = oxideav_opus::OpusDecoder::new();
+    let want = plain.decode_packet(&mono[3]).unwrap();
+    let neg: Vec<i16> = want.pcm.iter().map(|&v| v.saturating_neg()).collect();
+    assert_eq!(from_head.decode_packet(&mono[3]).unwrap().pcm, neg);
+    assert!(
+        reduced
+            .decode_packet(&mono[3])
+            .unwrap()
+            .pcm
+            .iter()
+            .any(|&v| v != 0)
+    );
+
+    let bare_head = head.clone().with_demixing(None);
+    let mut bare = MultistreamDecoder::from_head(&bare_head);
     assert_eq!(bare.demixing_matrix(), None);
     let out = bare.decode_packet(&mono[3]).unwrap();
     assert!(out.pcm.iter().all(|&v| v == 0));
 
-    let mut dec = MultistreamDecoder::from_head(&head);
+    let mut dec = MultistreamDecoder::from_head(&bare_head);
     assert!(matches!(
         dec.set_demixing_matrix(Some(DemixingMatrix::new(1, 2, vec![1, 2]))),
         Err(OpusHeadError::DemixingMatrixShape { .. })

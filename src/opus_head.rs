@@ -246,10 +246,9 @@ impl std::error::Error for OpusHeadError {}
 /// Mapping family 3 (RFC 8486 §3.2) has no per-channel indices: its
 /// table carries a [`DemixingMatrix`] instead. [`OpusHead::parse`]
 /// gives such a stream a table of `N`, `M` and `C` mapping entries of
-/// 255 (so it routes nothing on its own); read the matrix with
-/// [`DemixingMatrix::from_head_packet`] and hand it to the decoder
-/// ([`crate::MultistreamDecoder::set_demixing_matrix`], or build the
-/// decoder with [`crate::MultistreamDecoder::from_head_packet`]).
+/// 255 (so it routes nothing on its own) and the matrix in
+/// [`OpusHead::demixing`], which [`crate::MultistreamDecoder::from_head`]
+/// applies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ChannelMappingTable {
@@ -320,21 +319,24 @@ impl DemixingMatrix {
     /// [`OpusHeadError::DemixingMatrixConflict`] for a header of any
     /// other mapping family.
     pub fn from_head_packet(packet: &[u8]) -> Result<Self, OpusHeadError> {
-        let head = OpusHead::parse(packet)?;
-        if head.mapping_family != 3 {
-            return Err(OpusHeadError::DemixingMatrixConflict);
-        }
-        let columns = head.mapping.decoded_channels();
+        OpusHead::parse(packet)?
+            .demixing
+            .ok_or(OpusHeadError::DemixingMatrixConflict)
+    }
+
+    /// Read the `rows × columns` little-endian Q15 coefficients that
+    /// follow `N` and `M` in a family-3 header. The caller has checked
+    /// that `packet` holds them.
+    fn read_from_header(packet: &[u8], rows: u8, columns: u16) -> Self {
         let start = OPUS_HEAD_MIN_LEN + 2;
-        let end = start + 2 * usize::from(columns) * usize::from(head.channel_count);
-        // `OpusHead::parse` checked the packet holds `end` octets.
+        let end = start + 2 * usize::from(columns) * usize::from(rows);
         let coefficients_q15 = packet[start..end]
             .as_chunks::<2>()
             .0
             .iter()
             .map(|&b| i16::from_le_bytes(b))
             .collect();
-        Ok(Self::new(head.channel_count, columns, coefficients_q15))
+        Self::new(rows, columns, coefficients_q15)
     }
 
     /// The Q15 coefficient `D[row][column]`, or `None` out of range.
@@ -557,6 +559,10 @@ pub struct OpusHead {
     /// The resolved §5.1.1 channel-mapping table (synthesized for
     /// family 0, parsed for families ≥ 1).
     pub mapping: ChannelMappingTable,
+    /// The RFC 8486 §3.2 demixing matrix: `Some` for a parsed family-3
+    /// header (which carries it in place of a mapping table), `None`
+    /// otherwise. [`crate::MultistreamDecoder::from_head`] applies it.
+    pub demixing: Option<DemixingMatrix>,
 }
 
 impl OpusHead {
@@ -578,7 +584,15 @@ impl OpusHead {
             output_gain_q7_8,
             mapping_family,
             mapping,
+            demixing: None,
         }
+    }
+
+    /// This header with `demixing` as its family-3 demixing matrix
+    /// (RFC 8486 §3.2). [`Self::new`] leaves it `None`.
+    pub fn with_demixing(mut self, demixing: Option<DemixingMatrix>) -> Self {
+        self.demixing = demixing;
+        self
     }
 }
 
@@ -597,8 +611,8 @@ impl OpusHead {
     /// and a `C × (M + N)` Q15 demixing matrix, which must be present in
     /// full and leave the header within one Ogg page
     /// ([`OPUS_HEAD_MAX_LEN`]); the same `N`/`M` MUSTs apply. The
-    /// returned table has `C` entries of 255 — the matrix itself comes
-    /// from [`DemixingMatrix::from_head_packet`].
+    /// returned table has `C` entries of 255, and the matrix is in
+    /// [`OpusHead::demixing`].
     ///
     /// Other families (4..=254) are read with the Figure-3 table, the
     /// format RFC 8486 §5.1 RECOMMENDS for new families. RFC 8486 §5.2
@@ -715,6 +729,11 @@ impl OpusHead {
             }
         };
 
+        // Family 3: the checks above confirmed the matrix is all there.
+        let demixing = (mapping_family == 3).then(|| {
+            DemixingMatrix::read_from_header(packet, channel_count, mapping.decoded_channels())
+        });
+
         Ok(OpusHead {
             version,
             channel_count,
@@ -723,6 +742,7 @@ impl OpusHead {
             output_gain_q7_8,
             mapping_family,
             mapping,
+            demixing,
         })
     }
 
@@ -741,14 +761,19 @@ impl OpusHead {
     /// otherwise the parse of the produced bytes would not reconstruct
     /// this value. Successful output always reparses equal.
     ///
-    /// A **family-3** header needs its demixing matrix, which the
-    /// `OpusHead` does not hold: use [`Self::compose_with_demixing`];
-    /// this method fails with [`OpusHeadError::DemixingMatrixConflict`].
+    /// A **family-3** header is composed with [`Self::demixing`]; without
+    /// one this method fails with
+    /// [`OpusHeadError::DemixingMatrixConflict`]
+    /// ([`Self::compose_with_demixing`] takes the matrix explicitly).
     /// Family 2 is composed like family 1 with an RFC 8486 §3.3 channel
     /// count.
     pub fn compose(&self) -> Result<Vec<u8>, OpusHeadError> {
         if self.mapping_family == 3 {
-            return Err(OpusHeadError::DemixingMatrixConflict);
+            let matrix = self
+                .demixing
+                .as_ref()
+                .ok_or(OpusHeadError::DemixingMatrixConflict)?;
+            return self.compose_inner(Some(matrix));
         }
         self.compose_inner(None)
     }
