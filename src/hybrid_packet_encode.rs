@@ -9,12 +9,14 @@
 //! The decoder sums the two layers sample for sample (§4.4), so the
 //! encoder must present them on one timeline. The CELT analysis path
 //! delays by the 120-sample §4.3.7 MDCT overlap; the SILK path delays
-//! by this encoder's 48→16 kHz decimator (a linear-phase FIR whose
-//! group delay is chosen as 82 samples at 48 kHz) plus the decoder's
-//! §4.2.9 WB→48 kHz resampler (35 samples) and the §4.2.8 one-sample
-//! internal-rate delay (3 samples): 82 + 35 + 3 = 120. Both layers
-//! therefore land 120 samples late together, and the encoder feeds the
-//! same input frame to both.
+//! by this encoder's 48→16 kHz decimator plus the decoder's §4.2.9
+//! WB→48 kHz resampler (≈ 34 samples, frequency-dependent: its 2×
+//! allpass stage delays 33.9 samples at 100 Hz and 36.9 at 7.5 kHz)
+//! and the §4.2.8 one-sample internal-rate delay (3 samples). The
+//! decimator is designed against the resampler's measured response
+//! so the sum is 120 samples across its pass band (within 0.1
+//! sample); both layers therefore land 120 samples late together, and
+//! the encoder feeds the same input frame to both.
 //!
 //! ## Provenance
 //!
@@ -43,10 +45,12 @@ use crate::silk_encoder::{
 use crate::silk_excitation::SilkFrameSize;
 use crate::silk_frame::{StereoPredictionWeights, StereoWeightSymbols};
 use crate::silk_header::{PerFrameLbrr, SilkChannelHeader, SilkHeaderBits};
+use crate::silk_resampler::{SilkChannelPath, SilkUpsampler};
 use crate::silk_stereo::{
     StereoDownmixState, StereoWeightsQ13, estimate_stereo_weights, stereo_lr_to_ms,
 };
 use crate::toc::{Bandwidth, FrameCountCode, Mode, OpusTocByte};
+use std::sync::Arc;
 
 /// §3.2 maximum Opus frame payload.
 const MAX_FRAME_BYTES: usize = 1275;
@@ -69,17 +73,195 @@ const HYBRID_SILK_MIN_BYTES: usize = 8;
 /// §4.3 layer always has a working budget for its gated symbols.
 pub const HYBRID_MIN_CELT_TAIL_BYTES: usize = 12;
 
+/// Share of the input energy above 8 kHz below which a Hybrid frame
+/// counts as SILK-band-only (−30 dB; see `LayerSplit::for_frame`).
+const HYBRID_LF_ONLY_HF_FRACTION: f64 = 1.0e-3;
+
+/// SILK-layer share of a SILK-band-only Hybrid frame.
+const HYBRID_LF_SILK_SHARE: f64 = 0.95;
+
+/// CELT tail a SILK-band-only Hybrid frame leaves (its bands are
+/// silent: a few bits of energy coding).
+const HYBRID_LF_CELT_TAIL_BYTES: usize = 3;
+
 /// Decimator FIR length at 48 kHz for the WB (48 → 16 kHz) path:
 /// 165 taps → 82-sample group delay (see the module docs' alignment
 /// budget).
 const DECIM_TAPS: usize = 165;
 
-/// Linear-phase windowed-sinc 48 kHz → SILK-internal-rate decimator
-/// with carried history (streaming; group delay `(taps - 1) / 2`
-/// input samples). `ratio` is 6 / 4 / 3 for the NB / MB / WB internal
-/// rates; the tap count is chosen by the caller so the decimator's
-/// delay plus the decoder-side §4.2.9 resampler and §4.2.8 delays
-/// land on the CELT chain's 120-sample timeline.
+/// The 48 kHz delay every coded layer lands on: the CELT layer's
+/// §4.3.7 120-sample MDCT overlap (RFC 7845 pre-skip 120).
+pub(crate) const SILK_CHAIN_DELAY_48K: f64 = 120.0;
+
+/// Frequency-grid points over `[0, 24 kHz]` of the decimator design.
+const DECIM_DESIGN_GRID: usize = 1024;
+
+/// Pass-band edge of the decimator design, as a fraction of the
+/// internal Nyquist frequency.
+const DECIM_PASS_FRACTION: f64 = 0.8;
+
+/// Stop-band edge of the decimator design, as a fraction of the
+/// internal Nyquist frequency.
+const DECIM_STOP_FRACTION: f64 = 1.0;
+
+/// Stop-band weight of the least-squares design (pass band 1).
+const DECIM_STOP_WEIGHT: f64 = 20.0;
+
+type DecimTapCache = std::sync::Mutex<Vec<((usize, usize, usize), Arc<[f64]>)>>;
+
+/// The designs of [`aligned_decimator_taps`], shared by every
+/// decimator built later (arm switches build new ones).
+static DECIM_TAP_CACHE: DecimTapCache = std::sync::Mutex::new(Vec::new());
+
+/// Frequency response of the decoder's §4.2.9 SILK → 48 kHz resampler
+/// for the internal rate `48 / ratio` kHz, at `f` cycles per 48 kHz
+/// sample, referenced to the 48 kHz instant of the input sample
+/// (input sample `q` sits at 48 kHz index `ratio · q`). The
+/// resampler is linear and periodically time-varying (its fractional
+/// interpolation phases), so the response is averaged over impulse
+/// positions spanning the phase period.
+fn silk_resampler_response(ratio: usize, freqs: &[f64]) -> Vec<(f64, f64)> {
+    let bandwidth = match ratio {
+        6 => Bandwidth::Nb,
+        4 => Bandwidth::Mb,
+        _ => Bandwidth::Wb,
+    };
+    let fs_khz = 48 / ratio;
+    const POSITIONS: usize = 6;
+    let mut resp = vec![(0.0f64, 0.0f64); freqs.len()];
+    for p in 0..POSITIONS {
+        let Some(mut up) = SilkUpsampler::new(bandwidth, SilkChannelPath::Mono) else {
+            return vec![(1.0, 0.0); freqs.len()];
+        };
+        let q0 = 2 * fs_khz + p;
+        let mut input = vec![0i16; 30 * fs_khz];
+        input[q0] = 16_384;
+        let mut out = vec![0i16; 30 * 48];
+        up.process_i16(&input, &mut out);
+        let t0 = (ratio * q0) as f64;
+        for (r, &f) in resp.iter_mut().zip(freqs) {
+            let w = std::f64::consts::TAU * f;
+            for (n, &v) in out.iter().enumerate() {
+                if v != 0 {
+                    let a = w * (n as f64 - t0);
+                    let h = f64::from(v) / 16_384.0;
+                    r.0 += h * a.cos();
+                    r.1 -= h * a.sin();
+                }
+            }
+        }
+    }
+    resp.iter()
+        .map(|&(re, im)| (re / POSITIONS as f64, im / POSITIONS as f64))
+        .collect()
+}
+
+/// Least-squares design of a `taps_len`-tap 48 kHz → `48 / ratio`
+/// kHz anti-alias FIR that **equalises the phase** of the downstream
+/// chain: in the pass band its response is
+/// `exp(-j·(ω·T − arg H(ω)))` with `T = SILK_CHAIN_DELAY_48K −
+/// ratio · internal_delay` and `H` the decoder's §4.2.9 resampler
+/// ([`silk_resampler_response`]), unity magnitude, and zero in the
+/// stop band. The resampler's 2× allpass section makes its delay
+/// frequency-dependent (NB 25.9 samples at 100 Hz, 30.3 at 3.5 kHz;
+/// WB 33.9 → 36.9 at 7.5 kHz), which no whole-sample (or any pure)
+/// delay can match; the equalised decimator puts the decoded SILK
+/// signal on the 120-sample timeline across the pass band. Returned
+/// in the decimator's dot-product order (oldest input first).
+fn aligned_decimator_taps(ratio: usize, taps_len: usize, internal_delay: usize) -> Arc<[f64]> {
+    let key = (ratio, taps_len, internal_delay);
+    if let Ok(cache) = DECIM_TAP_CACHE.lock()
+        && let Some((_, t)) = cache.iter().find(|(k, _)| *k == key)
+    {
+        return Arc::clone(t);
+    }
+    let nyq = 0.5 / ratio as f64;
+    let (fp, fs) = (DECIM_PASS_FRACTION * nyq, DECIM_STOP_FRACTION * nyq);
+    let freqs: Vec<f64> = (0..=DECIM_DESIGN_GRID)
+        .map(|k| 0.5 * k as f64 / DECIM_DESIGN_GRID as f64)
+        .collect();
+    let pass: Vec<f64> = freqs.iter().copied().filter(|&f| f <= fp).collect();
+    let h = silk_resampler_response(ratio, &pass);
+    let target = SILK_CHAIN_DELAY_48K - (ratio * internal_delay) as f64;
+    // Normal equations: Σ_n g[n] r[n−m] = b[m], r Toeplitz.
+    let mut r = vec![0.0f64; taps_len];
+    let mut b = vec![0.0f64; taps_len];
+    for &f in &freqs {
+        let weight = if f <= fp {
+            1.0
+        } else if f >= fs {
+            DECIM_STOP_WEIGHT
+        } else {
+            continue;
+        };
+        let w = std::f64::consts::TAU * f;
+        for (d, rd) in r.iter_mut().enumerate() {
+            *rd += weight * (w * d as f64).cos();
+        }
+    }
+    for (&f, &(hr, hi)) in pass.iter().zip(&h) {
+        let w = std::f64::consts::TAU * f;
+        // D(ω) = exp(-j(ωT + arg H)).
+        let phase = -(w * target + hi.atan2(hr));
+        for (m, bm) in b.iter_mut().enumerate() {
+            *bm += (phase + w * m as f64).cos();
+        }
+    }
+    let ridge = r[0] * 1.0e-9;
+    let mut a = vec![0.0f64; taps_len * taps_len];
+    for i in 0..taps_len {
+        for j in 0..taps_len {
+            a[i * taps_len + j] = r[i.abs_diff(j)] + if i == j { ridge } else { 0.0 };
+        }
+    }
+    let g = solve_spd(&mut a, &b, taps_len);
+    let sum: f64 = g.iter().sum();
+    let taps: Arc<[f64]> = g.iter().rev().map(|&v| v / sum).collect();
+    if let Ok(mut cache) = DECIM_TAP_CACHE.lock() {
+        cache.push((key, Arc::clone(&taps)));
+    }
+    taps
+}
+
+/// Solve `A x = b` for a symmetric positive-definite `n × n` `A`
+/// (row-major, overwritten by its Cholesky factor).
+fn solve_spd(a: &mut [f64], b: &[f64], n: usize) -> Vec<f64> {
+    for j in 0..n {
+        let mut d = a[j * n + j];
+        for k in 0..j {
+            d -= a[j * n + k] * a[j * n + k];
+        }
+        let d = d.max(f64::MIN_POSITIVE).sqrt();
+        a[j * n + j] = d;
+        for i in j + 1..n {
+            let mut v = a[i * n + j];
+            for k in 0..j {
+                v -= a[i * n + k] * a[j * n + k];
+            }
+            a[i * n + j] = v / d;
+        }
+    }
+    let mut y = b.to_vec();
+    for i in 0..n {
+        for k in 0..i {
+            y[i] -= a[i * n + k] * y[k];
+        }
+        y[i] /= a[i * n + i];
+    }
+    for i in (0..n).rev() {
+        for k in i + 1..n {
+            y[i] -= a[k * n + i] * y[k];
+        }
+        y[i] /= a[i * n + i];
+    }
+    y
+}
+
+/// 48 kHz → SILK-internal-rate decimator with carried history
+/// (streaming). `ratio` is 6 / 4 / 3 for the NB / MB / WB internal
+/// rates; the taps ([`aligned_decimator_taps`]) put its output, after
+/// the §4.2.8 delay and the decoder's §4.2.9 resampler, on the CELT
+/// chain's 120-sample timeline.
 #[derive(Debug, Clone)]
 pub(crate) struct Decimator48 {
     ratio: usize,
@@ -91,37 +273,23 @@ pub(crate) struct Decimator48 {
 pub(crate) type Decimator48To16 = Decimator48;
 
 impl Decimator48 {
-    /// The Hybrid arms' 48 → 16 kHz decimator (165 taps).
+    /// The Hybrid arms' 48 → 16 kHz decimator (165 taps, the §4.2.8
+    /// one-sample delay downstream).
     pub(crate) fn new() -> Self {
-        Self::with_taps(3, DECIM_TAPS)
+        Self::aligned(3, DECIM_TAPS, 1)
     }
 
-    /// A decimator by `ratio` (6 / 4 / 3) with an odd `taps` count
-    /// (Hann-windowed sinc, cutoff at 90% of the output Nyquist).
-    pub(crate) fn with_taps(ratio: usize, taps_len: usize) -> Self {
-        debug_assert!(taps_len % 2 == 1, "linear phase needs an odd tap count");
-        let fc = 0.9 * 0.5 / ratio as f64; // cycles per input sample
-        let m = (taps_len - 1) as f64;
-        let mut taps = vec![0.0f64; taps_len];
-        let mut sum = 0.0f64;
-        for (i, t) in taps.iter_mut().enumerate() {
-            let x = i as f64 - m / 2.0;
-            let sinc = if x == 0.0 {
-                2.0 * fc
-            } else {
-                (2.0 * std::f64::consts::PI * fc * x).sin() / (std::f64::consts::PI * x)
-            };
-            let w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / m).cos();
-            *t = sinc * w;
-            sum += *t;
-        }
-        for t in taps.iter_mut() {
-            *t /= sum;
-        }
+    /// A decimator by `ratio` (6 / 4 / 3) of `taps_len` taps whose
+    /// output, after `internal_delay` internal-rate samples of encoder
+    /// and §4.2.8 delay and the decoder's §4.2.9 resampler, lands on
+    /// the [`SILK_CHAIN_DELAY_48K`] timeline at every pass-band
+    /// frequency (see [`aligned_decimator_taps`]).
+    pub(crate) fn aligned(ratio: usize, taps_len: usize, internal_delay: usize) -> Self {
+        let taps = aligned_decimator_taps(ratio, taps_len, internal_delay);
         Self {
             ratio,
-            taps,
-            hist: vec![0.0; taps_len - 1],
+            hist: vec![0.0; taps.len() - 1],
+            taps: taps.to_vec(),
         }
     }
 
@@ -326,12 +494,13 @@ fn finish_hybrid_celt<S: PcmSample>(
 fn silk_share_target(
     elected_payload_bytes: usize,
     red_bytes: usize,
-    share: f64,
+    split: LayerSplit,
     hard_ceiling: bool,
 ) -> usize {
+    let LayerSplit { share, celt_tail } = split;
     let primary = elected_payload_bytes.saturating_sub(red_bytes);
     // Never more than what leaves the MDCT layer its minimum tail.
-    let room = primary.saturating_sub(HYBRID_MIN_CELT_TAIL_BYTES);
+    let room = primary.saturating_sub(celt_tail);
     let target = ((primary as f64 * share) as usize)
         .min(room)
         .max(HYBRID_SILK_MIN_BYTES);
@@ -344,7 +513,7 @@ fn silk_share_target(
 
 /// The smallest payload a Hybrid frame whose SILK layer took
 /// `silk_bytes` may be sent in. Normally the SILK layer plus a working
-/// CELT tail ([`HYBRID_MIN_CELT_TAIL_BYTES`]); under a hard ceiling
+/// CELT tail (`celt_tail`, see [`LayerSplit`]); under a hard ceiling
 /// (§2.1.8 CBR) whatever the elected payload leaves past the SILK
 /// layer is enough: every §4.3 symbol is budget-gated, and a CELT
 /// layer with no bits left decodes its bands as decaying energy — the
@@ -355,13 +524,67 @@ fn hybrid_payload_floor(
     red_bytes: usize,
     elected_payload_bytes: usize,
     hard_ceiling: bool,
+    celt_tail: usize,
 ) -> usize {
     let tight = silk_bytes + red_bytes;
     if hard_ceiling && red_bytes == 0 && tight <= elected_payload_bytes {
         tight
     } else {
-        tight + HYBRID_MIN_CELT_TAIL_BYTES
+        tight + celt_tail
     }
+}
+
+/// How a Hybrid frame's payload is split between the layers: the
+/// SILK layer's share of the primary payload and the CELT tail it
+/// must leave.
+#[derive(Debug, Clone, Copy)]
+struct LayerSplit {
+    share: f64,
+    celt_tail: usize,
+}
+
+impl LayerSplit {
+    /// The split for one frame: the configured share and the working
+    /// [`HYBRID_MIN_CELT_TAIL_BYTES`] tail, unless the input has
+    /// (next to) nothing above the SILK band (`hf_fraction` of its
+    /// energy below [`HYBRID_LF_ONLY_HF_FRACTION`]). Then the CELT
+    /// layer — bands 17.., 8 kHz up — has nothing to code but silence,
+    /// which its energy coding expresses in a few bits, and the SILK
+    /// layer takes [`HYBRID_LF_SILK_SHARE`] with only a
+    /// [`HYBRID_LF_CELT_TAIL_BYTES`] tail left over: at 10 ms and
+    /// 24 kb/s stereo (30 bytes) that is 26 bytes for the layer that
+    /// carries the whole signal instead of 17.
+    /// A frame carrying §4.5.1 redundancy keeps the working tail: the
+    /// redundancy symbols need the §4.5.1.1 37-bit window open past
+    /// the SILK layer.
+    fn for_frame(configured_share: f64, hf_fraction: f64, red_bytes: usize) -> Self {
+        if red_bytes == 0 && hf_fraction < HYBRID_LF_ONLY_HF_FRACTION {
+            Self {
+                share: HYBRID_LF_SILK_SHARE.max(configured_share),
+                celt_tail: HYBRID_LF_CELT_TAIL_BYTES,
+            }
+        } else {
+            Self {
+                share: configured_share,
+                celt_tail: HYBRID_MIN_CELT_TAIL_BYTES,
+            }
+        }
+    }
+}
+
+/// Fraction of a 48 kHz frame's energy above the SILK band: the
+/// input's mean square against its decimated (0–8 kHz) version's.
+fn hf_fraction(pcm48: &[f64], pcm16: &[f32]) -> f64 {
+    let e48 = pcm48.iter().map(|v| v * v).sum::<f64>() / pcm48.len().max(1) as f64;
+    let e16 = pcm16
+        .iter()
+        .map(|&v| (f64::from(v) * 32_768.0).powi(2))
+        .sum::<f64>()
+        / pcm16.len().max(1) as f64;
+    if e48 <= 0.0 {
+        return 0.0;
+    }
+    ((e48 - e16) / e48).clamp(0.0, 1.0)
 }
 
 /// A mono Hybrid packet encoder (configs 12–15: SWB/FB × 10/20 ms).
@@ -586,13 +809,15 @@ impl HybridEncoderMono {
         if pcm.len() != self.n {
             return Err(Error::MalformedPacket);
         }
+        let pcm48: Vec<f64> = pcm.iter().map(|&v| v.to_f64()).collect();
         let pcm16 = self.decimate(pcm);
         if let Some(marker) = self.dtx_gate(&pcm16)? {
             return Ok(marker);
         }
         let hard = self.analyzer.hard_ceiling();
-        let silk_target =
-            silk_share_target(elected_payload_bytes, plan.bytes(), self.silk_share, hard);
+        let split =
+            LayerSplit::for_frame(self.silk_share, hf_fraction(&pcm48, &pcm16), plan.bytes());
+        let silk_target = silk_share_target(elected_payload_bytes, plan.bytes(), split, hard);
         let retry = (hard && self.pending_fec.is_some()).then(|| self.clone());
         let (mut toc, mut re) = self.elect_silk_layer(&pcm16, silk_target)?;
         let over = |re: &RangeEncoder| {
@@ -601,6 +826,7 @@ impl HybridEncoderMono {
                 plan.bytes(),
                 elected_payload_bytes,
                 hard,
+                split.celt_tail,
             ) > elected_payload_bytes
         };
         if let Some(mut base) = retry
@@ -617,7 +843,13 @@ impl HybridEncoderMono {
             }
         }
         let silk_bytes = (re.tell() as usize).div_ceil(8);
-        let floor = hybrid_payload_floor(silk_bytes, plan.bytes(), elected_payload_bytes, hard);
+        let floor = hybrid_payload_floor(
+            silk_bytes,
+            plan.bytes(),
+            elected_payload_bytes,
+            hard,
+            split.celt_tail,
+        );
         if floor > MAX_FRAME_BYTES {
             return Err(Error::MalformedPacket);
         }
@@ -1066,13 +1298,16 @@ impl HybridEncoderStereo {
         if pcm.len() != 2 * self.n {
             return Err(Error::MalformedPacket);
         }
+        let pcm48: Vec<f64> = pcm.iter().map(|&v| v.to_f64()).collect();
         let (l16, r16) = self.decimate(pcm);
         if let Some(marker) = self.dtx_gate(&l16, &r16)? {
             return Ok(marker);
         }
         let hard = self.mid.hard_ceiling();
-        let silk_target =
-            silk_share_target(elected_payload_bytes, plan.bytes(), self.silk_share, hard);
+        let lr16: Vec<f32> = l16.iter().chain(&r16).copied().collect();
+        let split =
+            LayerSplit::for_frame(self.silk_share, hf_fraction(&pcm48, &lr16), plan.bytes());
+        let silk_target = silk_share_target(elected_payload_bytes, plan.bytes(), split, hard);
         let retry = (hard && self.pending_fec.is_some()).then(|| self.clone());
         let (mut toc, mut re) = self.elect_silk_layer(&l16, &r16, silk_target)?;
         let over = |re: &RangeEncoder| {
@@ -1081,6 +1316,7 @@ impl HybridEncoderStereo {
                 plan.bytes(),
                 elected_payload_bytes,
                 hard,
+                split.celt_tail,
             ) > elected_payload_bytes
         };
         if let Some(mut base) = retry
@@ -1095,7 +1331,13 @@ impl HybridEncoderStereo {
             }
         }
         let silk_bytes = (re.tell() as usize).div_ceil(8);
-        let floor = hybrid_payload_floor(silk_bytes, plan.bytes(), elected_payload_bytes, hard);
+        let floor = hybrid_payload_floor(
+            silk_bytes,
+            plan.bytes(),
+            elected_payload_bytes,
+            hard,
+            split.celt_tail,
+        );
         if floor > MAX_FRAME_BYTES {
             return Err(Error::MalformedPacket);
         }
@@ -1501,7 +1743,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decimator_is_linear_phase_with_82_sample_delay() {
+    fn decimator_peak_sits_near_82_samples() {
         let mut d = Decimator48To16::new();
         // Impulse at 48 kHz position 300 → output peak at 16 kHz
         // position (300 + 82) / 3.
@@ -1519,6 +1761,72 @@ mod tests {
             (peak as i64 - expect as i64).abs() <= 1,
             "peak {peak} expect {expect}"
         );
+    }
+
+    /// Phase delay (48 kHz samples) of encoder decimator → `extra`
+    /// internal samples of delay → the decoder's §4.2.9 resampler, at
+    /// `f` Hz, measured on a steady tone.
+    fn chain_phase_delay(ratio: usize, taps: usize, extra: usize, f: f64) -> f64 {
+        let bw = match ratio {
+            6 => Bandwidth::Nb,
+            4 => Bandwidth::Mb,
+            _ => Bandwidth::Wb,
+        };
+        let mut d = Decimator48::aligned(ratio, taps, extra);
+        let mut up = SilkUpsampler::new(bw, SilkChannelPath::Mono).unwrap();
+        let w = std::f64::consts::TAU * f / 48_000.0;
+        let n = 48_000;
+        let x: Vec<f64> = (0..n).map(|i| 9_000.0 * (w * i as f64).sin()).collect();
+        let mut internal: Vec<f32> = vec![0.0; extra];
+        internal.extend(d.process(&x));
+        internal.truncate(n / ratio);
+        let mut y = Vec::new();
+        for blk in internal.chunks(480 / ratio) {
+            let mut o = vec![0f32; blk.len() * ratio];
+            up.process(blk, &mut o);
+            y.extend(o);
+        }
+        let (mut s, mut c) = (0.0, 0.0);
+        for (i, &v) in y.iter().enumerate().skip(9_600) {
+            s += f64::from(v) * (w * i as f64).sin();
+            c += f64::from(v) * (w * i as f64).cos();
+        }
+        let period = 48_000.0 / f;
+        let mut delay = (-c).atan2(s) / w;
+        while delay < SILK_CHAIN_DELAY_48K - period / 2.0 {
+            delay += period;
+        }
+        while delay > SILK_CHAIN_DELAY_48K + period / 2.0 {
+            delay -= period;
+        }
+        delay
+    }
+
+    /// The decimators equalise the decoder resampler's frequency-
+    /// dependent delay: encoder decimator + §4.2.8 delay + §4.2.9
+    /// resampler lands within 0.1 samples (2 µs) of the 120-sample
+    /// timeline across 80% of every internal band (the linear-phase
+    /// design missed by up to 4.3 samples at the NB band edge).
+    #[test]
+    fn decimator_chain_lands_on_the_120_sample_timeline() {
+        for (ratio, taps, extra) in [
+            (6, 177, 1),
+            (4, 167, 1),
+            (3, 165, 1),
+            (6, 165, 2),
+            (3, 159, 2),
+        ] {
+            let edge = 0.8 * 24_000.0 / ratio as f64;
+            let mut f = 100.0;
+            while f <= edge {
+                let d = chain_phase_delay(ratio, taps, extra, f);
+                assert!(
+                    (d - SILK_CHAIN_DELAY_48K).abs() <= 0.1,
+                    "ratio {ratio} taps {taps}: {f} Hz delay {d:.3}"
+                );
+                f += 250.0;
+            }
+        }
     }
 
     #[test]

@@ -113,12 +113,14 @@ pub const SIGNAL_SWITCH_DWELL_MS: u32 = 1_500;
 const HIST48_SAMPLES: usize = 256;
 
 /// Decimator tap counts per SILK bandwidth for the MONO SILK-only
-/// arm: group delay `(taps - 1) / 2`, chosen so decimator + §4.2.9
-/// resampler (measured against the reference-lineage upsampler:
-/// NB ≈ 26, MB ≈ 33, WB ≈ 34–35 samples at 48 kHz) + the §4.2.8
-/// one-sample internal delay (6 / 4 / 3 at 48 kHz) lands on the
-/// 120-sample CELT timeline. WB uses the Hybrid arm's 165 taps so
-/// the WB SILK ↔ Hybrid transitions share one input chain.
+/// arm, about twice the delay the decimator must contribute so that
+/// it + the §4.2.9 resampler (NB ≈ 26, MB ≈ 33, WB ≈ 34 samples at
+/// 48 kHz, rising toward each band edge) + the §4.2.8 one-sample
+/// internal delay (6 / 4 / 3 at 48 kHz) lands on the 120-sample CELT
+/// timeline; the taps themselves are designed against the resampler's
+/// response (`hybrid_packet_encode::aligned_decimator_taps`). WB uses
+/// the Hybrid arm's 165 taps so the WB SILK ↔ Hybrid transitions
+/// share one input chain.
 const fn mono_decim_taps(ratio: usize) -> usize {
     match ratio {
         6 => 177, // NB: 88 + 26 + 6 = 120
@@ -1279,8 +1281,8 @@ impl OpusEncoder {
                         }
                         _ => {}
                     }
-                    let mut decim_l = Decimator48::with_taps(ratio, stereo_decim_taps(ratio));
-                    let mut decim_r = Decimator48::with_taps(ratio, stereo_decim_taps(ratio));
+                    let mut decim_l = Decimator48::aligned(ratio, stereo_decim_taps(ratio), 2);
+                    let mut decim_r = Decimator48::aligned(ratio, stereo_decim_taps(ratio), 2);
                     decim_l.prime(&self.hist48[0]);
                     decim_r.prime(&self.hist48[1]);
                     let held = (
@@ -1314,7 +1316,7 @@ impl OpusEncoder {
                         }
                         _ => {}
                     }
-                    let mut decim = Decimator48::with_taps(ratio, mono_decim_taps(ratio));
+                    let mut decim = Decimator48::aligned(ratio, mono_decim_taps(ratio), 1);
                     decim.prime(&self.hist48[0]);
                     Arm::SilkMono(Box::new(SilkArmMono { enc, decim }))
                 }

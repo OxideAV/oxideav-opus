@@ -434,11 +434,18 @@ fn hybrid_vbr_matches_cbr_quality_at_matched_rate() {
     let vbr_snr = delayed_snr(&input, &vdec, 1, input.len() / 4);
 
     let payload = (avg.round() as usize) - 1;
+    // The CBR reference is the rate-controlled path at a hard
+    // ceiling (what a CBR stream codes with), so both sides share
+    // the §5.2.3 noise-shaping quantiser.
     let mut cenc = HybridEncoderMono::new(Bandwidth::Fb, 200).unwrap();
+    cenc.set_hard_ceiling(true);
     let mut dec2 = OpusDecoder::new();
     let mut cdec = Vec::new();
     for frame in input.chunks(spf) {
-        let packet = cenc.encode_packet(frame, payload).expect("cbr encode");
+        let packet = cenc
+            .encode_packet_elected(frame, payload)
+            .expect("cbr encode");
+        assert_eq!(packet.len(), payload + 1);
         let out = dec2.decode_packet(&packet).expect("cbr decode");
         cdec.extend_from_slice(&out.pcm);
     }

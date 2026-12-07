@@ -596,7 +596,7 @@ fn hard_cbr_tiny_budgets_send_real_frames() {
 /// pre-skip for every configuration, so every operating mode must put
 /// the source on that one timeline — the decoded output, shifted back
 /// by 120 samples, lines up with the input (correlation peak within
-/// 1.5 samples of 120, every mode, both channel counts).
+/// 0.6 samples of 120, every mode, both channel counts).
 #[test]
 fn every_mode_decodes_on_the_120_sample_timeline() {
     const PRE_SKIP: usize = 120;
@@ -646,14 +646,17 @@ fn every_mode_decodes_on_the_120_sample_timeline() {
             let best = (PRE_SKIP - 40..=PRE_SKIP + 40)
                 .max_by(|&a, &b| corr(a).total_cmp(&corr(b)))
                 .unwrap();
-            // Sub-sample peak (parabolic fit): the SILK-only chains
-            // land within 1.5 samples (31 µs) of the CELT timeline —
-            // their decimators delay in whole 48 kHz samples and the
-            // §4.2.9 resampler's delay is fractional.
+            // Sub-sample peak (parabolic fit). The SILK chains'
+            // decimators equalise the §4.2.9 resampler's frequency-
+            // dependent delay (to 0.1 sample); what is left is the
+            // SILK coding's own phase error on this tone set
+            // (measured 0.1 NB, 0.2 MB, 0.4 WB / Hybrid; the
+            // whole-sample linear-phase decimators missed by up to
+            // 1.5).
             let (a, b, c) = (corr(best - 1), corr(best), corr(best + 1));
             let delay = best as f64 + 0.5 * (a - c) / (a - 2.0 * b + c);
             assert!(
-                (delay - PRE_SKIP as f64).abs() <= 1.5,
+                (delay - PRE_SKIP as f64).abs() <= 0.6,
                 "{channels} ch {mode:?} {bw:?}: delay {delay:.2} samples"
             );
         }
