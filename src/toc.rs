@@ -32,6 +32,9 @@ use crate::Error;
 /// Per RFC 6716 §3.1 Table 2 the 32 configurations cluster into
 /// three operating modes: a SILK-only LP mode, a Hybrid SILK+CELT
 /// mode, and a CELT-only MDCT mode.
+///
+/// Exhaustive on purpose: the variants are the three operating modes of RFC 6716 Table 2, which the
+/// bitstream format fixes, so no variant will be added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     /// LP (SILK) only — used at low bitrates up to WB.
@@ -53,6 +56,9 @@ pub enum Mode {
 /// * WB — wideband, 8 kHz effective.
 /// * SWB — super-wideband, 12 kHz effective.
 /// * FB — fullband, 20 kHz effective.
+///
+/// Exhaustive on purpose: the variants are the five audio bandwidths of RFC 6716 Table 2, which the
+/// bitstream format fixes, so no variant will be added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bandwidth {
     Nb,
@@ -63,6 +69,9 @@ pub enum Bandwidth {
 }
 
 /// Channel mapping signalled by the `s` bit of the TOC byte.
+///
+/// Exhaustive on purpose: the variants are the one-bit `s` field of the TOC byte, which the
+/// bitstream format fixes, so no variant will be added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelMapping {
     /// `s = 0` — one channel.
@@ -73,6 +82,9 @@ pub enum ChannelMapping {
 
 /// Frame-packing code signalled by the `c` field of the TOC byte
 /// (RFC 6716 §3.1, immediately after Table 2).
+///
+/// Exhaustive on purpose: the variants are the two-bit `c` field of the TOC byte, which the
+/// bitstream format fixes, so no variant will be added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameCountCode {
     /// Code 0 — exactly one frame in the packet.
@@ -91,6 +103,7 @@ pub enum FrameCountCode {
 /// packing (the second byte for code 3, the length sequence for
 /// code 2, etc.) is the §3.2 layer and lives elsewhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct OpusTocByte {
     /// Raw `config` value (0..31).
     pub config: u8,

@@ -55,7 +55,7 @@ pub const OPUS_HEAD_MIN_LEN: usize = 19;
 pub const OPUS_HEAD_MAX_VERSION: u8 = 15;
 
 /// Errors that can arise parsing an `OpusHead` identification header.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OpusHeadError {
     /// The packet is shorter than the smallest valid header.
@@ -175,6 +175,7 @@ impl std::error::Error for OpusHeadError {}
 /// (the on-wire header omits the table entirely); for families ≥ 1 it is
 /// read from the header bytes following the mapping-family octet.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ChannelMappingTable {
     /// `N` — total number of coded Opus streams in each Ogg packet
     /// (§5.1.1 item 1). Always ≥ 1.
@@ -219,6 +220,7 @@ impl ChannelMappingTable {
 
 /// A decoded `OpusHead` identification header (RFC 7845 §5.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct OpusHead {
     /// Raw version octet (RFC 7845 §5.1 item 2). The major version (upper
     /// nibble) has been validated ≤ [`OPUS_HEAD_MAX_VERSION`].

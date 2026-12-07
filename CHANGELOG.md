@@ -4,6 +4,19 @@ All notable changes to `oxideav-opus` are recorded here.
 
 ## [Unreleased]
 
+### Changed (breaking)
+
+- `Error` and `OpusHeadError` are no longer `Copy` (both stay `Clone`), so a
+  later variant can carry owned data.
+- `OpusTocByte`, `OpusHead` and `ChannelMappingTable` are `#[non_exhaustive]`:
+  build them with `OpusTocByte::from_byte`, `OpusHead::new` / `parse` and
+  `ChannelMappingTable::new`.
+
+### Added
+
+- `pub use oxideav_core` re-export.
+- `tests/api.rs` pins the promised auto traits and derives.
+
 ## [0.0.16](https://github.com/OxideAV/oxideav-opus/compare/v0.0.15...v0.0.16) - 2026-12-01
 
 ### Other

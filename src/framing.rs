@@ -54,6 +54,9 @@ use crate::toc::{Bandwidth, ChannelMapping, Mode, OpusTocByte};
 /// `routing.operating_mode` make the right cognitive distinction:
 /// this is the *dispatch decision* derived from the TOC, not the raw
 /// field.
+///
+/// Exhaustive on purpose: the variants are the three operating modes of RFC 6716 Table 2, which the
+/// bitstream format fixes, so no variant will be added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperatingMode {
     /// SILK-only — only the §4.2 LP decoder runs.
@@ -82,6 +85,9 @@ impl From<Mode> for OperatingMode {
 /// even when the Opus frame's TOC bandwidth is SWB or FB (Hybrid
 /// mode), the LP layer itself is pinned to WB and the CELT layer
 /// covers the higher frequencies.
+///
+/// Exhaustive on purpose: the variants are the three SILK internal bandwidths of RFC 6716 §4.2, which the
+/// bitstream format fixes, so no variant will be added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SilkBandwidth {
     Nb,

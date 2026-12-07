@@ -295,7 +295,7 @@ pub fn pvq_unit_normalize(x: &[i32], out: &mut [f64]) -> Result<(), PvqShapeErro
 
 /// Errors returnable by [`decode_pvq_shape`] / [`decode_pvq_shape_into`]
 /// and [`pvq_unit_normalize`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PvqShapeError {
     /// `V(N, K)` could not be evaluated (e.g. `N > PVQ_V_N_MAX`,
     /// `K > PVQ_V_K_MAX`, or the size overflows the §4.1.5
@@ -319,7 +319,7 @@ pub enum PvqShapeError {
 
 impl core::fmt::Display for PvqShapeError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match *self {
+        match self {
             PvqShapeError::CodebookSize(e) => {
                 write!(f, "oxideav-opus: PVQ shape decode codebook-size error: {e}")
             }

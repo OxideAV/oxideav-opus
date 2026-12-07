@@ -154,11 +154,7 @@ fn two_mono_streams_map_to_distinct_output_channels() {
     let mut multistream_packet = self_delimit_code0(pkt_a);
     multistream_packet.extend_from_slice(pkt_b);
 
-    let mapping = ChannelMappingTable {
-        stream_count: 2,
-        coupled_count: 0,
-        mapping: vec![0, 1],
-    };
+    let mapping = ChannelMappingTable::new(2, 0, vec![0, 1]);
     let mut ms = MultistreamDecoder::new(mapping);
     assert_eq!(ms.output_channels(), 2);
 
@@ -189,11 +185,7 @@ fn mismatched_stream_durations_rejected() {
     let mut multistream_packet = self_delimit_code0(&nb[5]); // 20 ms
     multistream_packet.extend_from_slice(&mb[3]); // 60 ms
 
-    let mapping = ChannelMappingTable {
-        stream_count: 2,
-        coupled_count: 0,
-        mapping: vec![0, 1],
-    };
+    let mapping = ChannelMappingTable::new(2, 0, vec![0, 1]);
     let mut ms = MultistreamDecoder::new(mapping);
     assert!(
         ms.decode_packet(&multistream_packet).is_err(),
@@ -209,11 +201,7 @@ fn silence_index_255_yields_zero_channel() {
     let mut multistream_packet = self_delimit_code0(&audio[5]);
     multistream_packet.extend_from_slice(&audio[40]);
 
-    let mapping = ChannelMappingTable {
-        stream_count: 2,
-        coupled_count: 0,
-        mapping: vec![0, 1, 255],
-    };
+    let mapping = ChannelMappingTable::new(2, 0, vec![0, 1, 255]);
     let mut ms = MultistreamDecoder::new(mapping);
     let out = ms.decode_packet(&multistream_packet).unwrap();
     assert_eq!(out.channels, 3);
@@ -235,11 +223,7 @@ fn coupled_stereo_stream_splits_to_left_right() {
     let stereo = wb_stereo_audio_packets();
     let pkt = &stereo[5];
 
-    let mapping = ChannelMappingTable {
-        stream_count: 1,
-        coupled_count: 1,
-        mapping: vec![0, 1],
-    };
+    let mapping = ChannelMappingTable::new(1, 1, vec![0, 1]);
     let mut ms = MultistreamDecoder::new(mapping);
     assert_eq!(ms.output_channels(), 2);
     let out = ms.decode_packet(pkt).unwrap();
@@ -260,11 +244,7 @@ fn coupled_stream_swapped_channel_map() {
     let stereo = wb_stereo_audio_packets();
     let pkt = &stereo[7];
 
-    let mapping = ChannelMappingTable {
-        stream_count: 1,
-        coupled_count: 1,
-        mapping: vec![1, 0], // swapped
-    };
+    let mapping = ChannelMappingTable::new(1, 1, vec![1, 0]); // swapped
     let mut ms = MultistreamDecoder::new(mapping);
     let out = ms.decode_packet(pkt).unwrap();
 
@@ -291,11 +271,7 @@ fn duplicate_index_routes_same_stream_to_two_outputs() {
     // Map a single mono stream to BOTH output channels of a 2-channel
     // output (N = 1, mapping [0, 0]).
     let audio = fixture_audio_packets();
-    let mapping = ChannelMappingTable {
-        stream_count: 1,
-        coupled_count: 0,
-        mapping: vec![0, 0],
-    };
+    let mapping = ChannelMappingTable::new(1, 0, vec![0, 0]);
     let mut ms = MultistreamDecoder::new(mapping);
     let out = ms.decode_packet(&audio[10]).unwrap();
     assert_eq!(out.channels, 2);
@@ -331,11 +307,7 @@ fn assembled_stream_pair_decodes_like_plain_decoders() {
     // MultistreamDecoder, and require both output channels to equal a
     // plain stateful decode of the fixture stream.
     let audio = fixture_audio_packets();
-    let mapping = ChannelMappingTable {
-        stream_count: 2,
-        coupled_count: 0,
-        mapping: vec![0, 1],
-    };
+    let mapping = ChannelMappingTable::new(2, 0, vec![0, 1]);
     let mut ms = MultistreamDecoder::new(mapping);
     let mut plain = oxideav_opus::OpusDecoder::new();
     for pk in &audio {

@@ -353,11 +353,7 @@ fn multistream_n1_at_12k_matches_the_plain_decoder() {
     // reduced-rate decoder on the same packets.
     let stream = include_bytes!("fixtures/silk-nb-mono-16kbps.opus");
     let packets = ogg_packets(stream);
-    let mapping = ChannelMappingTable {
-        stream_count: 1,
-        coupled_count: 0,
-        mapping: vec![0],
-    };
+    let mapping = ChannelMappingTable::new(1, 0, vec![0]);
     let mut ms = MultistreamDecoder::with_output_rate(mapping, 12_000).expect("rate");
     let mut plain = OpusDecoder::with_output_rate(12_000).expect("rate");
     for pk in &packets[2..] {

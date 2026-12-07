@@ -652,8 +652,13 @@
 
 use oxideav_core::RuntimeContext;
 
+/// The `oxideav-core` version this crate's public signatures use
+/// (`CodecParameters`, `RuntimeContext`, the `Decoder` / `Encoder`
+/// traits), re-exported so callers can name the exact same types.
+pub use oxideav_core;
+
 /// Crate-local error type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
     /// The caller passed a zero-length packet. RFC 6716 §3.1 requires
