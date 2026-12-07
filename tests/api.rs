@@ -7,8 +7,8 @@
 use oxideav_opus::{
     Application, Bandwidth, ChannelMapping, ChannelMappingTable, DecodedAudio, DecodedAudioF32,
     Error, FecDecodeStatus, FecRecovered, FrameCountCode, FrameDecodeStatus, FrameOutcome, Mode,
-    MultistreamAudio, MultistreamDecoder, OperatingMode, OpusDecoder, OpusEncoder,
-    OpusFrameRouting, OpusHead, OpusHeadError, OpusPacket, OpusTocByte, PreSkip,
+    MultistreamAudio, MultistreamAudioF32, MultistreamDecoder, OperatingMode, OpusDecoder,
+    OpusEncoder, OpusFrameRouting, OpusHead, OpusHeadError, OpusPacket, OpusTocByte, PreSkip,
     SelfDelimitedParse, SilkBandwidth, StreamPacket,
 };
 // Reachable through the public `opus_head` module (not re-exported at
@@ -47,6 +47,7 @@ const _: () = {
         FrameOutcome,
         Mode,
         MultistreamAudio,
+        MultistreamAudioF32,
         MultistreamDecoder,
         OpusDecoder,
         OpusEncoder,
@@ -105,6 +106,7 @@ const _: () = {
     clone::<DecodedAudioF32>();
     clone::<FecRecovered>();
     clone::<MultistreamAudio>();
+    clone::<MultistreamAudioF32>();
     clone::<OpusHead>();
 
     // `Default` constructors.

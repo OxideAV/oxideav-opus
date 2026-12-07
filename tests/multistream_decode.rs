@@ -533,3 +533,175 @@ fn conceal_loss_keeps_the_timeline() {
         assert_eq!(lost.pcm[s * 3], lost.pcm[s * 3 + 2]);
     }
 }
+
+// ───────────────────── floating-point output ─────────────────────
+
+/// SILK is integer-native, so on SILK streams the float multistream
+/// output is exactly the 16-bit output over 32768 — through every
+/// §5.1.1 routing case at once: a coupled stereo stream (swapped), a
+/// mono stream, a stereo packet averaged into a mono stream, a
+/// duplicated index, and a silent 255 channel.
+#[test]
+fn float_output_routes_like_i16_and_is_exact_on_silk() {
+    let mono = fixture_audio_packets();
+    let stereo = wb_stereo_audio_packets();
+    // N = 3, M = 1: stream 0 coupled (stereo WB), stream 1 mono (NB),
+    // stream 2 mono carrying a stereo packet (averaged).
+    let table = ChannelMappingTable::new(3, 1, vec![1, 0, 2, 255, 3, 2]);
+    let mut int_dec = MultistreamDecoder::new(table.clone());
+    let mut flt_dec = MultistreamDecoder::new(table);
+    for k in 0..20 {
+        let packet =
+            oxideav_opus::assemble_multistream_packet(&[&stereo[k], &mono[k], &stereo[k + 1]])
+                .unwrap();
+        let i = int_dec.decode_packet(&packet).unwrap();
+        let f = flt_dec.decode_packet_f32(&packet).unwrap();
+        assert_eq!(f.channels, 6);
+        assert_eq!(f.sample_rate_hz, i.sample_rate_hz);
+        assert_eq!(f.samples_per_channel, i.samples_per_channel);
+        assert_eq!(f.pcm.len(), i.pcm.len());
+        for (n, (&a, &b)) in i.pcm.iter().zip(&f.pcm).enumerate() {
+            let ch = n % 6;
+            if ch == 4 {
+                // The averaged channel: the float average is not
+                // truncated to an integer, so it sits within half a
+                // step of the 16-bit one.
+                assert!((f64::from(b) * 32768.0 - f64::from(a)).abs() <= 0.5);
+            } else {
+                assert_eq!(f64::from(b) * 32768.0, f64::from(a), "packet {k} idx {n}");
+            }
+        }
+        for s in 0..f.samples_per_channel {
+            assert_eq!(f.pcm[s * 6 + 3], 0.0, "255 is silent");
+            assert_eq!(f.pcm[s * 6 + 2], f.pcm[s * 6 + 5], "duplicated index");
+        }
+        // The averaged channel matches a fresh plain float decode of
+        // the stereo packet, averaged (stream state is fresh at k = 0).
+        if k == 0 {
+            let want = oxideav_opus::OpusDecoder::new()
+                .decode_packet_f32(&stereo[k + 1])
+                .unwrap()
+                .into_channels(1);
+            for s in 0..f.samples_per_channel {
+                assert_eq!(f.pcm[s * 6 + 4], want.pcm[s]);
+            }
+        }
+    }
+}
+
+/// The CELT 5.1 fixture through the float path: it tracks the 16-bit
+/// decode within its rounding, carries sub-LSB detail, matches the
+/// reference decode down to its 16-bit rounding, and decoding floats does
+/// not disturb the 16-bit output of later packets.
+#[test]
+fn multistream_51_float_output_tracks_the_i16_decode() {
+    let packets = ogg_packets(FIXTURE_MS51);
+    let head = OpusHead::parse(&packets[0]).unwrap();
+    let mut int_dec = MultistreamDecoder::from_head(&head);
+    let mut flt_dec = MultistreamDecoder::from_head(&head);
+    let mut mixed = MultistreamDecoder::from_head(&head);
+    let mut flt: Vec<f32> = Vec::new();
+    let mut fractional = 0usize;
+    for (k, p) in packets[2..].iter().enumerate() {
+        let i = int_dec.decode_packet(p).unwrap();
+        let f = flt_dec.decode_packet_f32(p).unwrap();
+        assert_eq!(f.pcm.len(), i.pcm.len());
+        for (&a, &b) in i.pcm.iter().zip(&f.pcm) {
+            let v = f64::from(b) * 32768.0;
+            assert!((v - f64::from(a)).abs() <= 1.0, "{v} vs {a}");
+            if v.fract() != 0.0 {
+                fractional += 1;
+            }
+        }
+        flt.extend_from_slice(&f.pcm);
+        // Alternate float and 16-bit decodes on one decoder: the
+        // 16-bit packets stay bit-identical to the pure 16-bit decode.
+        if k % 2 == 0 {
+            mixed.decode_packet_f32(p).unwrap();
+        } else {
+            assert_eq!(mixed.decode_packet(p).unwrap(), i, "packet {k}");
+        }
+        assert_eq!(flt_dec.final_range(), int_dec.final_range());
+    }
+    assert!(fractional > flt.len() / 2, "float keeps sub-LSB detail");
+
+    let ch = 6usize;
+    let skip = head.pre_skip as usize;
+    let trimmed = &flt[skip * ch..(skip + 48_000) * ch];
+    let want: Vec<i16> = FIXTURE_MS51_EXPECTED[44..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let (mut num, mut den) = (0.0f64, 0.0f64);
+    for (&a, &b) in trimmed.iter().zip(&want) {
+        let d = f64::from(a) * 32768.0 - f64::from(b);
+        num += d * d;
+        den += f64::from(b) * f64::from(b);
+    }
+    let snr = 10.0 * (den / num.max(1e-30)).log10();
+    // The reference decode is rounded to 16 bits and the float output
+    // is not, so the comparison bottoms out at the 16-bit rounding
+    // noise of this quiet fixture (~84 dB measured).
+    assert!(snr > 80.0, "float multistream-5.1 SNR {snr:.2} dB < 80");
+}
+
+/// The float decode applies the same up-front §3 checks as the 16-bit
+/// one, and a rejected packet leaves the decoder untouched.
+#[test]
+fn float_decode_rejects_like_i16_and_keeps_state() {
+    let nb = fixture_audio_packets();
+    let mb = mb_audio_packets();
+    let table = ChannelMappingTable::new(2, 0, vec![0, 1]);
+    let mut mismatch = self_delimit_code0(&nb[5]);
+    mismatch.extend_from_slice(&mb[3]);
+    let mut bad_final = self_delimit_code0(&nb[5]);
+    bad_final.extend_from_slice(&[(1 << 3) | 1, 0xAA, 0xBB, 0xCC]);
+
+    let mut clean = MultistreamDecoder::new(table.clone());
+    let mut probed = MultistreamDecoder::new(table);
+    for (i, pk) in nb.iter().enumerate().take(12) {
+        let good = oxideav_opus::assemble_multistream_packet(&[pk, pk]).unwrap();
+        if i % 3 == 1 {
+            assert!(probed.decode_packet_f32(&mismatch).is_err());
+            assert!(probed.decode_packet_f32(&bad_final).is_err());
+            assert!(probed.decode_packet_f32(&[]).is_err());
+        }
+        assert_eq!(
+            probed.decode_packet_f32(&good).unwrap(),
+            clean.decode_packet_f32(&good).unwrap(),
+            "packet {i}"
+        );
+    }
+    // An invalid table is an error on the float path too.
+    let mut bad = MultistreamDecoder::new(ChannelMappingTable::new(2, 0, vec![0, 7]));
+    let good = oxideav_opus::assemble_multistream_packet(&[&nb[0], &nb[0]]).unwrap();
+    assert!(bad.decode_packet_f32(&good).is_err());
+}
+
+/// Float concealment keeps the timeline and routes like the 16-bit one.
+#[test]
+fn conceal_loss_f32_keeps_the_timeline() {
+    let audio = mb_audio_packets(); // 60 ms packets
+    let table = ChannelMappingTable::new(2, 0, vec![0, 255, 1]);
+    let mut int_dec = MultistreamDecoder::new(table.clone());
+    let mut flt_dec = MultistreamDecoder::new(table);
+    for pk in audio.iter().take(4) {
+        let p = oxideav_opus::assemble_multistream_packet(&[pk, pk]).unwrap();
+        int_dec.decode_packet(&p).unwrap();
+        flt_dec.decode_packet_f32(&p).unwrap();
+    }
+    let i = int_dec.conceal_loss();
+    let f = flt_dec.conceal_loss_f32();
+    assert_eq!(f.channels, 3);
+    assert_eq!(f.samples_per_channel, 2880);
+    assert_eq!(f.pcm.len(), 2880 * 3);
+    for s in 0..f.samples_per_channel {
+        assert_eq!(f.pcm[s * 3 + 1], 0.0);
+        assert_eq!(f.pcm[s * 3], f.pcm[s * 3 + 2]);
+    }
+    for (&a, &b) in i.pcm.iter().zip(&f.pcm) {
+        assert!((f64::from(b) * 32768.0 - f64::from(a)).abs() <= 1.0);
+    }
+}

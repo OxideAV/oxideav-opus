@@ -333,29 +333,7 @@ impl MultistreamDecoder {
     /// a stereo packet in a mono stream is averaged down to one channel
     /// (RFC 6716 §2.1.2).
     pub fn decode_packet(&mut self, packet: &[u8]) -> Result<MultistreamAudio, Error> {
-        use crate::frames::OpusPacket;
-        use crate::framing_self_delim::parse_self_delimited;
-
-        self.mapping
-            .validate()
-            .map_err(|_| Error::MalformedPacket)?;
-        let streams = split_multistream_packet(packet, self.mapping.stream_count)?;
-
-        // Validate every sub-packet and the §3 equal-duration rule up
-        // front, from the TOC sequences alone.
-        let mut duration_tenths_ms: Option<u32> = None;
-        for stream in &streams {
-            let parsed = if stream.self_delimited {
-                parse_self_delimited(stream.bytes)?.packet
-            } else {
-                OpusPacket::parse(stream.bytes)?
-            };
-            let d = u32::from(parsed.toc.frame_size_tenths_ms) * parsed.frame_count() as u32;
-            if *duration_tenths_ms.get_or_insert(d) != d {
-                return Err(Error::MalformedPacket);
-            }
-        }
-
+        let streams = self.checked_split(packet)?;
         let mut decoded = Vec::with_capacity(streams.len());
         for (s, stream) in streams.iter().enumerate() {
             let dec = &mut self.decoders[s];
@@ -368,6 +346,57 @@ impl MultistreamDecoder {
             decoded.push(audio);
         }
         Ok(self.assemble(decoded))
+    }
+
+    /// [`Self::decode_packet`] with floating-point output: every stream
+    /// decodes through [`crate::decoder::OpusDecoder::decode_packet_f32`]
+    /// (or its self-delimited twin), and the per-stream float audio is
+    /// assembled through the §5.1.1 mapping exactly like the 16-bit
+    /// output — coupled streams first, a stereo packet in a mono stream
+    /// averaged to one channel, index 255 silent. Full scale is ±1.0
+    /// and nothing is clipped (see
+    /// [`crate::decoder::OpusDecoder::decode_packet_f32`]).
+    ///
+    /// The same up-front checks apply and fail the same way, leaving
+    /// the decoder untouched. The decoder state advances exactly as for
+    /// [`Self::decode_packet`], so the two may be mixed within a stream.
+    pub fn decode_packet_f32(&mut self, packet: &[u8]) -> Result<MultistreamAudioF32, Error> {
+        let streams = self.checked_split(packet)?;
+        let mut decoded = Vec::with_capacity(streams.len());
+        for (s, stream) in streams.iter().enumerate() {
+            let dec = &mut self.decoders[s];
+            let audio = if stream.self_delimited {
+                dec.decode_self_delimited_packet_f32(stream.bytes)
+            } else {
+                dec.decode_packet_f32(stream.bytes)
+            }
+            .map_err(|_| Error::MalformedPacket)?;
+            decoded.push(audio);
+        }
+        Ok(self.assemble_f32(decoded))
+    }
+
+    /// Validate the mapping table, split `packet` into its `N` streams,
+    /// and check every sub-packet plus the §3 equal-duration rule from
+    /// the TOC sequences alone — before any decoder state is touched.
+    fn checked_split<'a>(&self, packet: &'a [u8]) -> Result<Vec<StreamPacket<'a>>, Error> {
+        self.mapping
+            .validate()
+            .map_err(|_| Error::MalformedPacket)?;
+        let streams = split_multistream_packet(packet, self.mapping.stream_count)?;
+        let mut duration_tenths_ms: Option<u32> = None;
+        for stream in &streams {
+            let parsed = if stream.self_delimited {
+                parse_self_delimited(stream.bytes)?.packet
+            } else {
+                crate::frames::OpusPacket::parse(stream.bytes)?
+            };
+            let d = packet_duration_tenths_ms(&parsed);
+            if *duration_tenths_ms.get_or_insert(d) != d {
+                return Err(Error::MalformedPacket);
+            }
+        }
+        Ok(streams)
     }
 
     /// Conceal one lost multistream packet: every stream's decoder runs
@@ -384,6 +413,18 @@ impl MultistreamDecoder {
         self.assemble(decoded)
     }
 
+    /// [`Self::conceal_loss`] with floating-point output: every stream
+    /// runs [`crate::decoder::OpusDecoder::conceal_loss_f32`] and the
+    /// results are assembled like [`Self::decode_packet_f32`].
+    pub fn conceal_loss_f32(&mut self) -> MultistreamAudioF32 {
+        let decoded = self
+            .decoders
+            .iter_mut()
+            .map(|d| d.conceal_loss_f32())
+            .collect();
+        self.assemble_f32(decoded)
+    }
+
     /// Route per-stream decoder outputs into the `C` output channels
     /// (§5.1.1 item 3). Streams are first brought to their configured
     /// width — stereo for the first `M`, mono for the rest — and the
@@ -393,16 +434,53 @@ impl MultistreamDecoder {
         let decoded: Vec<_> = decoded
             .into_iter()
             .enumerate()
-            .map(|(s, audio)| audio.into_channels(if s < coupled { 2 } else { 1 }))
+            .map(|(s, audio)| {
+                let audio = audio.into_channels(if s < coupled { 2 } else { 1 });
+                (audio.pcm, audio.channels)
+            })
             .collect();
+        let (pcm, samples_per_channel) = self.route(&decoded);
+        MultistreamAudio {
+            pcm,
+            channels: self.mapping.output_channels(),
+            sample_rate_hz: self.output_rate_hz(),
+            samples_per_channel,
+        }
+    }
+
+    /// [`Self::assemble`] for float per-stream audio.
+    fn assemble_f32(&self, decoded: Vec<crate::decoder::DecodedAudioF32>) -> MultistreamAudioF32 {
+        let coupled = self.mapping.coupled_count as usize;
+        let decoded: Vec<_> = decoded
+            .into_iter()
+            .enumerate()
+            .map(|(s, audio)| {
+                let audio = audio.into_channels(if s < coupled { 2 } else { 1 });
+                (audio.pcm, audio.channels)
+            })
+            .collect();
+        let (pcm, samples_per_channel) = self.route(&decoded);
+        MultistreamAudioF32 {
+            pcm,
+            channels: self.mapping.output_channels(),
+            sample_rate_hz: self.output_rate_hz(),
+            samples_per_channel,
+        }
+    }
+
+    /// The §5.1.1 item 3 channel routing over width-normalised
+    /// per-stream `(interleaved pcm, channels)`: returns the `C`-channel
+    /// interleaved output and its per-channel length.
+    fn route<T: Copy + Default>(&self, decoded: &[(Vec<T>, u8)]) -> (Vec<T>, usize) {
+        let coupled = self.mapping.coupled_count as usize;
         let samples_per_channel = decoded
             .iter()
-            .map(|a| a.samples_per_channel())
+            .map(|(pcm, ch)| pcm.len() / (*ch).max(1) as usize)
             .min()
             .unwrap_or(0);
 
         let c = self.mapping.output_channels() as usize;
-        let mut out = vec![0i16; samples_per_channel * c];
+        let mut out = vec![T::default(); samples_per_channel * c];
         let table_ok = self.mapping.validate().is_ok();
 
         for (out_ch, &index) in self.mapping.mapping.iter().enumerate() {
@@ -418,21 +496,15 @@ impl MultistreamDecoder {
             } else {
                 ((index as usize) - coupled, 0usize)
             };
-            let Some(audio) = decoded.get(stream_idx) else {
+            let Some((pcm, channels)) = decoded.get(stream_idx) else {
                 continue;
             };
-            let width = audio.channels.max(1) as usize;
+            let width = (*channels).max(1) as usize;
             for sample in 0..samples_per_channel {
-                out[sample * c + out_ch] = audio.pcm[sample * width + chan_in_stream];
+                out[sample * c + out_ch] = pcm[sample * width + chan_in_stream];
             }
         }
-
-        MultistreamAudio {
-            pcm: out,
-            channels: self.mapping.output_channels(),
-            sample_rate_hz: self.output_rate_hz(),
-            samples_per_channel,
-        }
+        (out, samples_per_channel)
     }
 }
 
@@ -468,6 +540,51 @@ impl MultistreamAudio {
             samples_per_channel,
         }
     }
+}
+
+/// Decoded floating-point audio for one multistream Ogg packet
+/// ([`MultistreamDecoder::decode_packet_f32`]): `C`-channel interleaved
+/// PCM, full scale ±1.0.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct MultistreamAudioF32 {
+    /// Interleaved PCM, full scale ±1.0 (values beyond it are kept, not
+    /// clipped), `C` channels. Length is `samples_per_channel *
+    /// channels`.
+    pub pcm: Vec<f32>,
+    /// Output channel count `C`.
+    pub channels: u8,
+    /// Output sample rate in Hz (48 kHz unless the decoder was built
+    /// with [`MultistreamDecoder::with_output_rate`]).
+    pub sample_rate_hz: u32,
+    /// Per-channel sample count.
+    pub samples_per_channel: usize,
+}
+
+impl MultistreamAudioF32 {
+    /// Build `MultistreamAudioF32` from every field, in declaration
+    /// order.
+    pub fn new(
+        pcm: Vec<f32>,
+        channels: u8,
+        sample_rate_hz: u32,
+        samples_per_channel: usize,
+    ) -> Self {
+        Self {
+            pcm,
+            channels,
+            sample_rate_hz,
+            samples_per_channel,
+        }
+    }
+}
+
+/// A parsed Opus packet's total duration in tenths of a millisecond
+/// (per-frame duration from the TOC `config` × §3.2 frame count) — the
+/// quantity RFC 7845 §3 requires to be equal across the streams of one
+/// multistream packet.
+fn packet_duration_tenths_ms(parsed: &crate::frames::OpusPacket<'_>) -> u32 {
+    u32::from(parsed.toc.frame_size_tenths_ms) * parsed.frame_count() as u32
 }
 
 #[cfg(test)]

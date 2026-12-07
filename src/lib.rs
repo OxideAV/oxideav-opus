@@ -45,10 +45,10 @@
 //! * the error enums [`Error`] and [`OpusHeadError`], [`Application`],
 //!   [`FrameDecodeStatus`] and [`FecDecodeStatus`] (`#[non_exhaustive]`);
 //! * the result and record structs [`DecodedAudio`], [`FecRecovered`],
-//!   [`FrameOutcome`], [`MultistreamAudio`], [`OpusFrameRouting`],
-//!   [`OpusTocByte`], [`OpusHead`], [`ChannelMappingTable`],
-//!   [`StreamPacket`], [`SelfDelimitedParse`], [`DecodedAudioF32`],
-//!   [`OpusTags`], `OpusEncoderOptions` and `OpusDecoderOptions`
+//!   [`FrameOutcome`], [`MultistreamAudio`], [`MultistreamAudioF32`],
+//!   [`OpusFrameRouting`], [`OpusTocByte`], [`OpusHead`],
+//!   [`ChannelMappingTable`], [`StreamPacket`], [`SelfDelimitedParse`],
+//!   [`DecodedAudioF32`], [`OpusTags`], `OpusEncoderOptions` and `OpusDecoderOptions`
 //!   (`#[non_exhaustive]`: build them through their constructors);
 //! * [`OpusTagsError`] and [`SpeakerPosition`] (`#[non_exhaustive]`);
 //! * methods on every type.
@@ -462,8 +462,8 @@ pub use framing_self_delim::{SelfDelimitedParse, parse_self_delimited};
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
 pub use mode_transition_reset::{CeltResetPlacement, StateReset, decide_state_resets};
 pub use multistream::{
-    MultistreamAudio, MultistreamDecoder, StreamPacket, assemble_multistream_packet,
-    split_multistream_packet,
+    MultistreamAudio, MultistreamAudioF32, MultistreamDecoder, StreamPacket,
+    assemble_multistream_packet, split_multistream_packet,
 };
 pub use opus_encoder::{Application, OpusEncoder};
 pub use opus_head::{
