@@ -84,6 +84,13 @@ const HYBRID_LF_SILK_SHARE: f64 = 0.95;
 /// silent: a few bits of energy coding).
 const HYBRID_LF_CELT_TAIL_BYTES: usize = 3;
 
+/// CELT tail a SILK-band-only Hybrid frame carrying a §4.5.1 redundant
+/// frame leaves: room for the redundancy flag, position and size
+/// (≤ 12 bits) plus the range decoder's read-ahead past them, which
+/// must stay inside the main layer once the decoder shrinks its
+/// buffer by the redundant frame (§4.5.1.3).
+const HYBRID_LF_REDUNDANT_CELT_TAIL_BYTES: usize = 6;
+
 /// Decimator FIR length at 48 kHz for the WB (48 → 16 kHz) path:
 /// 165 taps → 82-sample group delay (see the module docs' alignment
 /// budget).
@@ -435,6 +442,16 @@ fn finish_hybrid_celt<S: PcmSample>(
     debug_assert!(re.tell() <= total_bits, "SILK layer over budget");
     let window_open = total_bits.saturating_sub(re.tell()) >= HYBRID_REDUNDANCY_MIN_REMAINING_BITS;
     let red_bytes = plan.bytes();
+    if red_bytes > 0 && !window_open {
+        // §4.5.1.1: with fewer than 37 bits left the decoder never
+        // reads the redundancy flag, so a planned redundant frame
+        // cannot be signalled. Dropping it here would leave the
+        // caller's bookkeeping (and, for a beginning-position frame,
+        // the CELT state it was already coded on) believing it rides
+        // along; refuse instead, so the caller re-codes the frame
+        // without it from its saved state.
+        return Err(Error::MalformedPacket);
+    }
     let plan = if window_open && red_bytes > 0 {
         if !(REDUNDANT_FRAME_MIN_BYTES..=REDUNDANT_FRAME_MAX_BYTES).contains(&red_bytes)
             || red_bytes + HYBRID_MIN_CELT_TAIL_BYTES > payload_bytes
@@ -554,14 +571,21 @@ impl LayerSplit {
     /// [`HYBRID_LF_CELT_TAIL_BYTES`] tail left over: at 10 ms and
     /// 24 kb/s stereo (30 bytes) that is 26 bytes for the layer that
     /// carries the whole signal instead of 17.
-    /// A frame carrying §4.5.1 redundancy keeps the working tail: the
-    /// redundancy symbols need the §4.5.1.1 37-bit window open past
-    /// the SILK layer.
+    ///
+    /// A frame carrying §4.5.1 redundancy leaves the slightly longer
+    /// [`HYBRID_LF_REDUNDANT_CELT_TAIL_BYTES`]: the decoder shrinks its
+    /// range-coder buffer to the main layer (§4.5.1.3) after reading
+    /// the redundancy symbols, and this crate's decoder refuses a
+    /// shrink below the bytes it has already read ahead.
     fn for_frame(configured_share: f64, hf_fraction: f64, red_bytes: usize) -> Self {
-        if red_bytes == 0 && hf_fraction < HYBRID_LF_ONLY_HF_FRACTION {
+        if hf_fraction < HYBRID_LF_ONLY_HF_FRACTION {
             Self {
                 share: HYBRID_LF_SILK_SHARE.max(configured_share),
-                celt_tail: HYBRID_LF_CELT_TAIL_BYTES,
+                celt_tail: if red_bytes == 0 {
+                    HYBRID_LF_CELT_TAIL_BYTES
+                } else {
+                    HYBRID_LF_REDUNDANT_CELT_TAIL_BYTES
+                },
             }
         } else {
             Self {
@@ -572,19 +596,66 @@ impl LayerSplit {
     }
 }
 
-/// Fraction of a 48 kHz frame's energy above the SILK band: the
-/// input's mean square against its decimated (0–8 kHz) version's.
-fn hf_fraction(pcm48: &[f64], pcm16: &[f32]) -> f64 {
-    let e48 = pcm48.iter().map(|v| v * v).sum::<f64>() / pcm48.len().max(1) as f64;
-    let e16 = pcm16
-        .iter()
-        .map(|&v| (f64::from(v) * 32_768.0).powi(2))
-        .sum::<f64>()
-        / pcm16.len().max(1) as f64;
-    if e48 <= 0.0 {
+/// Half-length of the [`hf_fraction`] high-pass (taps `2·H + 1`).
+const HF_PROBE_HALF_TAPS: usize = 31;
+
+/// Cutoff (Hz) of the [`hf_fraction`] high-pass: the transition of
+/// its Hann-windowed design spans about 5.5–8.5 kHz, and everything
+/// below 4 kHz is ≥ 44 dB down.
+const HF_PROBE_CUTOFF_HZ: f64 = 7_000.0;
+
+/// The [`hf_fraction`] high-pass taps (spectral inversion of a
+/// Hann-windowed sinc low-pass).
+fn hf_probe_taps() -> &'static [f64] {
+    static TAPS: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
+    TAPS.get_or_init(|| {
+        let h = HF_PROBE_HALF_TAPS as f64;
+        let fc = HF_PROBE_CUTOFF_HZ / 48_000.0;
+        let mut lp: Vec<f64> = (0..=2 * HF_PROBE_HALF_TAPS)
+            .map(|i| {
+                let x = i as f64 - h;
+                let sinc = if x == 0.0 {
+                    2.0 * fc
+                } else {
+                    (std::f64::consts::TAU * fc * x).sin() / (std::f64::consts::PI * x)
+                };
+                let w = 0.5 + 0.5 * (std::f64::consts::PI * x / (h + 1.0)).cos();
+                sinc * w
+            })
+            .collect();
+        let sum: f64 = lp.iter().sum();
+        for v in lp.iter_mut() {
+            *v = -*v / sum;
+        }
+        lp[HF_PROBE_HALF_TAPS] += 1.0;
+        lp
+    })
+}
+
+/// Fraction of a 48 kHz frame's energy above the SILK band (8 kHz),
+/// per channel of `channels` interleaved, summed: the frame through a
+/// fixed high-pass ([`hf_probe_taps`]) against the frame itself, both
+/// over the samples where the filter has full support.
+fn hf_fraction(pcm48: &[f64], channels: usize) -> f64 {
+    let taps = hf_probe_taps();
+    let n = pcm48.len() / channels.max(1);
+    let (mut e_all, mut e_hf) = (0.0f64, 0.0f64);
+    for c in 0..channels {
+        let x = |i: usize| pcm48[i * channels + c];
+        for i in taps.len() - 1..n {
+            let mut acc = 0.0;
+            for (k, &t) in taps.iter().enumerate() {
+                acc += t * x(i - k);
+            }
+            e_hf += acc * acc;
+            let v = x(i - HF_PROBE_HALF_TAPS);
+            e_all += v * v;
+        }
+    }
+    if e_all <= 0.0 {
         return 0.0;
     }
-    ((e48 - e16) / e48).clamp(0.0, 1.0)
+    (e_hf / e_all).clamp(0.0, 1.0)
 }
 
 /// A mono Hybrid packet encoder (configs 12–15: SWB/FB × 10/20 ms).
@@ -815,8 +886,7 @@ impl HybridEncoderMono {
             return Ok(marker);
         }
         let hard = self.analyzer.hard_ceiling();
-        let split =
-            LayerSplit::for_frame(self.silk_share, hf_fraction(&pcm48, &pcm16), plan.bytes());
+        let split = LayerSplit::for_frame(self.silk_share, hf_fraction(&pcm48, 1), plan.bytes());
         let silk_target = silk_share_target(elected_payload_bytes, plan.bytes(), split, hard);
         let retry = (hard && self.pending_fec.is_some()).then(|| self.clone());
         let (mut toc, mut re) = self.elect_silk_layer(&pcm16, silk_target)?;
@@ -1304,9 +1374,7 @@ impl HybridEncoderStereo {
             return Ok(marker);
         }
         let hard = self.mid.hard_ceiling();
-        let lr16: Vec<f32> = l16.iter().chain(&r16).copied().collect();
-        let split =
-            LayerSplit::for_frame(self.silk_share, hf_fraction(&pcm48, &lr16), plan.bytes());
+        let split = LayerSplit::for_frame(self.silk_share, hf_fraction(&pcm48, 2), plan.bytes());
         let silk_target = silk_share_target(elected_payload_bytes, plan.bytes(), split, hard);
         let retry = (hard && self.pending_fec.is_some()).then(|| self.clone());
         let (mut toc, mut re) = self.elect_silk_layer(&l16, &r16, silk_target)?;
@@ -1741,6 +1809,49 @@ impl HybridEncoderStereo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// §4.5.1.1: a planned redundant frame whose SILK layer leaves
+    /// fewer than 37 bits is refused (the decoder could not read its
+    /// flag), never silently dropped; with the window open the same
+    /// plan is carried.
+    #[test]
+    fn redundancy_without_the_37_bit_window_is_refused() {
+        let pcm: Vec<i16> = (0..960)
+            .map(|i| (8_000.0 * (i as f64 * 0.05).sin()) as i16)
+            .collect();
+        let mut enc = HybridEncoderMono::new(Bandwidth::Fb, 200).unwrap();
+        let pcm16 = enc.decimate(&pcm);
+        let (toc, re) = enc.encode_silk_layer(&pcm16).unwrap();
+        let silk_bytes = (re.tell() as usize).div_ceil(8);
+        let red = REDUNDANT_FRAME_MIN_BYTES + 8;
+        // 2 bytes past SILK + redundancy: < 37 bits for the flag.
+        let mut tight = enc.clone();
+        let r = tight.finish_with_celt(
+            &pcm,
+            toc,
+            re.clone(),
+            silk_bytes + red + 2,
+            RedundancyPlan::End { bytes: red },
+        );
+        assert!(r.is_err(), "closed window must refuse the plan");
+        let r = enc.finish_with_celt(
+            &pcm,
+            toc,
+            re,
+            silk_bytes + red + HYBRID_MIN_CELT_TAIL_BYTES,
+            RedundancyPlan::End { bytes: red },
+        );
+        let packet = r.expect("open window carries the plan");
+        let mut dec = crate::decoder::OpusDecoder::new();
+        let out = dec.decode_packet(&packet).unwrap();
+        assert_eq!(out.samples_per_channel(), 960);
+        // §6: the final range XORs in the redundant frame's — the
+        // decoder read it.
+        let main = enc.celt.frame_rng();
+        let redundant = enc.celt.redundant_rng();
+        assert_ne!(redundant, 0);
+        assert_eq!(dec.final_range(), main ^ redundant);
+    }
 
     #[test]
     fn decimator_peak_sits_near_82_samples() {
