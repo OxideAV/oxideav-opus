@@ -58,6 +58,12 @@ All notable changes to `oxideav-opus` are recorded here.
   gain per frame, cheaper stereo weights), and a 7-byte stereo SILK
   packet narrows to NB. Concealed frames in the forced-budget census
   fell from 31% to 0.7%.
+- SILK noise shaping is rate-dependent: the RFC 6716 §5.2.3.3
+  analysis/synthesis chirp spread is kept exactly up to 32 kb/s per
+  SILK channel (byte-identical output) and narrows smoothly to none at
+  56 kb/s. Waveform SNR at 64–96 kb/s gains 3–15 dB on music and tonal
+  content and about 6 dB on speech, with equal or better spectral
+  distortion.
 - SILK input decimators are phase-equalised against the decoder's
   resampler, so SILK-only streams land within 0.5 samples of the
   declared 120-sample delay (was up to 1.5).
