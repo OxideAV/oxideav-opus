@@ -32,6 +32,8 @@
 //! library source is consulted.
 
 use crate::Error;
+use crate::range_encoder::RangeEncoder;
+use crate::silk_frame::{SignalType, SilkFrameHeader};
 use crate::silk_lsf_recon::{NlsfReconstructed, cb1_q8, ihmw_w_q9_for};
 use crate::silk_lsf_stabilize::NlsfStabilized;
 use crate::silk_lsf_stage2::{D_LPC_MAX, LsfStage2};
@@ -139,6 +141,87 @@ pub fn quantize_nlsf(
     best.ok_or(Error::MalformedPacket)
 }
 
+/// Rate-constrained §4.2.7.5 quantisation for a frame of signal type
+/// `signal_type` (which selects the §4.2.7.5.1 stage-1 PDF): every
+/// stage-1 candidate is quantised with the rate-aware stage-2 walk
+/// ([`LsfStage2::quantize_rd`]) and scored on
+/// `weighted error + lambda · bits` (stage-1 plus stage-2 symbols).
+/// `lambda` is in the units of [`NlsfQuantized::weighted_err`] per
+/// bit; `lambda = +inf` returns the cheapest index set (fewest bits,
+/// ties broken on the error). The search is an encoder freedom: any
+/// in-range index set decodes.
+pub(crate) fn quantize_nlsf_rd(
+    bandwidth: Bandwidth,
+    target_nlsf_q15: &[i16],
+    signal_type: SignalType,
+    lambda: f64,
+) -> Result<NlsfQuantized, Error> {
+    let d_lpc = cb1_q8(bandwidth, 0)?.len();
+    if target_nlsf_q15.len() != d_lpc {
+        return Err(Error::MalformedPacket);
+    }
+    let mut best: Option<(f64, f64, NlsfQuantized)> = None;
+    for i1 in 0..32u8 {
+        let cb = cb1_q8(bandwidth, i1)?;
+        let w_q9 = ihmw_w_q9_for(bandwidth, i1)?;
+        let mut res_target = [0i32; D_LPC_MAX];
+        // A res_Q10 error e moves NLSF[k] by e·2^14 / w_Q9[k]: its
+        // weighted squared error is e² · 2^28 / w_Q9[k].
+        let mut scale = [0f64; D_LPC_MAX];
+        for k in 0..d_lpc {
+            let diff = target_nlsf_q15[k] as i64 - ((cb[k] as i64) << 7);
+            res_target[k] = ((diff * w_q9[k] as i64 + (1 << 13)) >> 14) as i32;
+            scale[k] = f64::from(1u32 << 28) / f64::from(w_q9[k].max(1));
+        }
+        let stage2 =
+            LsfStage2::quantize_rd(bandwidth, i1, &res_target[..d_lpc], &scale[..d_lpc], lambda)?;
+        let recon = NlsfReconstructed::from_stage1_and_stage2(bandwidth, i1, &stage2)?;
+        let stab = NlsfStabilized::from_reconstructed(bandwidth, &recon)?;
+        let mut err: u64 = 0;
+        for (k, (&r, &t)) in stab.nlsf_q15().iter().zip(target_nlsf_q15).enumerate() {
+            let d = r as i64 - t as i64;
+            err += (d * d) as u64 * w_q9[k] as u64;
+        }
+        let bits = stage1_cost_bits(bandwidth, signal_type, i1)?
+            + LsfStage2::cost_bits(bandwidth, i1, stage2.i2())?;
+        let (key, tie) = if lambda.is_infinite() {
+            (bits, err as f64)
+        } else {
+            (err as f64 + lambda * bits, bits)
+        };
+        if best
+            .as_ref()
+            .is_none_or(|(k, t, _)| key < *k || (key == *k && tie < *t))
+        {
+            let mut i2 = [0i8; D_LPC_MAX];
+            i2[..d_lpc].copy_from_slice(stage2.i2());
+            let mut nlsf = [0i16; D_LPC_MAX];
+            nlsf[..d_lpc].copy_from_slice(stab.nlsf_q15());
+            best = Some((
+                key,
+                tie,
+                NlsfQuantized {
+                    lsf_stage1: i1,
+                    i2,
+                    d_lpc,
+                    nlsf_q15: nlsf,
+                    weighted_err: err,
+                },
+            ));
+        }
+    }
+    best.map(|(_, _, q)| q).ok_or(Error::MalformedPacket)
+}
+
+/// Bits the §4.2.7.5.1 stage-1 symbol `i1` costs for `signal_type`,
+/// measured on a scratch range coder (1/8-bit resolution).
+fn stage1_cost_bits(bandwidth: Bandwidth, signal_type: SignalType, i1: u8) -> Result<f64, Error> {
+    let mut re = RangeEncoder::new();
+    let before = re.tell_frac();
+    SilkFrameHeader::encode_lsf_stage1(&mut re, bandwidth, signal_type, i1)?;
+    Ok(f64::from(re.tell_frac() - before) / 8.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,6 +270,49 @@ mod tests {
             for w in q.nlsf_q15().windows(2) {
                 assert!(w[0] < w[1]);
             }
+        }
+    }
+
+    /// The rate-weighted search trades error for bits monotonically:
+    /// growing `lambda` never costs more bits on the wire, and
+    /// `lambda = inf` codes an all-zero stage 2.
+    #[test]
+    fn rate_weighted_search_spends_fewer_bits() {
+        let wire_bits = |bw, q: &NlsfQuantized| {
+            let mut re = RangeEncoder::new();
+            SilkFrameHeader::encode_lsf_stage1(&mut re, bw, SignalType::Unvoiced, q.lsf_stage1)
+                .unwrap();
+            LsfStage2::encode(&mut re, bw, q.lsf_stage1, q.i2()).unwrap();
+            re.tell_frac()
+        };
+        for bw in [Bandwidth::Nb, Bandwidth::Wb] {
+            let d = cb1_q8(bw, 0).unwrap().len();
+            // A peaky two-resonance envelope (expensive to code).
+            let target: Vec<i16> = (0..d)
+                .map(|k| {
+                    let base = 32768 * (k + 1) / (d + 1);
+                    let pinch = if k == 2 || k == 3 { 600 } else { 0 };
+                    (base as i32 + if k == 2 { pinch } else { -pinch }) as i16
+                })
+                .collect();
+            let exact = quantize_nlsf(bw, &target).unwrap();
+            let mut prev_bits = wire_bits(bw, &exact);
+            let mut prev_err = 0;
+            for lambda in [1.0e8, 1.0e9, 1.0e10, 1.0e11, f64::INFINITY] {
+                let q = quantize_nlsf_rd(bw, &target, SignalType::Unvoiced, lambda).unwrap();
+                let bits = wire_bits(bw, &q);
+                assert!(
+                    bits <= prev_bits + 8,
+                    "{bw:?} λ={lambda}: {bits} > {prev_bits}"
+                );
+                assert!(q.weighted_err >= prev_err || lambda < 1.0e9);
+                prev_bits = bits;
+                prev_err = q.weighted_err;
+            }
+            let cheapest =
+                quantize_nlsf_rd(bw, &target, SignalType::Unvoiced, f64::INFINITY).unwrap();
+            assert!(cheapest.i2().iter().all(|&v| v == 0));
+            assert!(wire_bits(bw, &cheapest) < wire_bits(bw, &exact));
         }
     }
 

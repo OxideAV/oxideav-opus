@@ -76,7 +76,7 @@ use crate::silk_lsf_stage2::{D_LPC_NB_MB, D_LPC_WB};
 use crate::silk_lsf_to_lpc::LpcQ17;
 use crate::silk_ltp::{LTP_MAX_SUBFRAMES, LtpSymbols, contour_offsets, lag_range};
 use crate::silk_ltp_synth::LtpSynthState;
-use crate::silk_nlsf_quantize::quantize_nlsf;
+use crate::silk_nlsf_quantize::{quantize_nlsf, quantize_nlsf_rd};
 use crate::silk_nsq_del_dec::{MAX_DEL_DEC_STATES, quantize_excitation_frame_del_dec};
 use crate::silk_packet_encode::{StereoIntervalLbrr, StereoIntervalScripts};
 use crate::silk_pitch::{pitch_analysis, quantize_lag};
@@ -210,6 +210,61 @@ pub(crate) const MID_ONLY_SIDE_RMS: f64 = 1.0e-4;
 pub(crate) fn side_worth_coding(side_rms: f64, mid_rms: f64, pulse_target: f64) -> bool {
     let relative = (0.02 * TARGET_PULSE_RMS / pulse_target.max(1e-9)).clamp(0.02, 0.25);
     side_rms > MID_ONLY_SIDE_RMS.max(relative * mid_rms)
+}
+
+/// Deepest floor-encoding knob (see
+/// [`ChannelAnalyzer::set_pulse_target`]): a knob of
+/// `-FLOOR_DEPTH_MAX` or below codes the cheapest §4.2.7.5 index set.
+pub(crate) const FLOOR_DEPTH_MAX: f64 = 8.0;
+
+/// §4.2.7.5 NLSF rate weight (weighted-error units per bit) of floor
+/// knob `-1`; every further unit of depth quadruples it.
+const FLOOR_NLSF_LAMBDA_BASE: f64 = 5.0e8;
+
+/// RFC 6716 Table 6 stage-1 PDF of the §4.2.7.1 stereo weights
+/// (`/256`), for the floor encoding's rate-aware weight choice.
+const STEREO_STAGE1_PDF: [u8; 25] = [
+    7, 2, 1, 1, 1, 10, 24, 8, 1, 1, 3, 23, 92, 23, 3, 1, 1, 8, 24, 10, 1, 1, 1, 2, 7,
+];
+
+/// The §4.2.7.3 frame types a deeper floor encoding chooses among,
+/// with their symbol cost in bits (Table 9: VAD set → unvoiced low
+/// 24/256, high 74/256; VAD clear → inactive low 26/256, high
+/// 230/256).
+const FLOOR_FRAME_TYPES: [(SignalType, QuantizationOffsetType, f64); 4] = [
+    (SignalType::Unvoiced, QuantizationOffsetType::Low, 3.415),
+    (SignalType::Unvoiced, QuantizationOffsetType::High, 1.790),
+    (SignalType::Inactive, QuantizationOffsetType::Low, 3.300),
+    (SignalType::Inactive, QuantizationOffsetType::High, 0.154),
+];
+
+/// Log-gain steps (§4.2.7.4, ~1.37 dB each) that offset the high
+/// quantization offset's 2.4× louder pulse-less excitation (Table 53:
+/// 60 vs 25 for unvoiced / inactive frames).
+const FLOOR_HIGH_OFFSET_STEPS: u8 = 6;
+
+/// RFC 6716 Table 11 gain-MSB PDFs (`/256`) for inactive and unvoiced
+/// frames.
+const GAIN_MSB_PDF_INACTIVE: [u8; 8] = [32, 112, 68, 29, 12, 1, 1, 1];
+const GAIN_MSB_PDF_UNVOICED: [u8; 8] = [2, 17, 45, 60, 62, 47, 19, 4];
+
+/// Rate weight (squared Q13 weight error per bit) of the floor
+/// encoding's §4.2.7.1 stage-1 choice.
+const FLOOR_STEREO_WEIGHT_LAMBDA: f64 = 1.0e6;
+
+/// Bisection steps of the floor-depth search (see [`elect_by_size`]).
+const FLOOR_BISECTION_STEPS: usize = 5;
+
+/// The NLSF rate weight of a floor knob `q <= 0` (`0` → none, the
+/// distortion-only quantiser).
+fn floor_nlsf_lambda(q: f64) -> f64 {
+    if q >= 0.0 {
+        0.0
+    } else if q <= -FLOOR_DEPTH_MAX {
+        f64::INFINITY
+    } else {
+        FLOOR_NLSF_LAMBDA_BASE * 4f64.powf(-q - 1.0)
+    }
 }
 
 /// Time constant of each of the two cascaded one-pole low-passes that
@@ -356,6 +411,8 @@ struct FrontKey {
     prev_lag: Option<i32>,
     force_unvoiced: bool,
     ltp_capped: bool,
+    /// Bit pattern of the floor NLSF rate weight.
+    floor_lambda: u64,
 }
 
 /// The rate-independent half of one frame's analysis.
@@ -498,6 +555,9 @@ pub struct ChannelAnalyzer {
     /// The floor encoding is selected (see
     /// [`Self::set_pulse_target`]).
     floor_encoding: bool,
+    /// The floor encoding's §4.2.7.5 NLSF rate weight (`0` = the
+    /// distortion-only quantiser; see [`floor_nlsf_lambda`]).
+    floor_nlsf_lambda: f64,
     /// The stream has a hard packet-size ceiling (hard CBR): the
     /// floor encoding may be used.
     hard_ceiling: bool,
@@ -548,6 +608,7 @@ impl ChannelAnalyzer {
             pulse_rms: TARGET_PULSE_RMS,
             rate_control: false,
             floor_encoding: false,
+            floor_nlsf_lambda: 0.0,
             hard_ceiling: false,
             force_unvoiced: false,
             nsq_states: 1,
@@ -704,6 +765,55 @@ impl ChannelAnalyzer {
         self.floor_encoding
     }
 
+    /// §4.2.7.1 stereo weights for a frame coded with this (mid)
+    /// analyzer's settings: nearest weights ordinarily; under a deeper
+    /// floor encoding the stage-1 index also pays for its bits (Table 6
+    /// spends 1.5 bits on the near-zero row and up to 8 elsewhere —
+    /// the floor codes the side channel not at all, so the weights only
+    /// steer the decoder's mid-to-side prediction).
+    pub(crate) fn quantize_stereo_weights(
+        &self,
+        target: StereoPredictionWeights,
+    ) -> StereoWeightSymbols {
+        if self.floor_nlsf_lambda <= 0.0 {
+            return StereoWeightSymbols::quantize(target);
+        }
+        let lambda = if self.floor_nlsf_lambda.is_finite() {
+            FLOOR_STEREO_WEIGHT_LAMBDA
+        } else {
+            f64::INFINITY
+        };
+        let mut best: Option<(f64, f64, StereoWeightSymbols)> = None;
+        for n in 0..=24u8 {
+            let bits = (256.0 / f64::from(STEREO_STAGE1_PDF[usize::from(n)])).log2();
+            for i0 in 0..=2u8 {
+                for i1 in 0..=4u8 {
+                    for i2 in 0..=2u8 {
+                        for i3 in 0..=4u8 {
+                            let cand = StereoWeightSymbols { n, i0, i1, i2, i3 };
+                            let w = cand.weights();
+                            let e0 = f64::from(w.w0_q13 - target.w0_q13);
+                            let e1 = f64::from(w.w1_q13 - target.w1_q13);
+                            let err = e0 * e0 + e1 * e1;
+                            let (key, tie) = if lambda.is_infinite() {
+                                (bits, err)
+                            } else {
+                                (err + lambda * bits, bits)
+                            };
+                            if best
+                                .as_ref()
+                                .is_none_or(|(k, t, _)| key < *k || (key == *k && tie < *t))
+                            {
+                                best = Some((key, tie, cand));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        best.map_or_else(|| StereoWeightSymbols::quantize(target), |(_, _, c)| c)
+    }
+
     /// The current excitation-pulse RMS target — the SILK-layer
     /// quantization-rate knob (higher → finer excitation → more bits).
     #[must_use]
@@ -719,13 +829,24 @@ impl ChannelAnalyzer {
     /// A target of zero (or below) selects the **floor encoding**: no
     /// excitation pulses at all, with the gains lowered until the
     /// decoder's pulse-less output is no louder than the input. It is
-    /// the smallest packet the frame's side information allows — what
-    /// the rate election falls back to when every ordinary attempt
-    /// overshoots its byte target.
+    /// the smallest packet the frame's side information allows at full
+    /// side-information precision — what the rate election falls back
+    /// to when every ordinary attempt overshoots its byte target.
+    /// Negative targets select deeper floors that also economise on
+    /// the side information: a rate-weighted §4.2.7.5 NLSF choice
+    /// (weight growing 4× per unit of depth, the cheapest index set
+    /// from `-8` down), one gain for the whole frame, the cheapest
+    /// §4.2.7.3 frame type and, on a stereo mid channel, cheap
+    /// §4.2.7.1 weights.
     pub fn set_pulse_target(&mut self, rms: f64) {
         self.pulse_rms = rms.clamp(PULSE_TARGET_MIN, PULSE_TARGET_MAX);
         self.rate_control = true;
         self.floor_encoding = rms <= 0.0 && self.hard_ceiling;
+        self.floor_nlsf_lambda = if self.floor_encoding {
+            floor_nlsf_lambda(rms)
+        } else {
+            0.0
+        };
     }
 
     /// Arm the §5.2.3.8 delayed-decision noise shaping quantiser with
@@ -769,6 +890,7 @@ impl ChannelAnalyzer {
             prev_lag: self.prev_lag,
             force_unvoiced: self.force_unvoiced,
             ltp_capped,
+            floor_lambda: self.floor_nlsf_lambda.to_bits(),
         };
         if let Ok(cache) = self.front_cache.lock()
             && let Some((_, hit)) = cache.iter().find(|(k, _)| *k == key)
@@ -833,7 +955,18 @@ impl ChannelAnalyzer {
         };
 
         // ---- 2. NLSF quantisation (§4.2.7.5) + decoder LPC. ----
-        let nq = quantize_nlsf(self.bandwidth, &nlsf_target)?;
+        let nq = if self.floor_nlsf_lambda > 0.0 {
+            // The deeper floor encodings (unvoiced by construction)
+            // spend fewer bits on the envelope.
+            quantize_nlsf_rd(
+                self.bandwidth,
+                &nlsf_target,
+                SignalType::Unvoiced,
+                self.floor_nlsf_lambda,
+            )?
+        } else {
+            quantize_nlsf(self.bandwidth, &nlsf_target)?
+        };
         let lpc_hat = LpcQ17::from_nlsf(self.bandwidth, nq.nlsf_q15())?
             .range_limited()
             .prediction_gain_limited();
@@ -1196,8 +1329,20 @@ impl ChannelAnalyzer {
         let input_rms = (input_energy / frame_len as f64).sqrt();
         let desired_first = desired;
         let mut attempt = 0usize;
-        let (gain_symbols, gains, gains_q16_arr, quantized, lcg_seed, ltp_after, lpc_after) = loop {
+        let (
+            gain_symbols,
+            gains,
+            gains_q16_arr,
+            quantized,
+            lcg_seed,
+            ltp_after,
+            lpc_after,
+            signal_type,
+            qoff,
+        ) = loop {
             let mut desired = desired_first;
+            let mut frame_signal = signal_type;
+            let mut qoff = QuantizationOffsetType::Low;
             if self.floor_encoding {
                 // No pulses: the output is the decoder's own pulse-less
                 // noise through the synthesis filters, and only the
@@ -1217,8 +1362,67 @@ impl ChannelAnalyzer {
             if first_subframe_is_independent && let Some(prev) = self.prev_log_gain {
                 desired[0] = desired[0].max(prev.saturating_sub(16));
             }
+            if self.floor_nlsf_lambda > 0.0 {
+                // Deeper floors code one gain for the whole frame: every
+                // later subframe is then the cheapest §4.2.7.4 delta
+                // symbol (no change, 1 bit) instead of a walk that can
+                // cost 5–8 bits a step. The independent first gain
+                // keeps its §4.2.7.4 clamp (`prev - 16`) honoured.
+                let n = num_subframes as u32;
+                let sum: u32 = desired[..num_subframes].iter().map(|&d| u32::from(d)).sum();
+                let flat = ((sum + n / 2) / n) as u8;
+                let flat = flat.max(desired[0].min(if first_subframe_is_independent {
+                    self.prev_log_gain.map_or(0, |p| p.saturating_sub(16))
+                } else {
+                    0
+                }));
+                for d in desired.iter_mut().take(num_subframes) {
+                    *d = flat;
+                }
+                // ... and codes the §4.2.7.3 frame type whose symbol
+                // plus §4.2.7.4 gain MSB is cheapest. A pulse-less
+                // unvoiced frame and an inactive one decode alike
+                // (same Table 53 offsets, no LTP); the high offset
+                // (2.4× the low one) moves the gain down to match.
+                if !voiced {
+                    let floor = if first_subframe_is_independent {
+                        self.prev_log_gain.map_or(0, |p| p.saturating_sub(16))
+                    } else {
+                        0
+                    };
+                    let mut best = (f64::INFINITY, frame_signal, qoff, flat);
+                    for &(sig, q, type_bits) in &FLOOR_FRAME_TYPES {
+                        let g = match q {
+                            QuantizationOffsetType::Low => flat,
+                            QuantizationOffsetType::High => {
+                                flat.saturating_sub(FLOOR_HIGH_OFFSET_STEPS)
+                            }
+                        }
+                        .max(floor.min(flat));
+                        let msb = usize::from(g >> 3).min(7);
+                        let pdf = if sig == SignalType::Inactive {
+                            &GAIN_MSB_PDF_INACTIVE
+                        } else {
+                            &GAIN_MSB_PDF_UNVOICED
+                        };
+                        let bits = type_bits
+                            + if first_subframe_is_independent {
+                                (256.0 / f64::from(pdf[msb])).log2()
+                            } else {
+                                0.0
+                            };
+                        if bits < best.0 {
+                            best = (bits, sig, q, g);
+                        }
+                    }
+                    (_, frame_signal, qoff, _) = best;
+                    for d in desired.iter_mut().take(num_subframes) {
+                        *d = best.3;
+                    }
+                }
+            }
             let gains_cfg = SubframeGainsConfig {
-                signal_type,
+                signal_type: frame_signal,
                 num_subframes: num_subframes as u8,
                 first_subframe_is_independent,
                 previous_log_gain: if first_in_packet {
@@ -1245,8 +1449,8 @@ impl ChannelAnalyzer {
                 let single = quantize_excitation_frame(
                     self.bandwidth,
                     frame_size,
-                    signal_type,
-                    QuantizationOffsetType::Low,
+                    frame_signal,
+                    qoff,
                     0,
                     &gains_q16_arr[..num_subframes],
                     a_q12,
@@ -1261,8 +1465,8 @@ impl ChannelAnalyzer {
                 let dd = quantize_excitation_frame_del_dec(
                     self.bandwidth,
                     frame_size,
-                    signal_type,
-                    QuantizationOffsetType::Low,
+                    frame_signal,
+                    qoff,
                     0,
                     self.nsq_states,
                     &gains_q16_arr[..num_subframes],
@@ -1284,8 +1488,8 @@ impl ChannelAnalyzer {
                 let single = quantize_excitation_frame(
                     self.bandwidth,
                     frame_size,
-                    signal_type,
-                    QuantizationOffsetType::Low,
+                    frame_signal,
+                    qoff,
                     0,
                     &gains_q16_arr[..num_subframes],
                     a_q12,
@@ -1313,6 +1517,8 @@ impl ChannelAnalyzer {
                     seed,
                     ltp_after,
                     lpc_after,
+                    frame_signal,
+                    qoff,
                 );
             }
             attempt += 1;
@@ -1380,13 +1586,11 @@ impl ChannelAnalyzer {
                 // Unvoiced = 2, Voiced = 4. Types >= 2 set the §4.2.3
                 // VAD flag; the signal-derived activity decision above
                 // selects Inactive for silent frames.
-                frame_type: if voiced {
-                    4
-                } else if active {
-                    2
-                } else {
-                    0
-                },
+                frame_type: match signal_type {
+                    SignalType::Voiced => 4,
+                    SignalType::Unvoiced => 2,
+                    SignalType::Inactive => 0,
+                } + u8::from(qoff == QuantizationOffsetType::High),
             },
             gains: gain_symbols,
             lsf_stage1: nq.lsf_stage1,
@@ -2239,7 +2443,7 @@ impl SilkEncoderStereo {
                 self.prev_mid,
                 mid_next,
             )?;
-            let weight_symbols = StereoWeightSymbols::quantize(StereoPredictionWeights {
+            let weight_symbols = self.mid.quantize_stereo_weights(StereoPredictionWeights {
                 w0_q13: target.w0_q13,
                 w1_q13: target.w1_q13,
             });
@@ -2548,12 +2752,35 @@ where
     }
     if best_under.is_none() && hard_ceiling {
         // Every attempt overshot a hard ceiling: the floor encoding
-        // (knob value 0) is the smallest packet the content allows.
-        let mut cand = state.clone();
-        if let Ok((product, size_bytes, _)) = encode(&mut cand, 0.0)
-            && smallest.as_ref().is_none_or(|(_, _, b)| size_bytes < *b)
+        // (knob 0) is the smallest packet the content allows at full
+        // envelope precision. Deeper floors (knob < 0) trade §4.2.7.5
+        // envelope precision for bits, down to the cheapest index set
+        // at `-FLOOR_DEPTH_MAX`; when that fits, the shallowest depth
+        // that still fits is bisected for.
+        let try_depth = |q: f64, smallest: &mut Option<(S, T, usize)>| -> Option<bool> {
+            let mut cand = state.clone();
+            let (product, size_bytes, _) = encode(&mut cand, q).ok()?;
+            let fits = size_bytes <= target_bytes;
+            if fits || smallest.as_ref().is_none_or(|(_, _, b)| size_bytes < *b) {
+                *smallest = Some((cand, product, size_bytes));
+            }
+            Some(fits)
+        };
+        if try_depth(0.0, &mut smallest) != Some(true)
+            && try_depth(-FLOOR_DEPTH_MAX, &mut smallest) == Some(true)
         {
-            smallest = Some((cand, product, size_bytes));
+            let (mut shallow, mut deep) = (0.0f64, -FLOOR_DEPTH_MAX);
+            for _ in 0..FLOOR_BISECTION_STEPS {
+                let mid = 0.5 * (shallow + deep);
+                let mut probe = None;
+                match try_depth(mid, &mut probe) {
+                    Some(true) => {
+                        deep = mid;
+                        smallest = probe;
+                    }
+                    _ => shallow = mid,
+                }
+            }
         }
     }
     best_under

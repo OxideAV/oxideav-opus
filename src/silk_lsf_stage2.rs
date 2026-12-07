@@ -764,6 +764,100 @@ impl LsfStage2 {
     pub fn res_q10(&self) -> &[i32] {
         &self.res_q10[..self.len()]
     }
+
+    /// Cost in bits of the `d_LPC` stage-2 indices `i2` under stage-1
+    /// index `lsf_stage1` — the information content of the symbols
+    /// [`Self::encode`] would write (the base symbol, plus the
+    /// Table 19 extension for `|I2[k]| >= 4`).
+    pub(crate) fn cost_bits(bandwidth: Bandwidth, lsf_stage1: u8, i2: &[i8]) -> Result<f64, Error> {
+        let tables = StageTables::for_bandwidth(bandwidth, lsf_stage1)?;
+        if i2.len() != tables.d_lpc {
+            return Err(Error::MalformedPacket);
+        }
+        Ok(i2
+            .iter()
+            .enumerate()
+            .map(|(k, &v)| index_cost_bits(&tables, k, i32::from(v)))
+            .sum())
+    }
+
+    /// Rate-constrained variant of [`Self::quantize`]: the same
+    /// backwards walk, but each index minimises
+    /// `scale[k] · (res error)² + lambda · bits(I2[k])` over a wider
+    /// candidate window (always including zero, the most probable
+    /// symbol of every Table 15 / 16 PDF). `scale[k]` converts a
+    /// `res_Q10` error into the caller's distortion units; `lambda =
+    /// +inf` codes the cheapest symbols outright (all zero).
+    pub(crate) fn quantize_rd(
+        bandwidth: Bandwidth,
+        lsf_stage1: u8,
+        res_target_q10: &[i32],
+        scale: &[f64],
+        lambda: f64,
+    ) -> Result<Self, Error> {
+        let tables = StageTables::for_bandwidth(bandwidth, lsf_stage1)?;
+        let d_lpc = tables.d_lpc;
+        if res_target_q10.len() != d_lpc || scale.len() != d_lpc {
+            return Err(Error::MalformedPacket);
+        }
+        let qstep = tables.qstep;
+        let q_contrib = |i2: i32| -> i32 { (((i2 << 10) - i2.signum() * 102) * qstep) >> 16 };
+        let mut i2 = [0i8; D_LPC_MAX];
+        let mut res_q10 = [0i32; D_LPC_MAX];
+        for k in (0..d_lpc).rev() {
+            let pred_contrib = if k + 1 < d_lpc {
+                let pred_q8 = pred_weight(
+                    (tables.weight_list_0, tables.weight_list_1),
+                    tables.pred_weight_select_row,
+                    k,
+                );
+                (res_q10[k + 1] * pred_q8) >> 8
+            } else {
+                0
+            };
+            let want = res_target_q10[k] - pred_contrib;
+            let chosen = if lambda.is_infinite() {
+                0
+            } else {
+                let seed = (((want as i64) << 16) / ((qstep as i64) << 10)) as i32;
+                let mut best = (0i32, f64::INFINITY);
+                let lo = (seed - 1).clamp(-10, 0);
+                let hi = (seed + 1).clamp(0, 10);
+                for c in lo..=hi {
+                    let e = f64::from(q_contrib(c) - want);
+                    let cost = scale[k] * e * e + lambda * index_cost_bits(&tables, k, c);
+                    if cost < best.1 {
+                        best = (c, cost);
+                    }
+                }
+                best.0
+            };
+            i2[k] = chosen as i8;
+            res_q10[k] = pred_contrib + q_contrib(chosen);
+        }
+        Ok(Self {
+            len: d_lpc as u8,
+            i2,
+            res_q10,
+        })
+    }
+}
+
+/// Information content (bits) of stage-2 index `idx` at coefficient
+/// `k` (base symbol, plus the Table 19 extension past ±3).
+fn index_cost_bits(tables: &StageTables, k: usize, idx: i32) -> f64 {
+    let symbol_bits = |icdf: &[u8], s: usize| -> f64 {
+        let hi = if s == 0 { 256 } else { u32::from(icdf[s - 1]) };
+        let p = hi - u32::from(icdf[s]);
+        (256.0 / f64::from(p.max(1))).log2()
+    };
+    let icdf = (tables.icdf_lookup)(tables.select_row[k]);
+    if idx.abs() >= 4 {
+        let base = if idx > 0 { 8 } else { 0 };
+        symbol_bits(icdf, base) + symbol_bits(STAGE2_EXTENSION_ICDF, (idx.abs() - 4) as usize)
+    } else {
+        symbol_bits(icdf, (idx + 4) as usize)
+    }
 }
 
 /// Resolve the Q8 prediction weight for coefficient `k` (`0..d_LPC-1`)
