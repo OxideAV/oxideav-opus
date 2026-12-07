@@ -33,6 +33,37 @@ use crate::Error;
 use crate::framing_self_delim::parse_self_delimited;
 use crate::opus_head::{ChannelMappingTable, OpusHead};
 
+/// The audio data packet size RFC 7845 §6 expects every implementation
+/// to handle, per Opus stream: 61,440 octets.
+///
+/// §6 derives it from 120 ms of 20 ms stereo CELT frames
+/// ((7,664 × 8 − 2) octets for the 8 streams of the largest family-1
+/// layout, rounded up to a multiple of 1,024). See
+/// [`ogg_audio_packet_limit`].
+pub const MAX_AUDIO_PACKET_BYTES_PER_STREAM: usize = 61_440;
+
+/// The RFC 7845 §6 size limit for one Ogg Opus audio data packet
+/// carrying `stream_count` Opus streams: 61,440 octets per stream
+/// ([`MAX_AUDIO_PACKET_BYTES_PER_STREAM`] × `N`; a zero count is
+/// treated as one stream).
+///
+/// §6: "Demuxers SHOULD treat audio data packets as invalid (treat them
+/// as if they were malformed Opus packets with an invalid TOC sequence)
+/// if they are larger than 61,440 octets per Opus stream, unless they
+/// have a specific reason for allowing extra padding", and "MUST avoid
+/// attempting to allocate excessive amounts of memory when presented
+/// with a very large packet". Such a packet necessarily carries more
+/// padding than CBR needs.
+///
+/// This is a demuxer-side check: the decoders here accept any packet
+/// RFC 6716 allows, whatever its size. A demuxer reassembling a packet
+/// from Ogg pages can stop buffering once it passes this limit, drop
+/// the packet, and conceal it like a malformed one
+/// ([`MultistreamDecoder::conceal_loss`]).
+pub fn ogg_audio_packet_limit(stream_count: u8) -> usize {
+    MAX_AUDIO_PACKET_BYTES_PER_STREAM * usize::from(stream_count.max(1))
+}
+
 /// One stream's raw Opus packet bytes within a multistream packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

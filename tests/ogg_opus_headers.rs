@@ -93,3 +93,85 @@ fn header_packets_are_not_interchangeable() {
         assert!(OpusTags::parse(&packets[0]).is_err(), "{name}");
     }
 }
+
+/// RFC 7845 §5.2: a comment header over 120 MB MAY be treated as
+/// invalid; `OpusTags::parse` does so before allocating anything.
+#[test]
+fn comment_header_size_cap() {
+    use oxideav_opus::opus_head::{OPUS_TAGS_MAX_LEN, OpusTagsError};
+    assert_eq!(OPUS_TAGS_MAX_LEN, 125_829_120);
+
+    // Exactly at the cap: a valid header padded with trailing data.
+    let mut tags = OpusTags::new("v".into(), vec!["A=b".into()], Vec::new())
+        .compose()
+        .unwrap();
+    let header_len = tags.len();
+    tags.resize(OPUS_TAGS_MAX_LEN, 0);
+    let parsed = OpusTags::parse(&tags).unwrap();
+    assert_eq!(parsed.comments, ["A=b"]);
+    assert_eq!(parsed.trailing.len(), OPUS_TAGS_MAX_LEN - header_len);
+    drop(parsed);
+
+    // One octet over: rejected.
+    tags.push(0);
+    assert_eq!(
+        OpusTags::parse(&tags),
+        Err(OpusTagsError::TooLarge {
+            len: OPUS_TAGS_MAX_LEN + 1
+        })
+    );
+}
+
+/// A small header claiming the largest comment count its bytes allow
+/// still parses (the count only bounds, never sizes, the allocation).
+#[test]
+fn comment_count_does_not_size_the_allocation() {
+    let mut tags = b"OpusTags".to_vec();
+    tags.extend_from_slice(&0u32.to_le_bytes());
+    let count = 100_000u32;
+    tags.extend_from_slice(&count.to_le_bytes());
+    for _ in 0..count {
+        tags.extend_from_slice(&0u32.to_le_bytes());
+    }
+    let parsed = OpusTags::parse(&tags).unwrap();
+    assert_eq!(parsed.comments.len(), count as usize);
+    assert!(parsed.comments.iter().all(String::is_empty));
+}
+
+/// RFC 7845 §6: 61,440 octets per Opus stream.
+#[test]
+fn audio_packet_size_limit() {
+    use oxideav_opus::multistream::{MAX_AUDIO_PACKET_BYTES_PER_STREAM, ogg_audio_packet_limit};
+    assert_eq!(MAX_AUDIO_PACKET_BYTES_PER_STREAM, 61_440);
+    assert_eq!(ogg_audio_packet_limit(0), 61_440);
+    assert_eq!(ogg_audio_packet_limit(1), 61_440);
+    assert_eq!(ogg_audio_packet_limit(8), 491_520);
+    assert_eq!(ogg_audio_packet_limit(255), 15_667_200);
+    // §6: the largest valid packet without padding, (61,298 * N - 2)
+    // octets, stays within the limit for every N.
+    for n in 1..=255u8 {
+        assert!(61_298 * usize::from(n) - 2 <= ogg_audio_packet_limit(n));
+    }
+    // The fixtures' packets all fit.
+    for (name, data) in fixtures() {
+        let packets = ogg_packets(&data);
+        let n = OpusHead::parse(&packets[0]).unwrap().mapping.stream_count;
+        for p in &packets[2..] {
+            assert!(p.len() <= ogg_audio_packet_limit(n), "{name}");
+        }
+    }
+}
+
+/// RFC 7845 §4.6 seek pre-roll: 80 ms, falling back to the stream start.
+#[test]
+fn seek_pre_roll() {
+    use oxideav_opus::opus_head::{PRE_ROLL_SAMPLES_48K, pre_roll_start};
+    assert_eq!(PRE_ROLL_SAMPLES_48K, 3_840);
+    assert_eq!(pre_roll_start(48_000, 0), Some(44_160));
+    assert_eq!(pre_roll_start(3_840, 0), Some(0));
+    assert_eq!(pre_roll_start(3_839, 0), None);
+    assert_eq!(pre_roll_start(0, 0), None);
+    // A stream whose initial PCM position is not 0 (§4.5).
+    assert_eq!(pre_roll_start(10_000, 6_160), Some(6_160));
+    assert_eq!(pre_roll_start(10_000, 6_161), None);
+}

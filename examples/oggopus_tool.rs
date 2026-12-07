@@ -20,6 +20,13 @@
 //! and limits are documented there), `info` prints the audio payload
 //! size and bitrate of an Ogg Opus file whoever wrote it.
 //!
+//! The Ogg reader applies the RFC 7845 size limits while it reassembles
+//! packets: a comment header over 120 MB (§5.2) fails the read, and an
+//! audio data packet over 61,440 octets per Opus stream (§6) is not
+//! buffered past that point but replaced by a zero-octet packet, which
+//! `decode` conceals like any malformed packet (counted as
+//! `oversized=`).
+//!
 //! The Ogg page layer here is deliberately minimal and lives only in
 //! this example: the crate itself has no container. Page checksum
 //! parameters (a 32-bit CRC, generator 0x04C11DB7, zero initial value,
@@ -34,8 +41,10 @@ use oxideav_core::{AudioFrame, CodecId, CodecOptions, CodecParameters, Frame, Sa
 use oxideav_opus::decoder::OpusDecoder;
 use oxideav_opus::frames::OpusPacket;
 use oxideav_opus::framing_self_delim::parse_self_delimited;
-use oxideav_opus::multistream::{MultistreamDecoder, split_multistream_packet};
-use oxideav_opus::opus_head::{OpusHead, OpusTags, apply_output_gain};
+use oxideav_opus::multistream::{
+    MultistreamDecoder, ogg_audio_packet_limit, split_multistream_packet,
+};
+use oxideav_opus::opus_head::{OPUS_TAGS_MAX_LEN, OpusHead, OpusTags, apply_output_gain};
 use oxideav_opus::{FrameCountCode, Mode};
 
 #[path = "../tests/support/quality_measure.rs"]
@@ -60,6 +69,27 @@ struct OggStream {
     /// Whether that first audio page is also the end-of-stream page
     /// (RFC 7845 §4.5 treats that case specially).
     first_audio_page_eos: bool,
+    /// Audio packets over the RFC 7845 §6 size limit. Each one is kept
+    /// as a zero-octet placeholder (never buffered past the limit), so
+    /// the decoder treats it as malformed and conceals it.
+    oversized: usize,
+}
+
+/// The most octets `read_ogg` buffers for packet `index` before giving
+/// up on it: the comment header stops at RFC 7845 §5.2's 120 MB, and an
+/// audio data packet at §6's 61,440 octets per Opus stream (the stream
+/// count comes from the already-read identification header).
+fn packet_cap(index: usize, packets: &[Vec<u8>]) -> usize {
+    match index {
+        0 => usize::MAX,
+        1 => OPUS_TAGS_MAX_LEN,
+        _ => ogg_audio_packet_limit(
+            packets
+                .first()
+                .and_then(|p| OpusHead::parse(p).ok())
+                .map_or(1, |h| h.mapping.stream_count),
+        ),
+    }
 }
 
 fn read_ogg(data: &[u8]) -> Res<OggStream> {
@@ -70,6 +100,10 @@ fn read_ogg(data: &[u8]) -> Res<OggStream> {
     let mut first_audio_page = None;
     let mut first_audio_page_eos = false;
     let mut serial = None;
+    let mut oversized = 0usize;
+    // Set while the packet in progress has passed its size cap: its
+    // remaining segments are skipped instead of buffered.
+    let mut dropping = false;
     while off + 27 <= data.len() {
         if &data[off..off + 4] != b"OggS" {
             return Err(format!("lost page sync at byte {off}"));
@@ -96,9 +130,27 @@ fn read_ogg(data: &[u8]) -> Res<OggStream> {
         let before = packets.len();
         let mut p = table_end;
         for &s in table {
-            cur.extend_from_slice(&data[p..p + s as usize]);
+            let index = packets.len();
+            if !dropping && cur.len() + s as usize > packet_cap(index, &packets) {
+                if index == 1 {
+                    return Err(format!(
+                        "comment header exceeds the {OPUS_TAGS_MAX_LEN}-octet limit \
+                         (RFC 7845 §5.2)"
+                    ));
+                }
+                dropping = true;
+                cur = Vec::new();
+            }
+            if !dropping {
+                cur.extend_from_slice(&data[p..p + s as usize]);
+            }
             p += s as usize;
             if s < 255 {
+                if dropping {
+                    // RFC 7845 §6: treat it like a malformed packet.
+                    oversized += 1;
+                    dropping = false;
+                }
                 packets.push(std::mem::take(&mut cur));
             }
         }
@@ -118,6 +170,7 @@ fn read_ogg(data: &[u8]) -> Res<OggStream> {
         last_granule,
         first_audio_page,
         first_audio_page_eos,
+        oversized,
     })
 }
 
@@ -443,7 +496,7 @@ fn cmd_decode(raw: &[String]) -> Res<()> {
          decoded={decoded} samples={} last_granule={} first_page={:?} codes={codes:?} \
          modes_silk_hybrid_celt={modes:?} padded={padded} empty_frames={empty_frames} \
          durations_tenths_ms={durations:?} lost={lost} fec_used={fec_used} \
-         initial_granule={initial_granule}",
+         initial_granule={initial_granule} oversized={}",
         head.mapping_family,
         head.mapping.stream_count,
         head.pre_skip,
@@ -451,6 +504,7 @@ fn cmd_decode(raw: &[String]) -> Res<()> {
         end - skip,
         ogg.last_granule,
         ogg.first_audio_page,
+        ogg.oversized,
     );
     Ok(())
 }

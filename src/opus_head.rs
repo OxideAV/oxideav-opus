@@ -724,9 +724,54 @@ impl PreSkip {
     }
 }
 
+/// The seek pre-roll of RFC 7845 §4.6, in 48 kHz samples (80 ms).
+///
+/// "When seeking within an Ogg Opus stream, an implementation SHOULD
+/// start decoding (and discarding the output) at least 3840 samples
+/// (80 ms) prior to the seek target", so the decoder's predictors have
+/// converged by the time output reaches the target. This pre-roll is
+/// separate from, and unrelated to, the §5.1 pre-skip. Seeking is the
+/// caller's job (this crate has no container); [`pre_roll_start`]
+/// applies the rule to a seek target.
+pub const PRE_ROLL_SAMPLES_48K: u32 = 3_840;
+
+/// Where to start decoding for a seek to `seek_target` (RFC 7845 §4.6).
+///
+/// Both positions are PCM sample positions on the 48 kHz timeline;
+/// `initial_pcm_position` is the stream's initial PCM sample position
+/// (§4.5; 0 for a stream that starts at the beginning). Returns
+/// `Some(seek_target − PRE_ROLL_SAMPLES_48K)` — decode from there and
+/// discard the output until `seek_target` is reached. Returns `None`
+/// when that point comes before `initial_pcm_position`: §4.6 then says
+/// to "start decoding from the beginning of the stream, applying
+/// pre-skip as normal, regardless of whether the pre-skip is larger or
+/// smaller than 80 ms, and then continue to discard samples to reach
+/// the seek target".
+///
+/// After jumping to the returned position, reset the decoder
+/// ([`crate::OpusDecoder::reset`] / [`crate::MultistreamDecoder::reset`])
+/// before feeding it the first packet.
+pub fn pre_roll_start(seek_target: u64, initial_pcm_position: u64) -> Option<u64> {
+    seek_target
+        .checked_sub(u64::from(PRE_ROLL_SAMPLES_48K))
+        .filter(|&start| start >= initial_pcm_position)
+}
+
 /// The fixed 8-octet magic signature `"OpusTags"` opening the comment
 /// header (RFC 7845 §5.2, item 1).
 pub const OPUS_TAGS_MAGIC: &[u8; 8] = b"OpusTags";
+
+/// The largest comment header [`OpusTags::parse`] accepts:
+/// 125,829,120 octets (120 MB).
+///
+/// RFC 7845 §5.2: "Implementations MUST avoid attempting to allocate
+/// excessive amounts of memory when presented with a very large
+/// comment header. To accomplish this, implementations MAY treat a
+/// stream as invalid if it has a comment header larger than
+/// 125,829,120 octets (120 MB)". A demuxer reassembling the comment
+/// header from Ogg pages can stop buffering once this many octets have
+/// arrived and treat the stream as invalid.
+pub const OPUS_TAGS_MAX_LEN: usize = 125_829_120;
 
 /// Errors that can arise parsing or composing an `OpusTags` comment
 /// header (RFC 7845 §5.2 / §5.2.1).
@@ -796,6 +841,12 @@ pub enum OpusTagsError {
         /// The tag name (`"R128_TRACK_GAIN"` or `"R128_ALBUM_GAIN"`).
         name: &'static str,
     },
+    /// The comment header is larger than [`OPUS_TAGS_MAX_LEN`]
+    /// (RFC 7845 §5.2 allows treating such a stream as invalid).
+    TooLarge {
+        /// Length supplied.
+        len: usize,
+    },
 }
 
 impl core::fmt::Display for OpusTagsError {
@@ -836,6 +887,10 @@ impl core::fmt::Display for OpusTagsError {
             OpusTagsError::InvalidGainValue { name } => write!(
                 f,
                 "OpusTags {name} is not a base-10 integer in -32768..=32767 of at most 6 characters"
+            ),
+            OpusTagsError::TooLarge { len } => write!(
+                f,
+                "OpusTags is {len} bytes, over the {OPUS_TAGS_MAX_LEN}-byte limit"
             ),
         }
     }
@@ -882,6 +937,16 @@ impl OpusTags {
     /// lists) and each comment length must all fit in the packet. The
     /// strings must be UTF-8. Anything after the comment list is kept
     /// verbatim in [`Self::trailing`].
+    ///
+    /// Memory (RFC 7845 §5.2: implementations "MUST avoid attempting to
+    /// allocate excessive amounts of memory when presented with a very
+    /// large comment header"): a packet larger than
+    /// [`OPUS_TAGS_MAX_LEN`] (120 MB) is rejected with
+    /// [`OpusTagsError::TooLarge`] before anything is allocated, as
+    /// §5.2 allows, and the comment list grows with the comments
+    /// actually read rather than being sized up front from the declared
+    /// count. What is allocated is therefore bounded by the packet's
+    /// own size.
     pub fn parse(packet: &[u8]) -> Result<Self, OpusTagsError> {
         fn read_u32(packet: &[u8], off: usize) -> Result<u32, OpusTagsError> {
             let bytes = packet.get(off..off + 4).ok_or(OpusTagsError::TooShort {
@@ -891,6 +956,9 @@ impl OpusTags {
             Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
         }
 
+        if packet.len() > OPUS_TAGS_MAX_LEN {
+            return Err(OpusTagsError::TooLarge { len: packet.len() });
+        }
         if packet.len() < OPUS_TAGS_MAGIC.len() {
             return Err(OpusTagsError::TooShort {
                 got: packet.len(),
@@ -921,7 +989,9 @@ impl OpusTags {
         if u64::from(count) * 4 > available as u64 {
             return Err(OpusTagsError::CommentCountOverrun { count, available });
         }
-        let mut comments = Vec::with_capacity(count as usize);
+        // Each `String` takes several times its 4-byte length field, so
+        // the declared count only seeds a bounded reservation.
+        let mut comments = Vec::with_capacity((count as usize).min(1024));
         for index in 0..count {
             let length = read_u32(packet, off)?;
             off += 4;
