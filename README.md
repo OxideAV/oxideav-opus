@@ -133,6 +133,33 @@ also behind on one-channel speech at 12–24 kb/s (log-spectral
 distortion 7.2–4.4 dB against 5.1–2.7 dB) and on the one-channel click
 signal at 8–24 kb/s (segmental SNR 11–14 dB against 17–27 dB).
 
+The stereo cells above are all CELT-only. For SILK / Hybrid, the same
+setup runs with `application=voip` and `signal-adaptive=false` (with
+the analyser on, `Voip` still codes music and noise in CELT) against
+`-application voip`. Above 24 kb/s `libopus` codes most frames in CELT,
+so the table stops there. Segmental SNR / log-spectral distortion
+(dB), ours / libopus:
+
+| kb/s | seg-SNR, all ten | LSD, all ten | speech 1 ch | speech 2 ch | music 1 ch | music 2 ch |
+| --- | --- | --- | --- | --- | --- | --- |
+| 8 | 2.6 / 3.4 | 15.2 / 13.6 | 6.4 / 9.6 | 1.1 / 4.5 | 1.7 / -0.3 | 0.9 / -0.2 |
+| 12 | 5.5 / 4.6 | 12.8 / 9.0 | 9.3 / 10.9 | 4.1 / 5.3 | 4.2 / 1.8 | 5.7 / 1.7 |
+| 16 | 6.8 / 4.4 | 11.6 / 5.5 | 10.1 / 10.8 | 6.4 / 5.3 | 5.5 / 2.0 | 9.5 / 2.0 |
+| 20 | 7.5 / 4.9 | 10.2 / 5.2 | 11.9 / 11.2 | 6.4 / 6.3 | 8.2 / 2.6 | 9.3 / 2.4 |
+| 24 | 7.6 / 5.0 | 7.6 / 4.9 | 12.6 / 11.4 | 5.5 / 7.5 | 9.9 / 2.7 | 9.5 / 0.6 |
+
+The packet TOCs differ. Both are NB SILK at 8 kb/s. Above that
+`libopus` codes WB SILK at 12 kb/s and FB Hybrid at 16–24 kb/s, with
+stereo input coded as one channel up to 16 kb/s. This crate stays in
+SILK (NB to WB, two coded channels) except mono at 24 kb/s (SWB
+Hybrid). It leads on segmental SNR from 12 kb/s, most on music (stereo
+9.3–9.5 against 0.6–2.4 dB at 16–24 kb/s), and on noise-to-mask at
+12–24 kb/s (10.5–11.8 against 12.5–13.1 dB). It is behind on
+log-spectral distortion at every rate, which tracks its narrower
+coded band, at 8 kb/s on segmental SNR (2.6 against 3.4 dB), on mono
+speech at 8–16 kb/s (6.4–10.1 against 9.6–10.9 dB) and on stereo
+speech at 8, 12 and 24 kb/s.
+
 Speed (`cargo bench --bench codec_speed`, single thread, × real time;
 x86-64 Linux, median of three runs on a shared machine, which spread by
 under 2 %):
