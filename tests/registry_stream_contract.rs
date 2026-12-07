@@ -12,11 +12,14 @@
 //!   bit-identically to each other and the wider ones without a
 //!   16-bit rounding step;
 //! * hostile float input (NaN, infinities, far out of range) is safe;
-//! * option keys of other namespaces are not this encoder's business.
+//! * option keys of other namespaces are not this encoder's business;
+//! * the decoder's float layouts carry the unquantised float decode
+//!   (within the 16-bit rounding of the S16 output, never clipped),
+//!   and its `soft-clip` option switches the 16-bit soft clipper.
 
 use oxideav_core::{
     AudioFrame, CodecId, CodecOptions, CodecParameters, Encoder, Frame, Packet, RuntimeContext,
-    SampleFormat,
+    SampleFormat, TimeBase,
 };
 use oxideav_opus::opus_head::OpusHead;
 use oxideav_opus::registry::{
@@ -496,9 +499,12 @@ fn hostile_float_input_is_safe() {
                 let (packets, out) = encode(&p, &x, None);
                 assert!(!packets.is_empty());
                 let (pcm, _) = decode(&packets, &out.extradata, SampleFormat::F32);
+                // Float decode output is not clipped (a full-scale
+                // input may overshoot ±1.0 a little) but stays finite
+                // and sane.
                 for b in pcm[0].as_chunks::<4>().0 {
                     let v = f32::from_le_bytes(*b);
-                    assert!(v.is_finite() && (-1.0..=1.0).contains(&v));
+                    assert!(v.is_finite() && v.abs() <= 4.0, "{v}");
                 }
             }
         }
@@ -548,6 +554,7 @@ fn decoder_delivers_every_advertised_output_layout() {
     let (want, _) = decode(&packets, &out.extradata, SampleFormat::S16);
     let want = s16(&want[0]);
     assert!(want.iter().any(|&v| v != 0));
+    let mut fractional = 0usize;
     for &format in DECODER_OUTPUT_FORMATS {
         let (got, shape) = decode(&packets, &out.extradata, format);
         assert_eq!(shape.sample_format, Some(format));
@@ -574,10 +581,27 @@ fn decoder_delivers_every_advertised_output_layout() {
                     }
                     _ => f64::from_le_bytes(b.try_into().unwrap()) * 32_768.0,
                 };
-                assert_eq!(v, f64::from(w), "{format:?} plane {c} sample {i}");
+                if matches!(
+                    format,
+                    SampleFormat::S16 | SampleFormat::S16P | SampleFormat::S32 | SampleFormat::S32P
+                ) {
+                    assert_eq!(v, f64::from(w), "{format:?} plane {c} sample {i}");
+                } else {
+                    // The float layouts are the float decode, not a
+                    // conversion of the 16-bit output: within its
+                    // rounding (nothing in this signal clips).
+                    assert!(
+                        (v - f64::from(w)).abs() <= 0.5 + 1e-3,
+                        "{format:?} plane {c} sample {i}: {v} vs {w}"
+                    );
+                    if v.fract() != 0.0 {
+                        fractional += 1;
+                    }
+                }
             }
         }
     }
+    assert!(fractional > 0, "float output carries sub-LSB detail");
     // Default stays interleaved S16; layouts outside the list refuse.
     let mut d = CodecParameters::audio(CodecId::new("opus"));
     d.extradata = out.extradata.clone();
@@ -652,4 +676,134 @@ fn foreign_namespaced_options_are_not_this_encoders_business() {
         bad.options = CodecOptions::new().set(k, v);
         assert!(make_encoder(&bad).is_err(), "{k}={v} must be refused");
     }
+}
+
+/// The clipping Hybrid fixture as registry packets plus its `OpusHead`.
+fn loud_fixture() -> (Vec<Packet>, Vec<u8>) {
+    let data: &[u8] = include_bytes!("fixtures/hybrid-fb-mono-28kbps.opus");
+    let mut off = 0usize;
+    let mut raw: Vec<Vec<u8>> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    while off + 27 <= data.len() {
+        let nseg = data[off + 26] as usize;
+        let segtab = &data[off + 27..off + 27 + nseg];
+        let mut p = off + 27 + nseg;
+        for &s in segtab {
+            cur.extend_from_slice(&data[p..p + s as usize]);
+            p += s as usize;
+            if s < 255 {
+                raw.push(std::mem::take(&mut cur));
+            }
+        }
+        off = p;
+    }
+    let head = raw[0].clone();
+    let packets = raw[2..]
+        .iter()
+        .map(|d| Packet::new(0, TimeBase::new(1, 48_000), d.clone()))
+        .collect();
+    (packets, head)
+}
+
+fn decode_with(
+    packets: &[Packet],
+    head: &[u8],
+    format: SampleFormat,
+    opts: CodecOptions,
+) -> Vec<u8> {
+    let mut p = CodecParameters::audio(CodecId::new("opus"));
+    p.extradata = head.to_vec();
+    p.sample_format = Some(format);
+    p.options = opts;
+    let mut dec = make_decoder(&p).expect("decoder");
+    let mut out = Vec::new();
+    for pk in packets {
+        dec.send_packet(pk).expect("decode");
+        while let Ok(Frame::Audio(f)) = dec.receive_frame() {
+            out.extend_from_slice(&f.data[0]);
+        }
+    }
+    out
+}
+
+#[test]
+fn soft_clip_decoder_option() {
+    let (packets, head) = loud_fixture();
+    let on = s16(&decode_with(
+        &packets,
+        &head,
+        SampleFormat::S16,
+        CodecOptions::new(),
+    ));
+    let off = s16(&decode_with(
+        &packets,
+        &head,
+        SampleFormat::S16,
+        CodecOptions::new().set("soft-clip", "false"),
+    ));
+    let off_ns = s16(&decode_with(
+        &packets,
+        &head,
+        SampleFormat::S16,
+        CodecOptions::new().set("opus.soft-clip", "false"),
+    ));
+    let on_explicit = s16(&decode_with(
+        &packets,
+        &head,
+        SampleFormat::S16,
+        CodecOptions::new().set("soft-clip", "true"),
+    ));
+    assert_eq!(on, on_explicit, "default is soft clipping");
+    assert_eq!(off, off_ns, "the codec namespace addresses the decoder");
+    assert_ne!(on, off, "the option reaches the decoder");
+    let flat = |pcm: &[i16]| {
+        pcm.windows(3)
+            .filter(|w| w.iter().all(|&s| s == i16::MAX) || w.iter().all(|&s| s == i16::MIN))
+            .count()
+    };
+    assert_eq!(flat(&on), 0);
+    assert!(
+        flat(&off) > 100,
+        "hard saturation flat-tops: {}",
+        flat(&off)
+    );
+
+    // The float layouts are never clipped, whatever the option says.
+    let f_on = decode_with(&packets, &head, SampleFormat::F32, CodecOptions::new());
+    let f_off = decode_with(
+        &packets,
+        &head,
+        SampleFormat::F32,
+        CodecOptions::new().set("soft-clip", "false"),
+    );
+    assert_eq!(f_on, f_off);
+    let peak = f_on
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(peak > 1.2, "float overs survive: {peak}");
+
+    // Keys the decoder does not know are not its business (a pipeline
+    // may share one bag); a malformed value for its own key is refused.
+    let mut p = CodecParameters::audio(CodecId::new("opus"));
+    p.extradata = head.clone();
+    p.options = CodecOptions::new()
+        .set("frame-ms", "10")
+        .set("mkv.codec_delay", "1");
+    assert!(make_decoder(&p).is_ok());
+    p.options = CodecOptions::new().set("soft-clip", "banana");
+    assert!(make_decoder(&p).is_err());
+
+    // The registry advertises the decoder option.
+    let mut ctx = RuntimeContext::new();
+    oxideav_opus::register(&mut ctx);
+    let schema = ctx
+        .codecs
+        .decoder_options_schema(&CodecId::new("opus"))
+        .expect("decoder options declared");
+    assert!(schema.iter().any(|f| f.name == "soft-clip"));
+    let typed = oxideav_opus::OpusDecoderOptions::default().with_soft_clip(false);
+    assert!(!typed.soft_clip);
 }

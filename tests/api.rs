@@ -15,7 +15,7 @@ use oxideav_opus::{
 // the crate root).
 use oxideav_opus::opus_head::{OpusTags, OpusTagsError, SpeakerPosition};
 #[cfg(feature = "registry")]
-use oxideav_opus::{OpusEncoderOptions, OpusStreamDecoder, OpusStreamEncoder};
+use oxideav_opus::{OpusDecoderOptions, OpusEncoderOptions, OpusStreamDecoder, OpusStreamEncoder};
 
 const fn send_sync<T: Send + Sync>() {}
 const fn unpin<T: Unpin>() {}
@@ -115,7 +115,14 @@ const _: () = {
 // The framework integration, behind the default-on `registry` feature.
 #[cfg(feature = "registry")]
 const _: () = {
-    all_auto!(OpusEncoderOptions, OpusStreamDecoder, OpusStreamEncoder);
+    all_auto!(
+        OpusDecoderOptions,
+        OpusEncoderOptions,
+        OpusStreamDecoder,
+        OpusStreamEncoder
+    );
+    clone::<OpusDecoderOptions>();
+    default::<OpusDecoderOptions>();
     clone::<OpusEncoderOptions>();
     default::<OpusEncoderOptions>();
 };

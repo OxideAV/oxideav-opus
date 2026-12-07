@@ -489,7 +489,8 @@ pub use redundancy_decode_params::{
 };
 #[cfg(feature = "registry")]
 pub use registry::{
-    OpusEncoderOptions, OpusStreamDecoder, OpusStreamEncoder, make_decoder, make_encoder,
+    OpusDecoderOptions, OpusEncoderOptions, OpusStreamDecoder, OpusStreamEncoder, make_decoder,
+    make_encoder,
 };
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
 pub use signal_analysis::{SignalAnalyser, SignalClass, SignalFeatures, SignalVerdict};
@@ -604,6 +605,7 @@ pub fn register(ctx: &mut RuntimeContext) {
         oxideav_core::CodecInfo::new(oxideav_core::CodecId::new("opus"))
             .capabilities(caps.with_decode())
             .decoder(registry::make_decoder)
+            .decoder_options::<registry::OpusDecoderOptions>()
             .payload_magic(opus_head::OPUS_HEAD_MAGIC.as_slice()),
     );
     // The encoder is a separate implementation entry because its input

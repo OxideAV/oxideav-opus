@@ -19,7 +19,10 @@
 //!   the reduced-rate decode surface, pre-skip rescaled to the
 //!   output-rate timeline). A zero-length packet payload is treated
 //!   as a lost packet and concealed per RFC 6716 §4.4
-//!   ([`crate::decoder::OpusDecoder::conceal_loss`]).
+//!   ([`crate::decoder::OpusDecoder::conceal_loss`]). The float output
+//!   layouts take the decoder's float path (unquantised CELT synthesis,
+//!   never clipped); the integer ones the 16-bit output, whose soft
+//!   clipper the [`OpusDecoderOptions`] `soft-clip` key switches.
 //! * **Encode** ([`OpusStreamEncoder`]): input in any layout of
 //!   [`ENCODER_INPUT_FORMATS`] (16-bit, 32-bit and floating point,
 //!   interleaved or planar — the wider ones reach the coder without a
@@ -103,10 +106,83 @@ pub struct OpusStreamDecoder {
     format: SampleFormat,
 }
 
-/// Sample layouts the decoder adapter can deliver. The decode
-/// pipeline produces 16-bit PCM (the SILK synthesis and the §4.5
-/// stitching are integer); the other layouts are exact conversions of
-/// that output, so no extra resolution appears in them.
+/// Typed decoder options, parsed from [`CodecParameters::options`]
+/// and declared to the registry via
+/// [`oxideav_core::registry::CodecInfo::decoder_options`].
+///
+/// Keys are taken bare or under the codec's own `opus.` namespace.
+/// Keys this decoder does not know are ignored (a pipeline may hand
+/// the decoder a bag meant for other stages); a known key with a
+/// malformed value is an error.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct OpusDecoderOptions {
+    /// `soft-clip`: pass the 16-bit output through the decoder's soft
+    /// clipper (default `true`; see
+    /// [`crate::decoder::OpusDecoder::set_soft_clip`]). `false`
+    /// hard-saturates samples beyond full scale, as the RFC 6716
+    /// reference decoder does. Only the integer layouts are affected:
+    /// the float layouts are never clipped.
+    pub soft_clip: bool,
+}
+
+impl OpusDecoderOptions {
+    /// Set [`Self::soft_clip`].
+    #[must_use]
+    pub fn with_soft_clip(mut self, soft_clip: bool) -> Self {
+        self.soft_clip = soft_clip;
+        self
+    }
+}
+
+impl Default for OpusDecoderOptions {
+    fn default() -> Self {
+        Self { soft_clip: true }
+    }
+}
+
+impl oxideav_core::CodecOptionsStruct for OpusDecoderOptions {
+    const SCHEMA: &'static [OptionField] = &[OptionField {
+        name: "soft-clip",
+        kind: OptionKind::Bool,
+        default: OptionValue::Bool(true),
+        help: "soft-clip 16-bit output beyond full scale instead of hard saturation (default on; float output is never clipped)",
+    }];
+
+    fn apply(&mut self, key: &str, value: &OptionValue) -> oxideav_core::Result<()> {
+        match key {
+            "soft-clip" => self.soft_clip = value.as_bool()?,
+            _ => unreachable!("guarded by SCHEMA"),
+        }
+        Ok(())
+    }
+}
+
+/// The option keys addressed to this decoder: bare or `opus.`-namespaced
+/// keys its schema declares (everything else is not its business).
+fn decoder_own_options(all: &oxideav_core::CodecOptions) -> oxideav_core::CodecOptions {
+    use oxideav_core::CodecOptionsStruct as _;
+    let mut own = oxideav_core::CodecOptions::new();
+    for (k, v) in all.iter() {
+        let key = match k.split_once('.') {
+            None => k,
+            Some((ns, rest)) if ns.eq_ignore_ascii_case(CODEC_ID) => rest,
+            Some(_) => continue,
+        };
+        if OpusDecoderOptions::SCHEMA.iter().any(|f| f.name == key) {
+            own.insert(key, v);
+        }
+    }
+    own
+}
+
+/// Sample layouts the decoder adapter can deliver. The integer layouts
+/// carry the 16-bit decoder output (S32 is its exact conversion); the
+/// float layouts come from the decoder's float path
+/// ([`crate::decoder::OpusDecoder::decode_packet_f32`]), where the
+/// CELT layer contributes its synthesis output before any 16-bit
+/// rounding and nothing is clipped (values may exceed ±1.0). SILK
+/// audio is integer-native, so it reads the same in every layout.
 pub const DECODER_OUTPUT_FORMATS: &[SampleFormat] = &[
     SampleFormat::S16,
     SampleFormat::S16P,
@@ -134,6 +210,96 @@ fn push_sample(dst: &mut Vec<u8>, format: SampleFormat, v: i16) {
         }
         _ => dst.extend_from_slice(&v.to_le_bytes()),
     }
+}
+
+/// Whether `format` takes the decoder's float path.
+fn is_float_format(format: SampleFormat) -> bool {
+    matches!(
+        format,
+        SampleFormat::F32 | SampleFormat::F32P | SampleFormat::F64 | SampleFormat::F64P
+    )
+}
+
+/// Lay interleaved float PCM (full scale ±1.0) out as the planes of a
+/// float `format`.
+fn planes_from_f32(pcm: &[f32], channels: usize, format: SampleFormat) -> Vec<Vec<u8>> {
+    let push = |dst: &mut Vec<u8>, v: f32| match format {
+        SampleFormat::F64 | SampleFormat::F64P => {
+            dst.extend_from_slice(&f64::from(v).to_le_bytes())
+        }
+        _ => dst.extend_from_slice(&v.to_le_bytes()),
+    };
+    let width = format.bytes_per_sample();
+    if format.is_planar() {
+        let per = pcm.len() / channels.max(1);
+        (0..channels)
+            .map(|c| {
+                let mut plane = Vec::with_capacity(per * width);
+                for &v in pcm.iter().skip(c).step_by(channels) {
+                    push(&mut plane, v);
+                }
+                plane
+            })
+            .collect()
+    } else {
+        let mut plane = Vec::with_capacity(pcm.len() * width);
+        for &v in pcm {
+            push(&mut plane, v);
+        }
+        vec![plane]
+    }
+}
+
+/// Remix interleaved PCM from `from` channels onto `to`: pass-through
+/// when equal, duplicate mono into both stereo channels, average a
+/// stereo pair down to mono (`avg`), else copy the overlapping
+/// channels (zero-filling the rest).
+fn remix_channels<T: Copy + Default>(
+    pcm: Vec<T>,
+    from: usize,
+    to: usize,
+    avg: impl Fn(T, T) -> T,
+) -> Vec<T> {
+    if from == to {
+        return pcm;
+    }
+    let samples = pcm.len() / from;
+    let mut out = Vec::with_capacity(samples * to);
+    match (from, to) {
+        (1, 2) => {
+            for &s in &pcm {
+                out.push(s);
+                out.push(s);
+            }
+        }
+        (2, 1) => {
+            for pair in pcm.as_chunks::<2>().0 {
+                out.push(avg(pair[0], pair[1]));
+            }
+        }
+        _ => {
+            // General fallback (multistream head vs adapter target
+            // can never disagree, so this is unreachable in
+            // practice): copy the overlapping channels.
+            for s in 0..samples {
+                for c in 0..to {
+                    out.push(if c < from {
+                        pcm[s * from + c]
+                    } else {
+                        T::default()
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Decoded packet audio on its way into the output queue: 16-bit for
+/// the integer layouts, float for the float ones.
+enum PacketPcm {
+    Int(Vec<i16>),
+    Float(Vec<f32>),
 }
 
 /// Lay interleaved 16-bit PCM out as the planes of `format`.
@@ -175,7 +341,10 @@ impl OpusStreamDecoder {
             )));
         }
 
-        let (engine, channels, pre_skip, gain_q7_8);
+        let opts: OpusDecoderOptions =
+            oxideav_core::parse_options(&decoder_own_options(&params.options))?;
+
+        let (mut engine, channels, pre_skip, gain_q7_8);
         if !params.extradata.is_empty() {
             // RFC 7845 §5.1 identification header: authoritative for
             // channel geometry, pre-skip, and output gain.
@@ -227,6 +396,11 @@ impl OpusStreamDecoder {
             ));
         }
 
+        match &mut engine {
+            DecodeEngine::Single(dec) => dec.set_soft_clip(opts.soft_clip),
+            DecodeEngine::Multi(dec) => dec.set_soft_clip(opts.soft_clip),
+        }
+
         Ok(Self {
             id: codec_id(),
             engine,
@@ -240,58 +414,41 @@ impl OpusStreamDecoder {
         })
     }
 
-    /// Remix one decoded packet's interleaved PCM from its coded
-    /// channel count onto the adapter's fixed output channel count:
-    /// pass-through when equal, duplicate mono into both stereo
-    /// channels, average a stereo pair down to mono.
-    fn remix(&self, pcm: Vec<i16>, coded_channels: u8) -> Vec<i16> {
+    /// Post-process one decoded packet (remix onto the adapter's fixed
+    /// output channel count → §5.1 output gain → pre-skip trim) and
+    /// queue the surviving samples as one frame.
+    fn queue_decoded(&mut self, pcm: PacketPcm, coded_channels: u8, pts: Option<i64>) {
         let from = coded_channels.max(1) as usize;
-        let to = self.channels.max(1) as usize;
-        if from == to {
-            return pcm;
-        }
-        let samples = pcm.len() / from;
-        let mut out = Vec::with_capacity(samples * to);
-        match (from, to) {
-            (1, 2) => {
-                for &s in &pcm {
-                    out.push(s);
-                    out.push(s);
+        let ch = self.channels.max(1) as usize;
+        let (data, kept) = match pcm {
+            PacketPcm::Int(pcm) => {
+                let mut pcm = remix_channels(pcm, from, ch, |a, b| {
+                    ((i32::from(a) + i32::from(b)) / 2) as i16
+                });
+                if self.gain_q7_8 != 0 {
+                    apply_output_gain(&mut pcm, self.gain_q7_8);
                 }
+                let samples = pcm.len() / ch;
+                let dropped = self.pre_skip.consume(samples);
+                pcm.drain(..dropped * ch);
+                (planes_from_s16(&pcm, ch, self.format), samples - dropped)
             }
-            (2, 1) => {
-                for pair in pcm.as_chunks::<2>().0 {
-                    out.push(((i32::from(pair[0]) + i32::from(pair[1])) / 2) as i16);
-                }
-            }
-            _ => {
-                // General fallback (multistream head vs adapter target
-                // can never disagree, so this is unreachable in
-                // practice): copy the overlapping channels.
-                for s in 0..samples {
-                    for c in 0..to {
-                        out.push(if c < from { pcm[s * from + c] } else { 0 });
+            PacketPcm::Float(pcm) => {
+                let mut pcm = remix_channels(pcm, from, ch, |a, b| 0.5 * (a + b));
+                if self.gain_q7_8 != 0 {
+                    // RFC 7845 §5.1: `sample *= pow(10, gain / (20·256))`,
+                    // unsaturated in float.
+                    let scale = 10f64.powf(f64::from(self.gain_q7_8) / (20.0 * 256.0));
+                    for v in &mut pcm {
+                        *v = (f64::from(*v) * scale) as f32;
                     }
                 }
+                let samples = pcm.len() / ch;
+                let dropped = self.pre_skip.consume(samples);
+                pcm.drain(..dropped * ch);
+                (planes_from_f32(&pcm, ch, self.format), samples - dropped)
             }
-        }
-        out
-    }
-
-    /// Post-process one decoded packet (remix → §5.1 output gain →
-    /// pre-skip trim) and queue the surviving samples as one frame.
-    fn queue_decoded(&mut self, pcm: Vec<i16>, coded_channels: u8, pts: Option<i64>) {
-        let mut pcm = self.remix(pcm, coded_channels);
-        if self.gain_q7_8 != 0 {
-            apply_output_gain(&mut pcm, self.gain_q7_8);
-        }
-        let ch = self.channels.max(1) as usize;
-        let samples = pcm.len() / ch;
-        let dropped = self.pre_skip.consume(samples);
-        if dropped > 0 {
-            pcm.drain(..dropped * ch);
-        }
-        let kept = samples - dropped;
+        };
         if kept == 0 {
             return;
         }
@@ -301,7 +458,7 @@ impl OpusStreamDecoder {
             // container timeline does not count; the surviving samples
             // keep the packet's timestamp.
             pts,
-            data: planes_from_s16(&pcm, ch, self.format),
+            data,
         });
     }
 }
@@ -317,24 +474,41 @@ impl oxideav_core::Decoder for OpusStreamDecoder {
             // concealment instead of erroring (RFC 7845 §4.1 semantics
             // of "no audio to decode here").
             if let DecodeEngine::Single(dec) = &mut self.engine {
-                let concealed = dec.conceal_loss();
-                let ch = concealed.channels;
-                self.queue_decoded(concealed.pcm, ch, packet.pts);
+                let (pcm, ch) = if is_float_format(self.format) {
+                    let concealed = dec.conceal_loss_f32();
+                    (PacketPcm::Float(concealed.pcm), concealed.channels)
+                } else {
+                    let concealed = dec.conceal_loss();
+                    (PacketPcm::Int(concealed.pcm), concealed.channels)
+                };
+                self.queue_decoded(pcm, ch, packet.pts);
             }
             return Ok(());
         }
-        match &mut self.engine {
+        let float = is_float_format(self.format);
+        let (pcm, ch) = match &mut self.engine {
+            DecodeEngine::Single(dec) if float => {
+                let audio = dec.decode_packet_f32(&packet.data).map_err(map_err)?;
+                (PacketPcm::Float(audio.pcm), audio.channels)
+            }
             DecodeEngine::Single(dec) => {
                 let DecodedAudio { pcm, channels, .. } =
                     dec.decode_packet(&packet.data).map_err(map_err)?;
-                self.queue_decoded(pcm, channels, packet.pts);
+                (PacketPcm::Int(pcm), channels)
             }
             DecodeEngine::Multi(dec) => {
+                // The multistream assembly delivers 16-bit PCM; the
+                // float layouts carry its exact conversion.
                 let audio = dec.decode_packet(&packet.data).map_err(map_err)?;
-                let ch = audio.channels;
-                self.queue_decoded(audio.pcm, ch, packet.pts);
+                let pcm = if float {
+                    PacketPcm::Float(audio.pcm.iter().map(|&s| f32::from(s) / 32768.0).collect())
+                } else {
+                    PacketPcm::Int(audio.pcm)
+                };
+                (pcm, audio.channels)
             }
-        }
+        };
+        self.queue_decoded(pcm, ch, packet.pts);
         Ok(())
     }
 
