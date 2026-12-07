@@ -102,12 +102,6 @@ const _: () = {
 #[cfg(feature = "registry")]
 const _: () = {
     all_auto!(OpusEncoderOptions, OpusStreamDecoder, OpusStreamEncoder);
-};
-
-// The framework integration, behind the default-on `registry` feature.
-#[cfg(feature = "registry")]
-const _: () = {
-    all_auto!(OpusEncoderOptions, OpusStreamDecoder, OpusStreamEncoder);
     clone::<OpusEncoderOptions>();
     default::<OpusEncoderOptions>();
 };
