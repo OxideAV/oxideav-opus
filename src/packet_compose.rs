@@ -69,6 +69,22 @@ fn write_padding_chain(mut padding: usize, out: &mut Vec<u8>) {
     out.push(padding as u8);
 }
 
+/// Reserve room in `out` for a §3.2.5 padding chain announcing
+/// `padding` bytes plus the padding bytes themselves, failing with
+/// [`Error::MalformedPacket`] instead of overflowing or aborting on an
+/// allocation failure when the caller asks for an unrepresentable
+/// amount of padding.
+fn reserve_padding(out: &mut Vec<u8>, padding: usize) -> Result<(), Error> {
+    if padding == 0 {
+        return Ok(());
+    }
+    let chain_len = padding / 254 + 1;
+    let need = chain_len
+        .checked_add(padding)
+        .ok_or(Error::MalformedPacket)?;
+    out.try_reserve(need).map_err(|_| Error::MalformedPacket)
+}
+
 /// Validate the shared per-code frame-shape rules and return the
 /// parsed TOC (R2 per-frame bound; counts per code; code-1 equality).
 fn validate_shape(toc_byte: u8, frames: &[&[u8]]) -> Result<OpusTocByte, Error> {
@@ -165,6 +181,7 @@ pub fn compose_packet_code3(
     let mut out = Vec::new();
     out.push(toc_byte);
     out.push((u8::from(vbr) << 7) | (u8::from(padding > 0) << 6) | (m as u8));
+    reserve_padding(&mut out, padding)?;
     if padding > 0 {
         write_padding_chain(padding, &mut out);
     }
@@ -177,6 +194,7 @@ pub fn compose_packet_code3(
     for f in frames {
         out.extend_from_slice(f);
     }
+    // §3.2.5: padding bytes "MUST be set to zero by the encoder".
     out.resize(out.len() + padding, 0);
     Ok(out)
 }
@@ -189,15 +207,18 @@ pub fn compose_packet_code3(
 /// `M = 1`, CBR, the `p` bit + 255-chained padding length when padding
 /// is present).
 ///
+/// A TOC-only packet (a §3.2.1 zero-length DTX / lost frame, which R1
+/// allows) is accepted too: its single empty frame is padded like any
+/// other.
+///
 /// Any `target_len >= frame + 2` bytes is reachable exactly: sizes at
 /// the 254-byte chain boundaries use a non-minimal padding chain (a
 /// `255` continuation byte followed by a small terminal byte), which
-/// the §3.2.5 parse folds to the same padding count.
+/// the §3.2.5 parse folds to the same padding count. A `target_len`
+/// that cannot be allocated returns [`Error::MalformedPacket`].
 pub fn pad_packet_to(packet: &[u8], target_len: usize) -> Result<Vec<u8>, Error> {
-    if packet.len() < 2 {
-        return Err(Error::MalformedPacket);
-    }
-    let toc = OpusTocByte::from_byte(packet[0]);
+    let toc_byte = *packet.first().ok_or(Error::MalformedPacket)?;
+    let toc = OpusTocByte::from_byte(toc_byte);
     if toc.frame_count_code != FrameCountCode::One {
         return Err(Error::MalformedPacket);
     }
@@ -206,7 +227,7 @@ pub fn pad_packet_to(packet: &[u8], target_len: usize) -> Result<Vec<u8>, Error>
         return Err(Error::MalformedPacket);
     }
     // Same config + stereo bit, frame-count code rewritten to 3.
-    let toc3 = (packet[0] & !0b11) | 0b11;
+    let toc3 = (toc_byte & !0b11) | 0b11;
     // TOC + count byte + frame = the minimum code-3 shape (no padding).
     let base = 2 + frame.len();
     if target_len < base {
@@ -218,36 +239,26 @@ pub fn pad_packet_to(packet: &[u8], target_len: usize) -> Result<Vec<u8>, Error>
     // `excess` bytes must be exactly consumed by the padding chain plus
     // the padding zeros: a chain of `c` bytes (c-1 continuation `255`s
     // + one terminal byte t in 0..=254) encodes (c-1)*254 + t padding
-    // bytes, so `c` chain bytes reach any padding in
-    // [(c-1)*254, (c-1)*254 + 254] — pick the c whose window contains
-    // `excess - c`.
+    // bytes, so `excess = c + (c-1)*254 + t` with `0 <= t <= 254`,
+    // i.e. `255c - 254 <= excess <= 255c`: `c = ceil(excess / 255)`
+    // always satisfies both bounds.
     let excess = target_len - base;
-    let mut chain_bytes = None;
-    for c in 1..=excess {
-        let Some(padding) = excess.checked_sub(c) else {
-            break;
-        };
-        let floor = (c - 1) * 254;
-        if padding >= floor && padding <= floor + 254 {
-            chain_bytes = Some((c, padding));
-            break;
-        }
-        if floor > padding {
-            break;
-        }
-    }
-    let Some((c, padding)) = chain_bytes else {
-        return Err(Error::MalformedPacket);
-    };
-    let mut out = Vec::with_capacity(target_len);
+    let c = excess.div_ceil(255);
+    let padding = excess - c;
+    let terminal = padding - (c - 1) * 254;
+    debug_assert!(terminal <= 254);
+    let mut out = Vec::new();
+    out.try_reserve_exact(target_len)
+        .map_err(|_| Error::MalformedPacket)?;
     out.push(toc3);
     // Count byte: M = 1, p = 1 (padding present), v = 0 (CBR).
     out.push(0x40 | 1u8);
     // c-1 continuation bytes (255 = 254 padding bytes + chain
     // continues), then the terminal byte.
     out.resize(out.len() + (c - 1), 255);
-    out.push((padding - (c - 1) * 254) as u8);
+    out.push(terminal as u8);
     out.extend_from_slice(frame);
+    // §3.2.5: padding bytes "MUST be set to zero by the encoder".
     out.resize(out.len() + padding, 0);
     debug_assert_eq!(out.len(), target_len);
     Ok(out)
@@ -303,6 +314,7 @@ pub fn compose_self_delimited(
             }
             let m = frames.len();
             out.push((u8::from(vbr) << 7) | (u8::from(padding > 0) << 6) | (m as u8));
+            reserve_padding(&mut out, padding)?;
             if padding > 0 {
                 write_padding_chain(padding, &mut out);
             }
