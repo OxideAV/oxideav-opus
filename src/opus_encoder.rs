@@ -142,6 +142,19 @@ pub enum Application {
     RestrictedLowDelay,
 }
 
+/// The knob settings [`OpusEncoder::decide`] reads besides the
+/// analyser's verdict: bitrate, forced mode, forced bandwidth,
+/// bandwidth ceiling, FEC, DTX, packet duration.
+type KnobInputs = (
+    u32,
+    Option<Mode>,
+    Option<Bandwidth>,
+    Bandwidth,
+    bool,
+    bool,
+    u16,
+);
+
 /// One resolved stream configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StreamConfig {
@@ -270,9 +283,10 @@ pub struct OpusEncoder {
     signal: Option<SignalAnalyser>,
     /// Packets coded since the last configuration change.
     packets_since_switch: u32,
-    /// The previous packet's knob-only decision (signal-driven
-    /// changes are the ones made while this stands still).
-    prev_knob_target: Option<StreamConfig>,
+    /// The previous packet's knob-only decision and the knob settings
+    /// behind it (signal-driven changes are the ones made while both
+    /// stand still).
+    prev_knob_target: Option<(StreamConfig, KnobInputs)>,
     /// Configuration changes the analyser (not a knob) caused.
     signal_switches: u32,
     /// Hybrid SILK-layer share.
@@ -281,6 +295,9 @@ pub struct OpusEncoder {
     celt_inactive: bool,
     /// §6 final range of the most recently encoded packet.
     final_range: u32,
+    /// The packet being coded holds a frame suppressed because hard
+    /// CBR could not fit it (padded, unlike a §2.1.9 DTX marker).
+    forced_suppression: bool,
     /// The packet duration the current arm was built for; a
     /// [`Self::set_frame_tenths_ms`] since then re-frames the arm
     /// before the next packet.
@@ -312,7 +329,7 @@ impl OpusEncoder {
             complexity: 4,
             redundancy: true,
             tapset_election: false,
-            rc: VbrRateControl::new(bitrate_bps, frame_tenths_ms, false)?,
+            rc: Self::rate_control(bitrate_bps, frame_tenths_ms, false),
             predetect: TransientPredetect::new(channels),
             cur: None,
             arm: None,
@@ -330,6 +347,7 @@ impl OpusEncoder {
             hybrid_silk_share: crate::hybrid_packet_encode::HYBRID_SILK_SHARE,
             celt_inactive: false,
             final_range: 0,
+            forced_suppression: false,
             arm_packet_tenths: frame_tenths_ms,
         })
     }
@@ -395,8 +413,7 @@ impl OpusEncoder {
     /// transition latency when it moves the mode/bandwidth decision).
     pub fn set_bitrate(&mut self, bitrate_bps: u32) -> Result<(), Error> {
         self.bitrate_bps = bitrate_bps.clamp(6_000, 510_000);
-        self.rc =
-            VbrRateControl::new(self.bitrate_bps, self.frame_tenths_ms, self.constrained_vbr)?;
+        self.rc = Self::rate_control(self.bitrate_bps, self.frame_tenths_ms, self.constrained_vbr);
         Ok(())
     }
 
@@ -415,7 +432,7 @@ impl OpusEncoder {
             return Err(Error::MalformedPacket);
         }
         self.frame_tenths_ms = tenths;
-        self.rc = VbrRateControl::new(self.bitrate_bps, tenths, self.constrained_vbr)?;
+        self.rc = Self::rate_control(self.bitrate_bps, tenths, self.constrained_vbr);
         Ok(())
     }
 
@@ -471,7 +488,7 @@ impl OpusEncoder {
     /// §2.1.8 constrained VBR (bit-reservoir discipline).
     pub fn set_constrained_vbr(&mut self, constrained: bool) -> Result<(), Error> {
         self.constrained_vbr = constrained;
-        self.rc = VbrRateControl::new(self.bitrate_bps, self.frame_tenths_ms, constrained)?;
+        self.rc = Self::rate_control(self.bitrate_bps, self.frame_tenths_ms, constrained);
         Ok(())
     }
 
@@ -816,13 +833,42 @@ impl OpusEncoder {
             self.rc.elect_packet_bytes(bias)
         } else {
             self.cbr_packet_bytes()
+                .min(Self::max_packet_bytes(self.frame_tenths_ms))
         }
     }
 
-    /// Hard-CBR per-packet byte budget.
+    /// Largest legal packet of `tenths` (§3.2.1 R2: 1275 bytes per
+    /// frame): a code-0 packet up to 20 ms, a §3.2.5 VBR code-3 packet
+    /// of 20 ms frames (TOC + count byte + two length bytes per
+    /// non-final frame) above.
+    fn max_packet_bytes(tenths: u16) -> usize {
+        let m = usize::from(tenths.div_ceil(200));
+        if m <= 1 {
+            1 + MAX_FRAME_BYTES
+        } else {
+            2 + 2 * (m - 1) + m * MAX_FRAME_BYTES
+        }
+    }
+
+    /// The packet-level rate controller for a duration: every §2.1.1
+    /// bitrate pairs with every §2.1.4 duration (the per-packet target
+    /// is clamped into the codable range rather than refused).
+    fn rate_control(bitrate_bps: u32, tenths: u16, constrained: bool) -> VbrRateControl {
+        VbrRateControl::for_packet(
+            bitrate_bps,
+            tenths,
+            constrained,
+            Self::max_packet_bytes(tenths),
+        )
+    }
+
+    /// Hard-CBR per-packet byte budget: exactly the §2.1.1 bitrate's
+    /// share of the packet duration (at least the 3-byte minimum
+    /// packet). A budget above what the frames can hold (§3.2.1 R2) is
+    /// reached with §3.2.5 padding.
     fn cbr_packet_bytes(&self) -> usize {
         let bytes = (self.bitrate_bps as usize * usize::from(self.frame_tenths_ms)) / (8 * 10_000);
-        bytes.clamp(MIN_PACKET_BYTES, 1 + MAX_FRAME_BYTES)
+        bytes.max(MIN_PACKET_BYTES)
     }
 
     /// The **final range coder state** of the most recently encoded
@@ -871,6 +917,7 @@ impl OpusEncoder {
         if pcm.len() != self.channels * self.frame_samples() {
             return Err(Error::MalformedPacket);
         }
+        self.forced_suppression = false;
         let verdict = self.signal.as_mut().map(|a| a.analyse(pcm));
         let onset = self.predetect.is_transient(pcm);
         // §2.1.9 "silence or background noise": with the analyser on,
@@ -909,12 +956,23 @@ impl OpusEncoder {
                 self.reframe_arm(cur)?;
             }
         }
-        // A purely signal-driven change (the knob decision did not
-        // move since the previous packet) waits out the dwell in both
-        // directions; a knob move always goes through (to the
-        // adaptive target).
-        let signal_driven = target != cur && self.prev_knob_target == Some(knob_target);
-        self.prev_knob_target = Some(knob_target);
+        // A purely signal-driven change (neither the knob decision nor
+        // any knob moved since the previous packet) waits out the
+        // dwell in both directions; a knob move always goes through
+        // (to the adaptive target). With the analyser off every change
+        // is a knob move.
+        let knobs: KnobInputs = (
+            self.bitrate_bps,
+            self.forced_mode,
+            self.forced_bandwidth,
+            self.max_bandwidth,
+            self.fec,
+            self.dtx,
+            self.frame_tenths_ms,
+        );
+        let signal_driven = self.signal.is_some()
+            && target != cur
+            && self.prev_knob_target == Some((knob_target, knobs));
         if signal_driven {
             // A bandwidth RAISE in the same mode goes through at once
             // (content above the coded band is lost until it does);
@@ -935,6 +993,12 @@ impl OpusEncoder {
         // frames at both the beginning and the end").
         let switching = target != cur && !self.begin_r_pending;
         let plan_end = switching && self.redundancy && Self::end_r_applies(cur, target);
+        // A knob move deferred by the pending beginning-position frame
+        // is still a knob move on the next packet (not a signal-driven
+        // change held to the dwell).
+        if switching || target == cur {
+            self.prev_knob_target = Some((knob_target, knobs));
+        }
 
         let elected = self.elect_packet_bytes(onset, cur.mode);
         let (packet, end_r_carried, red_extra, marker) =
@@ -978,37 +1042,48 @@ impl OpusEncoder {
 
         // Hard CBR: §3.2.5 code-3 padding to the exact target (§2.1.9
         // DTX markers stay at their framing minimum — suppressing the
-        // payload is DTX's point). A floor-raised packet larger than
-        // the target stands.
-        if !self.vbr && !marker && packet.len() < self.cbr_packet_bytes() {
+        // payload is DTX's point; a frame suppressed because it could
+        // not fit is padded like any other packet).
+        if !self.vbr && (!marker || self.forced_suppression) {
             let target = self.cbr_packet_bytes();
-            if self.sub_frames(cur.mode) == 1 {
-                return pad_packet_to(&packet, target);
+            if packet.len() < target {
+                if packet.len() >= 2 && self.sub_frames(cur.mode) == 1 {
+                    return pad_packet_to(&packet, target);
+                }
+                return Self::pad_code3_to(&packet, target);
             }
-            return Self::pad_code3_to(&packet, target);
         }
         Ok(packet)
     }
 
-    /// Pad an already code-3 multi-frame packet to exactly
-    /// `target_len` bytes (re-composed with the §3.2.5 padding chain;
-    /// the frame bytes are unchanged).
+    /// Re-frame `packet` as a §3.2.5 code-3 packet padded to exactly
+    /// `target_len` bytes (the frame bytes are unchanged). Every size
+    /// from the unpadded code-3 form up is reachable: the padding
+    /// length chain is written non-minimally where needed (a `255`
+    /// continuation byte stands for 254 padding bytes, so `c` chain
+    /// bytes cover `(c-1)·254 ..= (c-1)·254 + 254` bytes of padding).
     fn pad_code3_to(packet: &[u8], target_len: usize) -> Result<Vec<u8>, Error> {
         let parsed = crate::frames::OpusPacket::parse(packet)?;
         let frames: Vec<&[u8]> = parsed.frames().to_vec();
         let vbr = frames.iter().any(|f| f.len() != frames[0].len());
-        let toc = packet[0];
-        // The chain header grows by one byte per 254 bytes of padding:
-        // search the few candidate counts around the shortfall.
-        let base = compose_packet_code3(toc, &frames, vbr, 0)?.len();
-        let need = target_len.saturating_sub(base);
-        for padding in (need.saturating_sub(8)..=need).rev() {
-            let out = compose_packet_code3(toc, &frames, vbr, padding)?;
-            if out.len() == target_len {
-                return Ok(out);
-            }
+        let toc = packet[0] | 0b11;
+        let base = compose_packet_code3(toc, &frames, vbr, 0)?;
+        if target_len <= base.len() {
+            return Ok(base);
         }
-        compose_packet_code3(toc, &frames, vbr, need)
+        // `excess` = chain bytes + padding bytes; c chain bytes reach
+        // excess in (c-1)·255 + 1 ..= c·255.
+        let excess = target_len - base.len();
+        let chain = excess.div_ceil(255);
+        let padding = excess - chain;
+        let mut out = Vec::with_capacity(target_len);
+        out.push(base[0]);
+        out.push(base[1] | 0x40);
+        out.resize(out.len() + chain - 1, 255);
+        out.push((padding - (chain - 1) * 254) as u8);
+        out.extend_from_slice(&base[2..]);
+        out.resize(target_len, 0);
+        Ok(out)
     }
 
     /// Rebuild the current arm for the current packet duration without
@@ -1280,219 +1355,95 @@ impl OpusEncoder {
             self.redundant_frame_bytes()
         };
         let reset_after_begin = first && std::mem::take(&mut self.reset_celt_after_begin_r);
-        let ch = self.channels;
         let mut arm = self.arm.take().expect("arm installed");
-        let result = (|| -> Result<(Vec<u8>, bool, usize), Error> {
-            match &mut arm {
-                Arm::Celt(enc) => {
-                    debug_assert!(
-                        !plan_end && !begin_r,
-                        "CELT frames carry no §4.5.1 side info"
+        let result = if matches!(arm, Arm::Celt(_)) {
+            self.encode_one_in(
+                &mut arm,
+                pcm,
+                cur,
+                elected,
+                plan_end,
+                begin_r,
+                red_bytes,
+                reset_after_begin,
+            )
+        } else {
+            // A SILK-bearing frame must come out as a legal Opus frame
+            // (§3.2.1 R2: at most 1275 bytes) and, under §2.1.8 hard
+            // CBR, within its fixed share — the size of a CBR packet
+            // must not depend on the signal. A frame that misses is
+            // re-coded without the §4.5.1 transition redundancy (the
+            // §4.5.3 Figure 19 fallback), and failing that suppressed:
+            // one zero-length §3.2.1 frame the decoder conceals (padded
+            // to the fixed size under CBR), with every encoder-side
+            // mirror following the decoder's concealment as for a
+            // §2.1.9 DTX frame.
+            let limit = if self.vbr {
+                1 + MAX_FRAME_BYTES
+            } else {
+                elected.clamp(MIN_PACKET_BYTES, 1 + MAX_FRAME_BYTES)
+            };
+            let fits = |r: &Result<(Vec<u8>, bool, usize), Error>| matches!(r, Ok((p, _, _)) if p.len() <= limit);
+            let arm0 = arm.clone();
+            let carry0 = self.celt_carry.clone();
+            let first_try = self.encode_one_in(
+                &mut arm,
+                pcm,
+                cur,
+                elected,
+                plan_end,
+                begin_r,
+                red_bytes,
+                reset_after_begin,
+            );
+            if fits(&first_try) {
+                first_try
+            } else {
+                let mut retry = None;
+                if begin_r || plan_end {
+                    arm = arm0.clone();
+                    self.celt_carry = carry0.clone();
+                    let r = self.encode_one_in(
+                        &mut arm,
+                        pcm,
+                        cur,
+                        elected,
+                        false,
+                        false,
+                        red_bytes,
+                        reset_after_begin,
                     );
-                    let digital_silence = pcm.iter().all(|&v| v.is_zero());
-                    let inactive = digital_silence || self.celt_inactive;
-                    if self
-                        .celt_dtx
-                        .step(inactive, false, u32::from(self.arm_tenths(cur.mode)))
-                    {
-                        return Ok((enc.dtx_marker()?, false, 0));
+                    if fits(&r) {
+                        retry = Some(r);
                     }
-                    if self.celt_dtx.take_resume() {
-                        enc.force_intra_next();
-                    }
-                    let payload = if digital_silence && self.vbr {
-                        MIN_PACKET_BYTES - 1
-                    } else {
-                        elected.saturating_sub(1).clamp(2, MAX_FRAME_BYTES)
-                    };
-                    let (packet, _info) = enc.encode_packet(pcm, payload)?;
-                    Ok((packet, false, 0))
                 }
-                Arm::HybridMono(h) => {
-                    let plan = if begin_r {
-                        let head = &pcm[..ch * REDUNDANT_FRAME_SAMPLES];
-                        let frame = encode_redundant_celt_frame(
-                            h.celt_state_mut(),
-                            head,
-                            cur.bandwidth,
-                            red_bytes,
-                        )?;
-                        if reset_after_begin {
-                            h.celt_state_mut().reset();
+                match retry {
+                    Some(r) => r,
+                    None => {
+                        arm = arm0;
+                        self.celt_carry = carry0;
+                        match &mut arm {
+                            Arm::SilkMono(a) => a.enc.suppress_next_packet(),
+                            Arm::SilkStereo(a) => a.enc.suppress_next_packet(),
+                            Arm::HybridMono(h) => h.suppress_next_packet(),
+                            Arm::HybridStereo(h) => h.suppress_next_packet(),
+                            Arm::Celt(_) => {}
                         }
-                        RedundancyPlan::Beginning(frame)
-                    } else if plan_end {
-                        RedundancyPlan::End { bytes: red_bytes }
-                    } else {
-                        RedundancyPlan::None
-                    };
-                    let red_extra = plan.bytes();
-                    // Hard CBR: the redundancy comes out of the
-                    // packet's fixed size; otherwise it is extra.
-                    let on_top = if self.vbr { red_extra } else { 0 };
-                    let payload = (elected.saturating_sub(1) + on_top).clamp(2, MAX_FRAME_BYTES);
-                    let packet = h.encode_packet_elected_with(pcm, payload, plan)?;
-                    let carried = packet.len() > 1;
-                    Ok((
-                        packet,
-                        plan_end && carried,
-                        if carried { red_extra } else { 0 },
-                    ))
-                }
-                Arm::HybridStereo(h) => {
-                    let plan = if begin_r {
-                        let head = &pcm[..ch * REDUNDANT_FRAME_SAMPLES];
-                        let frame = encode_redundant_celt_frame(
-                            h.celt_state_mut(),
-                            head,
-                            cur.bandwidth,
-                            red_bytes,
-                        )?;
-                        if reset_after_begin {
-                            h.celt_state_mut().reset();
-                        }
-                        RedundancyPlan::Beginning(frame)
-                    } else if plan_end {
-                        RedundancyPlan::End { bytes: red_bytes }
-                    } else {
-                        RedundancyPlan::None
-                    };
-                    let red_extra = plan.bytes();
-                    // Hard CBR: the redundancy comes out of the
-                    // packet's fixed size; otherwise it is extra.
-                    let on_top = if self.vbr { red_extra } else { 0 };
-                    let payload = (elected.saturating_sub(1) + on_top).clamp(2, MAX_FRAME_BYTES);
-                    let packet = h.encode_packet_elected_with(pcm, payload, plan)?;
-                    let carried = packet.len() > 1;
-                    Ok((
-                        packet,
-                        plan_end && carried,
-                        if carried { red_extra } else { 0 },
-                    ))
-                }
-                Arm::SilkMono(a) => {
-                    let pcm48: Vec<f64> = pcm.iter().map(|&v| v.to_f64()).collect();
-                    let internal = a.decim.process(&pcm48);
-                    // Pre-encode a beginning-position redundant frame
-                    // on the carried CELT chain (§4.5.2: no reset).
-                    let begin_frame = if begin_r {
-                        Some(self.silk_redundant_frame(
-                            &pcm[..ch * REDUNDANT_FRAME_SAMPLES],
-                            cur.bandwidth,
-                            red_bytes,
+                        self.forced_suppression = true;
+                        self.encode_one_in(
+                            &mut arm,
+                            pcm,
+                            cur,
+                            elected,
                             false,
-                        )?)
-                    } else {
-                        None
-                    };
-                    if begin_r || plan_end {
-                        a.enc.set_redundancy_position(Some(if begin_r {
-                            RedundancyPosition::Beginning
-                        } else {
-                            RedundancyPosition::End
-                        }));
-                    }
-                    // The §4.5.1 redundancy is EXTRA bitrate at the
-                    // transition ("the extra bitrate required for
-                    // redundancy", §4.5.3): the primary SILK frames
-                    // keep the full election and the committed
-                    // overage is repaid by the VBR drift control.
-                    // Under hard CBR the packet size is fixed, so the
-                    // redundancy comes out of the election instead.
-                    let reserved = if !self.vbr && (begin_r || plan_end) {
-                        red_bytes
-                    } else {
-                        0
-                    };
-                    let inner = elected
-                        .saturating_sub(reserved)
-                        .clamp(MIN_PACKET_BYTES, 1 + MAX_FRAME_BYTES);
-                    let pkt = a.enc.encode_packet_elected(&internal, inner)?;
-                    if pkt.is_dtx() {
-                        return Ok((pkt.packet, false, 0));
-                    }
-                    let mut packet = pkt.packet;
-                    if let Some(frame) = begin_frame {
-                        let extra = frame.len();
-                        packet.extend_from_slice(&frame);
-                        Ok((packet, false, extra))
-                    } else if plan_end {
-                        // §4.5.2 / Figure 18 `!R`: reset, then encode.
-                        let tail = &pcm[pcm.len() - ch * REDUNDANT_FRAME_SAMPLES..];
-                        let frame =
-                            self.silk_redundant_frame(tail, cur.bandwidth, red_bytes, true)?;
-                        let extra = frame.len();
-                        packet.extend_from_slice(&frame);
-                        Ok((packet, true, extra))
-                    } else {
-                        Ok((packet, false, 0))
-                    }
-                }
-                Arm::SilkStereo(a) => {
-                    let l48: Vec<f64> = pcm.iter().step_by(2).map(|&v| v.to_f64()).collect();
-                    let r48: Vec<f64> =
-                        pcm.iter().skip(1).step_by(2).map(|&v| v.to_f64()).collect();
-                    let l16 = a.decim_l.process(&l48);
-                    let r16 = a.decim_r.process(&r48);
-                    let n = l16.len();
-                    // §4.2.8 one-sample lookahead hold.
-                    let mut left = Vec::with_capacity(n);
-                    left.push(a.held.0);
-                    left.extend_from_slice(&l16[..n - 1]);
-                    let mut right = Vec::with_capacity(n);
-                    right.push(a.held.1);
-                    right.extend_from_slice(&r16[..n - 1]);
-                    let next_lr = Some((l16[n - 1], r16[n - 1]));
-                    a.held = (l16[n - 1], r16[n - 1]);
-
-                    let begin_frame = if begin_r {
-                        Some(self.silk_redundant_frame(
-                            &pcm[..ch * REDUNDANT_FRAME_SAMPLES],
-                            cur.bandwidth,
-                            red_bytes,
                             false,
-                        )?)
-                    } else {
-                        None
-                    };
-                    if begin_r || plan_end {
-                        a.enc.set_redundancy_position(Some(if begin_r {
-                            RedundancyPosition::Beginning
-                        } else {
-                            RedundancyPosition::End
-                        }));
-                    }
-                    // See the mono arm: redundancy is extra bitrate.
-                    let reserved = if !self.vbr && (begin_r || plan_end) {
-                        red_bytes
-                    } else {
-                        0
-                    };
-                    let inner = elected
-                        .saturating_sub(reserved)
-                        .clamp(MIN_PACKET_BYTES, 1 + MAX_FRAME_BYTES);
-                    let pkt = a.enc.encode_packet_elected(&left, &right, next_lr, inner)?;
-                    if pkt.is_dtx() {
-                        return Ok((pkt.packet, false, 0));
-                    }
-                    let mut packet = pkt.packet;
-                    if let Some(frame) = begin_frame {
-                        let extra = frame.len();
-                        packet.extend_from_slice(&frame);
-                        Ok((packet, false, extra))
-                    } else if plan_end {
-                        let tail = &pcm[pcm.len() - ch * REDUNDANT_FRAME_SAMPLES..];
-                        let frame =
-                            self.silk_redundant_frame(tail, cur.bandwidth, red_bytes, true)?;
-                        let extra = frame.len();
-                        packet.extend_from_slice(&frame);
-                        Ok((packet, true, extra))
-                    } else {
-                        Ok((packet, false, 0))
+                            red_bytes,
+                            reset_after_begin,
+                        )
                     }
                 }
             }
-        })();
+        };
         // §6 final range of this Opus frame: the main coder's `rng`,
         // XORed with the redundant frame's when one rides along.
         if let Ok((packet, _, red_extra)) = &result {
@@ -1524,6 +1475,245 @@ impl OpusEncoder {
         }
         self.arm = Some(arm);
         result
+    }
+
+    /// One attempt at an Opus frame on `arm` (see [`Self::encode_one`]).
+    #[allow(clippy::too_many_arguments)]
+    fn encode_one_in<S: PcmSample>(
+        &mut self,
+        arm: &mut Arm,
+        pcm: &[S],
+        cur: StreamConfig,
+        elected: usize,
+        plan_end: bool,
+        begin_r: bool,
+        red_bytes: usize,
+        reset_after_begin: bool,
+    ) -> Result<(Vec<u8>, bool, usize), Error> {
+        let ch = self.channels;
+        if reset_after_begin && !begin_r {
+            // The beginning-position frame was dropped: the §4.5.2
+            // main-layer reset it deferred lands now.
+            match arm {
+                Arm::HybridMono(h) => h.celt_state_mut().reset(),
+                Arm::HybridStereo(h) => h.celt_state_mut().reset(),
+                _ => {}
+            }
+        }
+        match arm {
+            Arm::Celt(enc) => {
+                debug_assert!(
+                    !plan_end && !begin_r,
+                    "CELT frames carry no §4.5.1 side info"
+                );
+                let digital_silence = pcm.iter().all(|&v| v.is_zero());
+                let inactive = digital_silence || self.celt_inactive;
+                if self
+                    .celt_dtx
+                    .step(inactive, false, u32::from(self.arm_tenths(cur.mode)))
+                {
+                    return Ok((enc.dtx_marker()?, false, 0));
+                }
+                if self.celt_dtx.take_resume() {
+                    enc.force_intra_next();
+                }
+                let payload = if digital_silence && self.vbr {
+                    MIN_PACKET_BYTES - 1
+                } else {
+                    elected.saturating_sub(1).clamp(2, MAX_FRAME_BYTES)
+                };
+                let (packet, _info) = enc.encode_packet(pcm, payload)?;
+                Ok((packet, false, 0))
+            }
+            Arm::HybridMono(h) => {
+                let plan = if begin_r {
+                    let head = &pcm[..ch * REDUNDANT_FRAME_SAMPLES];
+                    let frame = encode_redundant_celt_frame(
+                        h.celt_state_mut(),
+                        head,
+                        cur.bandwidth,
+                        red_bytes,
+                    )?;
+                    if reset_after_begin {
+                        h.celt_state_mut().reset();
+                    }
+                    RedundancyPlan::Beginning(frame)
+                } else if plan_end {
+                    RedundancyPlan::End { bytes: red_bytes }
+                } else {
+                    RedundancyPlan::None
+                };
+                let red_extra = plan.bytes();
+                // Hard CBR: the redundancy comes out of the
+                // packet's fixed size; otherwise it is extra.
+                let on_top = if self.vbr { red_extra } else { 0 };
+                let payload = (elected.saturating_sub(1) + on_top).clamp(2, MAX_FRAME_BYTES);
+                let packet = h.encode_packet_elected_with(pcm, payload, plan)?;
+                let carried = packet.len() > 1;
+                Ok((
+                    packet,
+                    plan_end && carried,
+                    if carried { red_extra } else { 0 },
+                ))
+            }
+            Arm::HybridStereo(h) => {
+                let plan = if begin_r {
+                    let head = &pcm[..ch * REDUNDANT_FRAME_SAMPLES];
+                    let frame = encode_redundant_celt_frame(
+                        h.celt_state_mut(),
+                        head,
+                        cur.bandwidth,
+                        red_bytes,
+                    )?;
+                    if reset_after_begin {
+                        h.celt_state_mut().reset();
+                    }
+                    RedundancyPlan::Beginning(frame)
+                } else if plan_end {
+                    RedundancyPlan::End { bytes: red_bytes }
+                } else {
+                    RedundancyPlan::None
+                };
+                let red_extra = plan.bytes();
+                // Hard CBR: the redundancy comes out of the
+                // packet's fixed size; otherwise it is extra.
+                let on_top = if self.vbr { red_extra } else { 0 };
+                let payload = (elected.saturating_sub(1) + on_top).clamp(2, MAX_FRAME_BYTES);
+                let packet = h.encode_packet_elected_with(pcm, payload, plan)?;
+                let carried = packet.len() > 1;
+                Ok((
+                    packet,
+                    plan_end && carried,
+                    if carried { red_extra } else { 0 },
+                ))
+            }
+            Arm::SilkMono(a) => {
+                let pcm48: Vec<f64> = pcm.iter().map(|&v| v.to_f64()).collect();
+                let internal = a.decim.process(&pcm48);
+                // Pre-encode a beginning-position redundant frame
+                // on the carried CELT chain (§4.5.2: no reset).
+                let begin_frame = if begin_r {
+                    Some(self.silk_redundant_frame(
+                        &pcm[..ch * REDUNDANT_FRAME_SAMPLES],
+                        cur.bandwidth,
+                        red_bytes,
+                        false,
+                    )?)
+                } else {
+                    None
+                };
+                if begin_r || plan_end {
+                    a.enc.set_redundancy_position(Some(if begin_r {
+                        RedundancyPosition::Beginning
+                    } else {
+                        RedundancyPosition::End
+                    }));
+                }
+                // The §4.5.1 redundancy is EXTRA bitrate at the
+                // transition ("the extra bitrate required for
+                // redundancy", §4.5.3): the primary SILK frames
+                // keep the full election and the committed
+                // overage is repaid by the VBR drift control.
+                // Under hard CBR the packet size is fixed, so the
+                // redundancy comes out of the election instead.
+                let reserved = if !self.vbr && (begin_r || plan_end) {
+                    red_bytes
+                } else {
+                    0
+                };
+                // §3.2.1 R2: the SILK frame and its redundant CELT
+                // frame share the 1275-byte frame limit.
+                let cap = 1 + MAX_FRAME_BYTES - if begin_r || plan_end { red_bytes } else { 0 };
+                let inner = elected
+                    .saturating_sub(reserved)
+                    .min(cap)
+                    .max(MIN_PACKET_BYTES);
+                let pkt = a.enc.encode_packet_elected(&internal, inner)?;
+                if pkt.is_dtx() {
+                    return Ok((pkt.packet, false, 0));
+                }
+                let mut packet = pkt.packet;
+                if let Some(frame) = begin_frame {
+                    let extra = frame.len();
+                    packet.extend_from_slice(&frame);
+                    Ok((packet, false, extra))
+                } else if plan_end {
+                    // §4.5.2 / Figure 18 `!R`: reset, then encode.
+                    let tail = &pcm[pcm.len() - ch * REDUNDANT_FRAME_SAMPLES..];
+                    let frame = self.silk_redundant_frame(tail, cur.bandwidth, red_bytes, true)?;
+                    let extra = frame.len();
+                    packet.extend_from_slice(&frame);
+                    Ok((packet, true, extra))
+                } else {
+                    Ok((packet, false, 0))
+                }
+            }
+            Arm::SilkStereo(a) => {
+                let l48: Vec<f64> = pcm.iter().step_by(2).map(|&v| v.to_f64()).collect();
+                let r48: Vec<f64> = pcm.iter().skip(1).step_by(2).map(|&v| v.to_f64()).collect();
+                let l16 = a.decim_l.process(&l48);
+                let r16 = a.decim_r.process(&r48);
+                let n = l16.len();
+                // §4.2.8 one-sample lookahead hold.
+                let mut left = Vec::with_capacity(n);
+                left.push(a.held.0);
+                left.extend_from_slice(&l16[..n - 1]);
+                let mut right = Vec::with_capacity(n);
+                right.push(a.held.1);
+                right.extend_from_slice(&r16[..n - 1]);
+                let next_lr = Some((l16[n - 1], r16[n - 1]));
+                a.held = (l16[n - 1], r16[n - 1]);
+
+                let begin_frame = if begin_r {
+                    Some(self.silk_redundant_frame(
+                        &pcm[..ch * REDUNDANT_FRAME_SAMPLES],
+                        cur.bandwidth,
+                        red_bytes,
+                        false,
+                    )?)
+                } else {
+                    None
+                };
+                if begin_r || plan_end {
+                    a.enc.set_redundancy_position(Some(if begin_r {
+                        RedundancyPosition::Beginning
+                    } else {
+                        RedundancyPosition::End
+                    }));
+                }
+                // See the mono arm: redundancy is extra bitrate.
+                let reserved = if !self.vbr && (begin_r || plan_end) {
+                    red_bytes
+                } else {
+                    0
+                };
+                // §3.2.1 R2: the SILK frame and its redundant CELT
+                // frame share the 1275-byte frame limit.
+                let cap = 1 + MAX_FRAME_BYTES - if begin_r || plan_end { red_bytes } else { 0 };
+                let inner = elected
+                    .saturating_sub(reserved)
+                    .min(cap)
+                    .max(MIN_PACKET_BYTES);
+                let pkt = a.enc.encode_packet_elected(&left, &right, next_lr, inner)?;
+                if pkt.is_dtx() {
+                    return Ok((pkt.packet, false, 0));
+                }
+                let mut packet = pkt.packet;
+                if let Some(frame) = begin_frame {
+                    let extra = frame.len();
+                    packet.extend_from_slice(&frame);
+                    Ok((packet, false, extra))
+                } else if plan_end {
+                    let tail = &pcm[pcm.len() - ch * REDUNDANT_FRAME_SAMPLES..];
+                    let frame = self.silk_redundant_frame(tail, cur.bandwidth, red_bytes, true)?;
+                    let extra = frame.len();
+                    packet.extend_from_slice(&frame);
+                    Ok((packet, true, extra))
+                } else {
+                    Ok((packet, false, 0))
+                }
+            }
+        }
     }
 
     /// Encode a §4.5.1 redundant CELT frame from a SILK-only packet's

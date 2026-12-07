@@ -119,6 +119,10 @@ pub struct VbrRateControl {
     reservoir_bits: f64,
     /// Reservoir cap (constrained mode only).
     reservoir_cap_bits: f64,
+    /// Largest electable packet (TOC and framing included): the
+    /// §3.2.1 code-0 maximum, or a multi-frame packet's for
+    /// [`Self::for_packet`].
+    max_packet_bytes: usize,
 }
 
 impl VbrRateControl {
@@ -159,6 +163,52 @@ impl VbrRateControl {
         if !(min_bits..=max_bits).contains(&target_bits) {
             return Err(Error::MalformedPacket);
         }
+        Ok(Self::build(
+            target_bits,
+            target_bitrate_bps,
+            frame_tenths_ms,
+            constrained,
+            reservoir_ms,
+            MAX_PACKET_BYTES,
+        ))
+    }
+
+    /// Controller for one **packet** of `packet_tenths_ms` whose
+    /// largest legal size is `max_packet_bytes` (a §3.2.5 code-3
+    /// packet of several frames may exceed the code-0 limit). The
+    /// per-packet target is clamped into `[3, max_packet_bytes]`
+    /// bytes instead of being refused, so every §2.1.1 bitrate pairs
+    /// with every §2.1.4 duration (a target below the smallest packet
+    /// codes at the floor, one above the largest at the ceiling).
+    pub(crate) fn for_packet(
+        target_bitrate_bps: u32,
+        packet_tenths_ms: u16,
+        constrained: bool,
+        max_packet_bytes: usize,
+    ) -> Self {
+        let max_packet_bytes = max_packet_bytes.max(MIN_PACKET_BYTES);
+        let bitrate = target_bitrate_bps.max(1);
+        let tenths = packet_tenths_ms.max(1);
+        let target_bits = (f64::from(bitrate) * f64::from(tenths) / 10_000.0)
+            .clamp((MIN_PACKET_BYTES * 8) as f64, (max_packet_bytes * 8) as f64);
+        Self::build(
+            target_bits,
+            bitrate,
+            tenths,
+            constrained,
+            DEFAULT_RESERVOIR_MS,
+            max_packet_bytes,
+        )
+    }
+
+    fn build(
+        target_bits: f64,
+        target_bitrate_bps: u32,
+        frame_tenths_ms: u16,
+        constrained: bool,
+        reservoir_ms: u32,
+        max_packet_bytes: usize,
+    ) -> Self {
         let reservoir_cap_bits = if constrained {
             f64::from(target_bitrate_bps) * f64::from(reservoir_ms) / 1000.0
         } else {
@@ -169,7 +219,7 @@ impl VbrRateControl {
         } else {
             f64::from(target_bitrate_bps) * f64::from(UNCONSTRAINED_BANK_MS) / 1000.0
         };
-        Ok(Self {
+        Self {
             target_bits,
             drift_bits: 0.0,
             drift_window_bits: target_bits,
@@ -178,7 +228,8 @@ impl VbrRateControl {
             constrained,
             reservoir_bits: 0.0,
             reservoir_cap_bits,
-        })
+            max_packet_bytes,
+        }
     }
 
     /// Target bits per packet (TOC included).
@@ -201,7 +252,7 @@ impl VbrRateControl {
         if self.constrained {
             self.target_bits + self.reservoir_bits
         } else {
-            (MAX_PACKET_BYTES * 8) as f64
+            (self.max_packet_bytes * 8) as f64
         }
     }
 
@@ -222,7 +273,7 @@ impl VbrRateControl {
             want = self.target_bits + bias_bits + draw;
         }
         let bytes = (want / 8.0).round() as i64;
-        bytes.clamp(MIN_PACKET_BYTES as i64, MAX_PACKET_BYTES as i64) as usize
+        bytes.clamp(MIN_PACKET_BYTES as i64, self.max_packet_bytes as i64) as usize
     }
 
     /// Commit an emitted packet of `packet_bytes` total bytes: update
