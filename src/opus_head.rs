@@ -47,11 +47,13 @@ pub const OPUS_HEAD_MAGIC: &[u8; 8] = b"OpusHead";
 /// §5.1.1 channel-mapping table.
 pub const OPUS_HEAD_MIN_LEN: usize = 19;
 
-/// The maximum recognized major version. RFC 7845 §5.1 item 2: an
+/// The largest accepted raw version octet. RFC 7845 §5.1 item 2: an
 /// implementation "SHOULD accept any stream with a version number of
 /// '15' or less, and SHOULD assume any stream with a version number
 /// '16' or greater is incompatible." The major version is the upper
-/// nibble, so versions `0x00..=0x0F` are accepted.
+/// nibble (0 for this specification) and the lower nibble is a
+/// compatible minor revision, so raw versions `0x00..=0x0F` are
+/// accepted and `0x10..=0xFF` are rejected.
 pub const OPUS_HEAD_MAX_VERSION: u8 = 15;
 
 /// Errors that can arise parsing an `OpusHead` identification header.
@@ -68,8 +70,8 @@ pub enum OpusHeadError {
     },
     /// The leading 8 octets are not the [`OPUS_HEAD_MAGIC`] signature.
     BadMagic,
-    /// The major version (upper nibble of the version octet) exceeds
-    /// [`OPUS_HEAD_MAX_VERSION`]; the stream is from an incompatible
+    /// The version octet exceeds [`OPUS_HEAD_MAX_VERSION`] (its upper,
+    /// "major" nibble is not 0); the stream is from an incompatible
     /// future encapsulation revision (RFC 7845 §5.1 item 2).
     IncompatibleVersion {
         /// The raw version octet.
@@ -131,7 +133,8 @@ impl core::fmt::Display for OpusHeadError {
             OpusHeadError::IncompatibleVersion { version } => {
                 write!(
                     f,
-                    "OpusHead major version {} > {OPUS_HEAD_MAX_VERSION}",
+                    "OpusHead version {version} (major version {}) is incompatible: \
+                     only versions 0..={OPUS_HEAD_MAX_VERSION} (major version 0) are supported",
                     version >> 4
                 )
             }
@@ -216,14 +219,132 @@ impl ChannelMappingTable {
     pub fn output_channels(&self) -> u8 {
         self.mapping.len() as u8
     }
+
+    /// Check this table against every RFC 7845 §5.1.1 MUST that does
+    /// not depend on the mapping family — the same checks
+    /// [`OpusHead::parse`] applies to an on-wire table:
+    ///
+    /// * at least one output channel (§5.1 item 3: `C` "MUST NOT be
+    ///   zero") and at most 255 (`C` is an 8-bit field);
+    /// * `N ≥ 1` (§5.1.1 item 1);
+    /// * `M ≤ N` and `M + N ≤ 255` (§5.1.1 item 2);
+    /// * every mapping index `< M + N` or exactly 255 (§5.1.1 item 3).
+    ///
+    /// A table built field-by-field (e.g. through [`Self::new`]) is not
+    /// validated on construction; [`crate::MultistreamDecoder`] runs this
+    /// check before routing any decoded channel.
+    pub fn validate(&self) -> Result<(), OpusHeadError> {
+        if self.mapping.is_empty() {
+            return Err(OpusHeadError::ZeroChannels);
+        }
+        if self.mapping.len() > 255 {
+            return Err(OpusHeadError::ChannelCountForFamily {
+                family: 255,
+                channels: 255,
+            });
+        }
+        if self.stream_count == 0 {
+            return Err(OpusHeadError::ZeroStreams);
+        }
+        if self.coupled_count > self.stream_count {
+            return Err(OpusHeadError::CoupledExceedsStreams {
+                streams: self.stream_count,
+                coupled: self.coupled_count,
+            });
+        }
+        if self.decoded_channels() > 255 {
+            return Err(OpusHeadError::TooManyDecodedChannels {
+                streams: self.stream_count,
+                coupled: self.coupled_count,
+            });
+        }
+        let decoded_channels = self.decoded_channels() as u8;
+        for (c, &index) in self.mapping.iter().enumerate() {
+            if index != 255 && index >= decoded_channels {
+                return Err(OpusHeadError::MappingIndexOutOfRange {
+                    output_channel: c as u8,
+                    index,
+                    decoded_channels,
+                });
+            }
+        }
+        Ok(())
+    }
 }
+
+/// A loudspeaker position named by RFC 7845 §5.1.1.1 (family 0) and
+/// §5.1.1.2 (family 1, the Vorbis channel order).
+///
+/// The family-0/1 layouts name `left`/`right` (stereo) and `left`,
+/// `center`, `right` (linear surround) without a front/rear
+/// qualifier; they are reported as the front positions. "Side" and
+/// "rear" follow the RFC's own wording (§5.1.1.2: implementations
+/// "SHOULD identify 'side' or 'rear' speaker locations with 'surround'
+/// and 'back' as appropriate" when talking to other systems).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SpeakerPosition {
+    /// The single channel of a monophonic layout.
+    Mono,
+    /// Front left (also the left channel of stereo / linear surround).
+    FrontLeft,
+    /// Front center (also the center of linear surround).
+    FrontCenter,
+    /// Front right (also the right channel of stereo / linear surround).
+    FrontRight,
+    /// Side left (6.1 / 7.1).
+    SideLeft,
+    /// Side right (6.1 / 7.1).
+    SideRight,
+    /// Rear left (quadraphonic, 5.0, 5.1, 7.1).
+    RearLeft,
+    /// Rear right (quadraphonic, 5.0, 5.1, 7.1).
+    RearRight,
+    /// Rear center (6.1).
+    RearCenter,
+    /// Low Frequency Effects (5.1, 6.1, 7.1).
+    Lfe,
+}
+
+/// RFC 7845 §5.1.1.2 family-1 (Vorbis order) layouts, indexed by
+/// `C − 1` for `C` in 1..=8. Families 0 and 1 agree for `C ≤ 2`.
+const VORBIS_LAYOUTS: [&[SpeakerPosition]; 8] = {
+    use SpeakerPosition::*;
+    [
+        &[Mono],
+        &[FrontLeft, FrontRight],
+        &[FrontLeft, FrontCenter, FrontRight],
+        &[FrontLeft, FrontRight, RearLeft, RearRight],
+        &[FrontLeft, FrontCenter, FrontRight, RearLeft, RearRight],
+        &[FrontLeft, FrontCenter, FrontRight, RearLeft, RearRight, Lfe],
+        &[
+            FrontLeft,
+            FrontCenter,
+            FrontRight,
+            SideLeft,
+            SideRight,
+            RearCenter,
+            Lfe,
+        ],
+        &[
+            FrontLeft,
+            FrontCenter,
+            FrontRight,
+            SideLeft,
+            SideRight,
+            RearLeft,
+            RearRight,
+            Lfe,
+        ],
+    ]
+};
 
 /// A decoded `OpusHead` identification header (RFC 7845 §5.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct OpusHead {
-    /// Raw version octet (RFC 7845 §5.1 item 2). The major version (upper
-    /// nibble) has been validated ≤ [`OPUS_HEAD_MAX_VERSION`].
+    /// Raw version octet (RFC 7845 §5.1 item 2), validated
+    /// ≤ [`OPUS_HEAD_MAX_VERSION`] (major nibble 0; any minor nibble).
     pub version: u8,
     /// Output channel count `C` (§5.1 item 3); always ≥ 1.
     pub channel_count: u8,
@@ -284,7 +405,7 @@ impl OpusHead {
             return Err(OpusHeadError::BadMagic);
         }
         let version = packet[8];
-        if version >> 4 > 0 {
+        if version > OPUS_HEAD_MAX_VERSION {
             return Err(OpusHeadError::IncompatibleVersion { version });
         }
         let channel_count = packet[9];
@@ -314,7 +435,13 @@ impl OpusHead {
             }
         } else {
             // §5.1.1 families ≥ 1 carry an explicit table: N (1 byte),
-            // M (1 byte), then C mapping octets.
+            // M (1 byte), then C mapping octets. Family 255 allows
+            // 1..=255 channels (§5.1.1.3), and the reserved families
+            // 2..=254 are read exactly like 255 (§5.1.1.4: a demuxer
+            // "SHOULD act as though the value is 255"). Bytes after the
+            // table are ignored: §5.1 forbids treating a header as
+            // invalid for carrying extra data from a newer minor
+            // version.
             // `channel_count` is already validated non-zero above, so
             // the family-1 range check is just the upper bound of 8.
             if mapping_family == 1 && channel_count > 8 {
@@ -396,7 +523,7 @@ impl OpusHead {
     /// otherwise the parse of the produced bytes would not reconstruct
     /// this value. Successful output always reparses equal.
     pub fn compose(&self) -> Result<Vec<u8>, OpusHeadError> {
-        if self.version >> 4 > 0 {
+        if self.version > OPUS_HEAD_MAX_VERSION {
             return Err(OpusHeadError::IncompatibleVersion {
                 version: self.version,
             });
@@ -479,6 +606,34 @@ impl OpusHead {
             }
         }
         Ok(out)
+    }
+
+    /// The speaker position of each output channel, in output-channel
+    /// order, for the mapping families that define one: family 0
+    /// (§5.1.1.1: mono / stereo) and family 1 (§5.1.1.2: the Vorbis
+    /// channel order for 1..=8 channels).
+    ///
+    /// Returns `None` for family 255 (§5.1.1.3: "No defined channel
+    /// meaning") and for every reserved family 2..=254, which §5.1.1.4
+    /// says a demuxer "SHOULD act as though the value is 255".
+    pub fn speaker_positions(&self) -> Option<&'static [SpeakerPosition]> {
+        match self.mapping_family {
+            0 if (1..=2).contains(&self.channel_count) => {
+                Some(VORBIS_LAYOUTS[self.channel_count as usize - 1])
+            }
+            1 if (1..=8).contains(&self.channel_count) => {
+                Some(VORBIS_LAYOUTS[self.channel_count as usize - 1])
+            }
+            _ => None,
+        }
+    }
+
+    /// `true` when the mapping family is one RFC 7845 defines (0, 1 or
+    /// 255); `false` for the reserved families 2..=254 (§5.1.1.4),
+    /// which [`Self::parse`] reads exactly like family 255 — an explicit
+    /// §5.1.1 table with no defined channel meaning.
+    pub fn is_defined_mapping_family(&self) -> bool {
+        matches!(self.mapping_family, 0 | 1 | 255)
     }
 
     /// Linear playback scale factor derived from the §5.1 output gain:
@@ -919,6 +1074,242 @@ mod tests {
         assert_eq!(ps.consume(960), 540);
         assert!(ps.is_done());
         assert_eq!(ps.consume(960), 0);
+    }
+
+    /// Build a family-`family` header with an explicit table.
+    fn table_header(family: u8, version: u8, n: u8, m: u8, map: &[u8]) -> Vec<u8> {
+        let mut h = Vec::new();
+        h.extend_from_slice(OPUS_HEAD_MAGIC);
+        h.push(version);
+        h.push(map.len() as u8);
+        h.extend_from_slice(&312u16.to_le_bytes());
+        h.extend_from_slice(&0u32.to_le_bytes());
+        h.extend_from_slice(&0i16.to_le_bytes());
+        h.push(family);
+        h.push(n);
+        h.push(m);
+        h.extend_from_slice(map);
+        h
+    }
+
+    /// §5.1 item 2: every version 0..=15 (major nibble 0, any minor
+    /// nibble) is accepted; every version ≥ 16 is incompatible.
+    #[test]
+    fn version_nibble_rule_exhaustive() {
+        for v in 0u8..=255 {
+            let mut h = family0_header(2);
+            h[8] = v;
+            let got = OpusHead::parse(&h);
+            if v <= 15 {
+                assert_eq!(got.unwrap().version, v, "version {v} must be accepted");
+            } else {
+                assert_eq!(
+                    got,
+                    Err(OpusHeadError::IncompatibleVersion { version: v }),
+                    "version {v} must be rejected"
+                );
+            }
+        }
+        let msg = OpusHeadError::IncompatibleVersion { version: 16 }.to_string();
+        assert!(msg.contains("version 16"), "{msg}");
+        assert!(msg.contains("major version 1"), "{msg}");
+    }
+
+    /// §5.1: a compatible-major / newer-minor header MUST NOT be
+    /// rejected for carrying data after the fields specified here.
+    #[test]
+    fn trailing_data_from_newer_minor_version_accepted() {
+        let mut h = family0_header(2);
+        h[8] = 0x03;
+        let base = OpusHead::parse(&h).unwrap();
+        h.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(OpusHead::parse(&h).unwrap(), base);
+
+        let mut h = table_header(1, 0x0F, 4, 2, &[0, 4, 1, 2, 3, 5]);
+        let base = OpusHead::parse(&h).unwrap();
+        h.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(OpusHead::parse(&h).unwrap(), base);
+    }
+
+    /// §5.1.1 item 2: `M + N ≤ 255` on the parse side (N = M = 128).
+    #[test]
+    fn parse_rejects_more_than_255_decoded_channels() {
+        let h = table_header(255, 1, 128, 128, &[0]);
+        assert_eq!(
+            OpusHead::parse(&h),
+            Err(OpusHeadError::TooManyDecodedChannels {
+                streams: 128,
+                coupled: 128,
+            })
+        );
+        // The bound itself (M + N = 255) is legal.
+        let h = table_header(255, 1, 128, 127, &[254, 255]);
+        let head = OpusHead::parse(&h).unwrap();
+        assert_eq!(head.mapping.decoded_channels(), 255);
+    }
+
+    /// §5.1.1 item 2: `M = N` (every stream coupled) is legal; §5.1.1
+    /// item 3: `C` need not equal `M + N`, indices may repeat and
+    /// decoded channels may go unused.
+    #[test]
+    fn mapping_shapes_the_rfc_allows() {
+        let head = OpusHead::parse(&table_header(1, 1, 2, 2, &[0, 1, 2, 3])).unwrap();
+        assert_eq!(head.mapping.decoded_channels(), 4);
+        // C = 1 from M + N = 3 decoded channels.
+        let head = OpusHead::parse(&table_header(1, 1, 2, 1, &[2])).unwrap();
+        assert_eq!(head.channel_count, 1);
+        // Repeated index, unused channels.
+        let head = OpusHead::parse(&table_header(1, 1, 3, 0, &[1, 1, 1])).unwrap();
+        assert_eq!(head.mapping.mapping, vec![1, 1, 1]);
+    }
+
+    /// §5.1.1.3: family 255 allows up to 255 output channels;
+    /// §5.1.1.4: reserved families 2..=254 are read like 255.
+    #[test]
+    fn family_255_and_reserved_families() {
+        let map: Vec<u8> = (0..255u8)
+            .map(|c| if c % 7 == 0 { 255 } else { c % 3 })
+            .collect();
+        let head = OpusHead::parse(&table_header(255, 1, 2, 1, &map)).unwrap();
+        assert_eq!(head.channel_count, 255);
+        assert_eq!(head.mapping.mapping, map);
+        assert!(head.is_defined_mapping_family());
+        assert_eq!(head.speaker_positions(), None);
+
+        for family in [2u8, 3, 100, 254] {
+            let h = table_header(family, 1, 1, 0, &[0, 255, 0]);
+            let head = OpusHead::parse(&h).unwrap();
+            assert_eq!(head.mapping_family, family);
+            assert_eq!(
+                head.mapping,
+                ChannelMappingTable::new(1, 0, vec![0, 255, 0])
+            );
+            assert!(!head.is_defined_mapping_family());
+            assert_eq!(head.speaker_positions(), None);
+            // Reserved families get the same MUST checks as 255.
+            let bad = table_header(family, 1, 1, 0, &[1]);
+            assert!(matches!(
+                OpusHead::parse(&bad),
+                Err(OpusHeadError::MappingIndexOutOfRange { .. })
+            ));
+            assert_eq!(head.compose().unwrap(), h);
+        }
+    }
+
+    /// §5.1.1.1 / §5.1.1.2 speaker positions (Vorbis channel order).
+    #[test]
+    fn speaker_positions_follow_the_vorbis_order() {
+        use SpeakerPosition::*;
+        let head = OpusHead::parse(&family0_header(1)).unwrap();
+        assert_eq!(head.speaker_positions(), Some(&[Mono][..]));
+        let head = OpusHead::parse(&family0_header(2)).unwrap();
+        assert_eq!(head.speaker_positions(), Some(&[FrontLeft, FrontRight][..]));
+
+        let want: [&[SpeakerPosition]; 8] = [
+            &[Mono],
+            &[FrontLeft, FrontRight],
+            &[FrontLeft, FrontCenter, FrontRight],
+            &[FrontLeft, FrontRight, RearLeft, RearRight],
+            &[FrontLeft, FrontCenter, FrontRight, RearLeft, RearRight],
+            &[FrontLeft, FrontCenter, FrontRight, RearLeft, RearRight, Lfe],
+            &[
+                FrontLeft,
+                FrontCenter,
+                FrontRight,
+                SideLeft,
+                SideRight,
+                RearCenter,
+                Lfe,
+            ],
+            &[
+                FrontLeft,
+                FrontCenter,
+                FrontRight,
+                SideLeft,
+                SideRight,
+                RearLeft,
+                RearRight,
+                Lfe,
+            ],
+        ];
+        for (i, layout) in want.iter().enumerate() {
+            let c = i as u8 + 1;
+            let map: Vec<u8> = (0..c).collect();
+            let head = OpusHead::parse(&table_header(1, 1, c, 0, &map)).unwrap();
+            assert_eq!(head.speaker_positions(), Some(*layout), "C = {c}");
+        }
+    }
+
+    /// §5.1 item 6: the gain is exactly `pow(10, g / (20 * 256))`, i.e.
+    /// Q7.8 dB — 256 units are 1 dB — over the whole signed range.
+    #[test]
+    fn output_gain_formula_is_exact_q7_8_db() {
+        for g in [i16::MIN, -5120, -573, -1, 0, 1, 111, 256, 5120, i16::MAX] {
+            let mut h = family0_header(1);
+            h[16..18].copy_from_slice(&g.to_le_bytes());
+            let head = OpusHead::parse(&h).unwrap();
+            assert_eq!(head.output_gain_q7_8, g, "signed little-endian field");
+            let want = 10f64.powf(f64::from(g) / 5120.0);
+            assert!(
+                (head.output_gain_linear() / want - 1.0).abs() < 1e-12,
+                "g = {g}"
+            );
+        }
+        // 256 = +1 dB; 5120 = +20 dB = ×10; −5120 = ×0.1.
+        let mut pcm = vec![1000i16, -1000, 1001];
+        apply_output_gain(&mut pcm, 5120);
+        assert_eq!(pcm, vec![10000, -10000, 10010]);
+        apply_output_gain(&mut pcm, -5120);
+        assert_eq!(pcm, vec![1000, -1000, 1001]);
+        // −128 dB drives full scale to silence.
+        let mut pcm = vec![i16::MAX, i16::MIN];
+        apply_output_gain(&mut pcm, i16::MIN);
+        assert_eq!(pcm, vec![0, 0]);
+    }
+
+    /// `ChannelMappingTable::validate` enforces every §5.1.1 MUST.
+    #[test]
+    fn mapping_table_validate() {
+        assert_eq!(
+            ChannelMappingTable::new(4, 2, vec![0, 1, 2, 3, 4, 5]).validate(),
+            Ok(())
+        );
+        assert_eq!(ChannelMappingTable::new(1, 0, vec![255]).validate(), Ok(()));
+        assert_eq!(
+            ChannelMappingTable::new(1, 0, vec![]).validate(),
+            Err(OpusHeadError::ZeroChannels)
+        );
+        assert_eq!(
+            ChannelMappingTable::new(0, 0, vec![255]).validate(),
+            Err(OpusHeadError::ZeroStreams)
+        );
+        assert_eq!(
+            ChannelMappingTable::new(1, 2, vec![0]).validate(),
+            Err(OpusHeadError::CoupledExceedsStreams {
+                streams: 1,
+                coupled: 2
+            })
+        );
+        assert_eq!(
+            ChannelMappingTable::new(200, 100, vec![0]).validate(),
+            Err(OpusHeadError::TooManyDecodedChannels {
+                streams: 200,
+                coupled: 100
+            })
+        );
+        assert_eq!(
+            ChannelMappingTable::new(2, 1, vec![0, 3]).validate(),
+            Err(OpusHeadError::MappingIndexOutOfRange {
+                output_channel: 1,
+                index: 3,
+                decoded_channels: 3
+            })
+        );
+        assert!(
+            ChannelMappingTable::new(1, 0, vec![0; 256])
+                .validate()
+                .is_err()
+        );
     }
 
     #[test]

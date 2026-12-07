@@ -11,6 +11,9 @@ use oxideav_opus::{
     OpusFrameRouting, OpusHead, OpusHeadError, OpusPacket, OpusTocByte, PreSkip,
     SelfDelimitedParse, SilkBandwidth, StreamPacket,
 };
+// Reachable through the public `opus_head` module (not re-exported at
+// the crate root).
+use oxideav_opus::opus_head::SpeakerPosition;
 #[cfg(feature = "registry")]
 use oxideav_opus::{OpusEncoderOptions, OpusStreamDecoder, OpusStreamEncoder};
 
@@ -55,6 +58,7 @@ const _: () = {
         PreSkip,
         SelfDelimitedParse<'static>,
         SilkBandwidth,
+        SpeakerPosition,
         StreamPacket<'static>,
     );
 
@@ -79,6 +83,8 @@ const _: () = {
     copy::<FrameOutcome>();
     copy::<PreSkip>();
     copy::<StreamPacket<'static>>();
+    copy::<SpeakerPosition>();
+    eq::<SpeakerPosition>();
     eq::<OpusTocByte>();
     eq::<OpusFrameRouting>();
     eq::<OpusHead>();
