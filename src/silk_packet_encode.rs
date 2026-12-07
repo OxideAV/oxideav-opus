@@ -441,7 +441,7 @@ pub fn encode_silk_only_packet_stereo_red(
     lbrr: &[StereoIntervalLbrr<'_>],
     redundancy_position: Option<RedundancyPosition>,
 ) -> Result<(Vec<u8>, StereoPacketPredictions, StereoLbrrPredictions), Error> {
-    let (packet, regular, lbrr_pred, _rng) = encode_silk_only_packet_stereo_red_rng(
+    let (packet, regular, lbrr_pred, _rng, _side_bits) = encode_silk_only_packet_stereo_red_rng(
         bandwidth,
         frame_size_tenths_ms,
         intervals,
@@ -460,7 +460,16 @@ pub(crate) fn encode_silk_only_packet_stereo_red_rng(
     intervals: &[StereoIntervalScripts<'_>],
     lbrr: &[StereoIntervalLbrr<'_>],
     redundancy_position: Option<RedundancyPosition>,
-) -> Result<(Vec<u8>, StereoPacketPredictions, StereoLbrrPredictions, u32), Error> {
+) -> Result<
+    (
+        Vec<u8>,
+        StereoPacketPredictions,
+        StereoLbrrPredictions,
+        u32,
+        u32,
+    ),
+    Error,
+> {
     let num_silk_frames = silk_frame_count(frame_size_tenths_ms).ok_or(Error::MalformedPacket)?;
     if intervals.len() != num_silk_frames as usize || lbrr.len() != num_silk_frames as usize {
         return Err(Error::MalformedPacket);
@@ -587,6 +596,7 @@ pub(crate) fn encode_silk_only_packet_stereo_red_rng(
     let mut side_state = ChannelDecodeState::new();
     let mut mid_pred: Vec<SilkFrameDecoded> = Vec::with_capacity(intervals.len());
     let mut side_pred: Vec<Option<SilkFrameDecoded>> = Vec::with_capacity(intervals.len());
+    let mut side_bits = 0u32;
     for (idx, iv) in intervals.iter().enumerate() {
         let side_active = (side_vad_flags >> idx) & 1 == 1;
         // §4.2.7.2: the mid-only flag is present iff the interval's side
@@ -622,11 +632,13 @@ pub(crate) fn encode_silk_only_packet_stereo_red_rng(
         mid_pred.push(mid_decoded);
 
         if let Some(side_sym) = &iv.side {
+            let before = re.tell();
             let side_decoded = encode_silk_frame(
                 &mut re,
                 side_state.config(bandwidth, frame_size, side_active, None),
                 side_sym,
             )?;
+            side_bits += re.tell() - before;
             side_state.advance(&side_decoded);
             side_pred.push(Some(side_decoded));
         } else {
@@ -679,6 +691,7 @@ pub(crate) fn encode_silk_only_packet_stereo_red_rng(
             side: lbrr_side_pred,
         },
         final_rng,
+        side_bits,
     ))
 }
 

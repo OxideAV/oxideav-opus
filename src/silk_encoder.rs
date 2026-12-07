@@ -251,13 +251,73 @@ pub(crate) const MID_ONLY_SIDE_RMS: f64 = 1.0e-4;
 
 /// §4.2.7.2 mid-only decision: the side frame is coded when the
 /// prediction residual is audible next to the mid signal. The relative
-/// bar is 34 dB below the mid at the default quantisation precision and
-/// rises as the rate control coarsens the pulses (a side frame costs
-/// its header whatever it carries, and a starved mid is the worse
-/// loss), up to 12 dB below the mid.
+/// bar is 34 dB below the mid at fine quantisation (pulse targets of
+/// four times the default and up) and rises as the rate control
+/// coarsens the pulses — 22 dB below the mid at the default — up to
+/// 12 dB below it. A side frame costs its header whatever it carries,
+/// and with the side quantised in proportion to its level (see
+/// [`side_pulse_target`]) a weak side frame at a coarse target buys
+/// little more than that header; a starved mid is the worse loss.
 pub(crate) fn side_worth_coding(side_rms: f64, mid_rms: f64, pulse_target: f64) -> bool {
-    let relative = (0.02 * TARGET_PULSE_RMS / pulse_target.max(1e-9)).clamp(0.02, 0.25);
+    let relative = (0.08 * TARGET_PULSE_RMS / pulse_target.max(1e-9)).clamp(0.02, 0.25);
     side_rms > MID_ONLY_SIDE_RMS.max(relative * mid_rms)
+}
+
+/// Exponent of the side/mid level ratio in [`side_pulse_target`].
+const SIDE_TARGET_EXPONENT: f64 = 0.75;
+
+/// The side channel's excitation-pulse target for an interval whose
+/// mid channel is coded at `mid_target`, from the interval's side
+/// (prediction residual) and mid RMS.
+///
+/// The §4.2.7.4 gain selection quantises each channel relative to its
+/// own level, so one pulse target for both channels gives the side the
+/// same signal-to-noise ratio — and about the same bits — as the mid,
+/// however weak it is. The decoder's §4.2.8 unmix adds the two
+/// channels' coding noise into left and right, so the side's noise
+/// only needs to stay near the mid's in absolute terms: the side
+/// target scales with the level ratio. The exponent below one leans
+/// toward equal SNR (measured over the README matrix: 0.75 beats both
+/// 0.5 and 1.0 on stereo music and speech; the stereo image error
+/// moves by under 0.1 dB).
+pub(crate) fn side_pulse_target(mid_target: f64, side_rms: f64, mid_rms: f64) -> f64 {
+    let r = (side_rms / mid_rms.max(1e-9)).clamp(1e-3, 4.0);
+    mid_target * r.powf(SIDE_TARGET_EXPONENT)
+}
+
+/// Feed a stereo pair's analyzers the SILK bitrate (b/s) each one
+/// shapes its coding noise for (see [`shaping_spread`]): the elected
+/// `total_bps` split by the side channel's measured share of the
+/// recent packets' bits. The chirp spread follows the bits a channel
+/// actually spends: a near-mono pair puts almost all of them in the
+/// mid, which then shapes like a mono stream at the full rate. Before
+/// the first measured packet (`side_share` `None`) nothing is fed, so
+/// a fresh analyzer keeps the §5.2.3.3 pair for that one packet and
+/// then starts its average from the first measured split.
+pub(crate) fn note_stereo_shaping_rates(
+    mid: &mut ChannelAnalyzer,
+    side: &mut ChannelAnalyzer,
+    total_bps: f64,
+    seconds: f64,
+    side_share: Option<f64>,
+) {
+    if let Some(share) = side_share {
+        let share = share.clamp(0.0, 1.0);
+        mid.note_shaping_rate(total_bps * (1.0 - share), seconds);
+        side.note_shaping_rate(total_bps * share, seconds);
+    }
+}
+
+/// Fold one packet's measured side-channel bit share into the running
+/// estimate [`note_stereo_shaping_rates`] reads.
+pub(crate) fn update_side_share(share: &mut Option<f64>, side_bits: u32, total_bits: u32) {
+    if total_bits == 0 {
+        return;
+    }
+    let now = (f64::from(side_bits) / f64::from(total_bits)).clamp(0.0, 1.0);
+    // Halfway toward the newest packet; the analyzers' own rate
+    // average (SHAPING_RATE_TAU_S) smooths the rest.
+    *share = Some(share.map_or(now, |prev| prev + 0.5 * (now - prev)));
 }
 
 /// Deepest floor-encoding knob (see
@@ -919,6 +979,15 @@ impl ChannelAnalyzer {
         } else {
             0.0
         };
+    }
+
+    /// Stereo side analyzer: take the pulse target for an interval
+    /// from the `mid` analyzer's (see [`side_pulse_target`]) when the
+    /// mid runs under rate control with ordinary (non-floor) targets.
+    pub(crate) fn follow_mid_target(&mut self, mid: &ChannelAnalyzer, side_rms: f64, mid_rms: f64) {
+        if mid.rate_control && !mid.floor_encoding {
+            self.set_pulse_target(side_pulse_target(mid.pulse_rms, side_rms, mid_rms));
+        }
     }
 
     /// Arm the §5.2.3.8 delayed-decision noise shaping quantiser with
@@ -2204,6 +2273,9 @@ pub struct SilkEncoderStereo {
     /// Range-coder `rng` at the end of the most recent packet (zero
     /// for a DTX marker).
     last_final_rng: u32,
+    /// Running side-channel share of the coded bits (see
+    /// [`note_stereo_shaping_rates`]).
+    side_share: Option<f64>,
 }
 
 impl SilkEncoderStereo {
@@ -2239,6 +2311,7 @@ impl SilkEncoderStereo {
             dtx: DtxState::default(),
             pending_red_pos: None,
             last_final_rng: 0,
+            side_share: None,
         })
     }
 
@@ -2342,6 +2415,7 @@ impl SilkEncoderStereo {
         self.pending_fec = None;
         self.lbrr_prev_rms = 0.0;
         self.dtx.reset();
+        self.side_share = None;
     }
 
     /// Encode one packet's worth (20 / 40 / 60 ms) of stereo
@@ -2449,6 +2523,11 @@ impl SilkEncoderStereo {
                         // flag depends on whether a side LBRR frame
                         // actually rides this interval.
                         let side_frame = if iv.side_active && important {
+                            ls.follow_mid_target(
+                                &lm,
+                                interval_rms(&iv.side_pcm),
+                                interval_rms(&iv.mid_pcm),
+                            );
                             let sf = ls.analyze_frame_sized(
                                 &iv.side_pcm,
                                 side_first,
@@ -2576,6 +2655,8 @@ impl SilkEncoderStereo {
                 // decoder's side sequence cleared its bases but not its
                 // §4.2.7.6.3 first-frame flag — mirroring
                 // `mark_interval_uncoded(false)`).
+                self.side
+                    .follow_mid_target(&self.mid, side_rms, interval_rms(&ms.mid));
                 let side_frame =
                     self.side
                         .analyze_frame_sized(&ms.side, k == 0, self.silk_frame_size)?;
@@ -2633,7 +2714,7 @@ impl SilkEncoderStereo {
                 side: s.as_ref().map(AnalyzedFrame::symbols),
             })
             .collect();
-        let (packet, _, _, final_rng) =
+        let (packet, _, _, final_rng, side_bits) =
             crate::silk_packet_encode::encode_silk_only_packet_stereo_red_rng(
                 self.bandwidth,
                 self.packet_tenths_ms,
@@ -2642,6 +2723,7 @@ impl SilkEncoderStereo {
                 red_pos,
             )?;
         self.last_final_rng = final_rng;
+        update_side_share(&mut self.side_share, side_bits, 8 * packet.len() as u32);
 
         let mut reconstructed = Vec::with_capacity(total_len);
         let mut voiced = false;
@@ -2684,13 +2766,16 @@ impl SilkEncoderStereo {
         next_lr: Option<(f32, f32)>,
         elected_bytes: usize,
     ) -> Result<EncodedSilkPacket, Error> {
-        // The rate the noise-shaping chirps follow, per SILK channel
-        // (the elected packet split evenly over mid and side, so both
-        // analyzers shape alike).
+        // The rate the noise-shaping chirps follow, per SILK channel:
+        // the elected packet split by the side's measured bit share.
         let seconds = f64::from(self.packet_tenths_ms) / 10_000.0;
-        let per_channel = elected_bytes as f64 * 4.0 / seconds;
-        self.mid.note_shaping_rate(per_channel, seconds);
-        self.side.note_shaping_rate(per_channel, seconds);
+        note_stereo_shaping_rates(
+            &mut self.mid,
+            &mut self.side,
+            elected_bytes as f64 * 8.0 / seconds,
+            seconds,
+            self.side_share,
+        );
         let start = self.mid.pulse_target();
         let hard = self.mid.hard_ceiling;
         // See the mono encoder: LBRR yields to a hard ceiling.

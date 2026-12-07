@@ -1197,6 +1197,9 @@ pub struct HybridEncoderStereo {
     dtx: DtxState,
     /// SILK-layer share of the elected payload.
     silk_share: f64,
+    /// Running side-channel share of the SILK layer's bits (see
+    /// [`crate::silk_encoder::note_stereo_shaping_rates`]).
+    side_share: Option<f64>,
 }
 
 /// The previous stereo Hybrid packet's material a FEC-enabled encoder
@@ -1256,6 +1259,7 @@ impl HybridEncoderStereo {
             lbrr_prev_rms: 0.0,
             dtx: DtxState::default(),
             silk_share: HYBRID_SILK_SHARE,
+            side_share: None,
         })
     }
 
@@ -1334,6 +1338,7 @@ impl HybridEncoderStereo {
         self.pending_fec = None;
         self.lbrr_prev_rms = 0.0;
         self.dtx.reset();
+        self.side_share = None;
     }
 
     /// Encode one packet: `pcm` holds `2 * frame_samples()` interleaved
@@ -1439,9 +1444,13 @@ impl HybridEncoderStereo {
     ) -> Result<(u8, RangeEncoder), Error> {
         // Per SILK channel, as in the SILK-only stereo encoder.
         let seconds = self.n as f64 / 48_000.0;
-        let per_channel = target_bytes as f64 * 4.0 / seconds;
-        self.mid.note_shaping_rate(per_channel, seconds);
-        self.side.note_shaping_rate(per_channel, seconds);
+        crate::silk_encoder::note_stereo_shaping_rates(
+            &mut self.mid,
+            &mut self.side,
+            target_bytes as f64 * 8.0 / seconds,
+            seconds,
+            self.side_share,
+        );
         let start = self.mid.pulse_target();
         let hard = self.mid.hard_ceiling();
         let (adopted, product) = elect_by_size(self, start, target_bytes, hard, |enc, q| {
@@ -1621,6 +1630,11 @@ impl HybridEncoderStereo {
                         || lbrr_interval_is_onset(rms, self.lbrr_prev_rms);
                     self.lbrr_prev_rms = rms;
                     let side_frame = if pending.side_active && important {
+                        ls.follow_mid_target(
+                            &lm,
+                            interval_rms(&pending.side_pcm),
+                            interval_rms(&pending.mid_pcm),
+                        );
                         let sf =
                             ls.analyze_frame_sized(&pending.side_pcm, true, self.silk_frame_size)?;
                         (sf.header.frame_type >= 2).then_some(sf)
@@ -1657,6 +1671,11 @@ impl HybridEncoderStereo {
             .analyze_frame_sized(&ms.mid, true, self.silk_frame_size)?;
         mid_frame.header.stereo = Some(weight_symbols);
         let side_frame = if code_side {
+            self.side.follow_mid_target(
+                &self.mid,
+                (side_energy / flen as f64).sqrt(),
+                interval_rms(&ms.mid),
+            );
             Some(
                 self.side
                     .analyze_frame_sized(&ms.side, true, self.silk_frame_size)?,
@@ -1768,6 +1787,7 @@ impl HybridEncoderStereo {
             stereo: Some(stereo_ctx),
         };
         let _ = encode_silk_frame(&mut re, mid_cfg, &mid_frame.symbols())?;
+        let before_side = re.tell();
         if let Some(side) = &side_frame {
             let side_cfg = SilkFrameConfig {
                 bandwidth: Bandwidth::Wb,
@@ -1784,6 +1804,11 @@ impl HybridEncoderStereo {
             };
             let _ = encode_silk_frame(&mut re, side_cfg, &side.symbols())?;
         }
+        crate::silk_encoder::update_side_share(
+            &mut self.side_share,
+            re.tell() - before_side,
+            re.tell(),
+        );
         Ok((toc, re))
     }
 

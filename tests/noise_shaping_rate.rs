@@ -80,15 +80,22 @@ fn run(signal: &str, seconds: f64, channels: usize, mode: Mode, kbps: u32, vbr: 
 
 /// Low-rate SILK-only and Hybrid streams, mono and stereo, VBR and
 /// CBR: byte-identical to the encoder with the fixed §5.2.3.3 chirps.
+/// The two stereo pins were re-taken when the side channel's pulse
+/// target and mid-only bar started following its level (see
+/// `tests/stereo_rate_split.rs`), checked equal to the same encoder
+/// with the chirp spread forced on; the mono pins are unchanged. The
+/// stereo Hybrid case moved from 48 to 32 kb/s: each channel now
+/// shapes for its own share of the bits, and at 48 kb/s the mid of
+/// this clip carries enough of them to pass the knee.
 #[test]
 fn low_rate_streams_keep_the_rfc_chirps() {
     let cases: [(&str, usize, Mode, u32, bool, u64); 6] = [
         ("speech", 1, Mode::SilkOnly, 16, true, 0x3d96_aeab_24e7_e787),
         ("music", 1, Mode::SilkOnly, 12, false, 0xe70f_8866_7b1b_68a9),
-        ("speech", 2, Mode::SilkOnly, 32, true, 0x71e2_aa06_ea83_4b68),
+        ("speech", 2, Mode::SilkOnly, 32, true, 0x515b_9bf2_c670_930e),
         ("speech", 1, Mode::Hybrid, 24, true, 0x7143_8665_bcf0_854b),
         ("music", 1, Mode::Hybrid, 16, false, 0x3fa3_a341_aa43_9341),
-        ("music", 2, Mode::Hybrid, 48, true, 0x16fb_de4b_8b0d_16b4),
+        ("music", 2, Mode::Hybrid, 32, true, 0xb2ae_af79_850e_e940),
     ];
     let mut bad = Vec::new();
     for (signal, ch, mode, kbps, vbr, want) in cases {
