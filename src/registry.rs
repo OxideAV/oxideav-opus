@@ -19,10 +19,11 @@
 //!   the reduced-rate decode surface, pre-skip rescaled to the
 //!   output-rate timeline). A zero-length packet payload is treated
 //!   as a lost packet and concealed per RFC 6716 §4.4
-//!   ([`crate::decoder::OpusDecoder::conceal_loss`]). The float output
-//!   layouts take the decoder's float path (unquantised CELT synthesis,
-//!   never clipped); the integer ones the 16-bit output, whose soft
-//!   clipper the [`OpusDecoderOptions`] `soft-clip` key switches.
+//!   ([`crate::decoder::OpusDecoder::conceal_loss`]). The float and
+//!   32-bit output layouts take the decoder's float path (unquantised
+//!   CELT synthesis; never clipped for float, scaled by 2^31 for S32);
+//!   S16 takes the 16-bit output. The [`OpusDecoderOptions`]
+//!   `soft-clip` key switches the soft clipper of the integer layouts.
 //! * **Encode** ([`OpusStreamEncoder`]): input in any layout of
 //!   [`ENCODER_INPUT_FORMATS`] (16-bit, 32-bit and floating point,
 //!   interleaved or planar — the wider ones reach the coder without a
@@ -106,9 +107,10 @@ pub struct OpusStreamDecoder {
     format: SampleFormat,
     /// The `soft-clip` option ([`OpusDecoderOptions::soft_clip`]).
     soft_clip_on: bool,
-    /// Soft clipper state for the integer layouts when an output gain
-    /// applies (the gain runs before the 16-bit conversion, so the
-    /// conversion happens here rather than inside the decoder).
+    /// Soft clipper state for the integer layouts converted here from
+    /// the float path: S32 always, S16 when an output gain applies (the
+    /// gain runs before the integer conversion, so the conversion
+    /// happens here rather than inside the decoder).
     out_clip: crate::soft_clip::SoftClip,
 }
 
@@ -123,12 +125,12 @@ pub struct OpusStreamDecoder {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct OpusDecoderOptions {
-    /// `soft-clip`: pass the 16-bit output through the decoder's soft
-    /// clipper (default `true`; see
+    /// `soft-clip`: pass the integer output through the soft clipper
+    /// (default `true`; see
     /// [`crate::decoder::OpusDecoder::set_soft_clip`]). `false`
     /// hard-saturates samples beyond full scale, as the RFC 6716
-    /// reference decoder does. Only the integer layouts are affected:
-    /// the float layouts are never clipped.
+    /// reference decoder does. Only the integer layouts (S16 and S32)
+    /// are affected: the float layouts are never clipped.
     pub soft_clip: bool,
 }
 
@@ -152,7 +154,7 @@ impl oxideav_core::CodecOptionsStruct for OpusDecoderOptions {
         name: "soft-clip",
         kind: OptionKind::Bool,
         default: OptionValue::Bool(true),
-        help: "soft-clip 16-bit output beyond full scale instead of hard saturation (default on; float output is never clipped)",
+        help: "soft-clip integer output beyond full scale instead of hard saturation (default on; float output is never clipped)",
     }];
 
     fn apply(&mut self, key: &str, value: &OptionValue) -> oxideav_core::Result<()> {
@@ -182,13 +184,17 @@ fn decoder_own_options(all: &oxideav_core::CodecOptions) -> oxideav_core::CodecO
     own
 }
 
-/// Sample layouts the decoder adapter can deliver. The integer layouts
-/// carry the 16-bit decoder output (S32 is its exact conversion); the
-/// float layouts come from the decoder's float path
-/// ([`crate::decoder::OpusDecoder::decode_packet_f32`]), where the
-/// CELT layer contributes its synthesis output before any 16-bit
-/// rounding and nothing is clipped (values may exceed ±1.0). SILK
-/// audio is integer-native, so it reads the same in every layout.
+/// Sample layouts the decoder adapter can deliver. S16 carries the
+/// 16-bit decoder output; the float and S32 layouts come from the
+/// decoder's float path
+/// ([`crate::decoder::OpusDecoder::decode_packet_f32`] /
+/// [`crate::multistream::MultistreamDecoder::decode_packet_f32`]), where
+/// the CELT layer contributes its synthesis output before any 16-bit
+/// rounding. Float output is never clipped (values may exceed ±1.0);
+/// S32 is the float signal scaled by 2^31, rounded and saturated (soft
+/// clipped first unless the `soft-clip` option is off). SILK audio is
+/// integer-native, so it reads the same in every layout (S32 = the
+/// 16-bit sample shifted left by 16).
 pub const DECODER_OUTPUT_FORMATS: &[SampleFormat] = &[
     SampleFormat::S16,
     SampleFormat::S16P,
@@ -200,25 +206,7 @@ pub const DECODER_OUTPUT_FORMATS: &[SampleFormat] = &[
     SampleFormat::F64P,
 ];
 
-/// Append one 16-bit sample to `dst` in `format`'s sample encoding
-/// (full scale maps to full scale: ±1.0 for the float layouts, a
-/// 16-bit left shift for S32).
-fn push_sample(dst: &mut Vec<u8>, format: SampleFormat, v: i16) {
-    match format {
-        SampleFormat::S32 | SampleFormat::S32P => {
-            dst.extend_from_slice(&(i32::from(v) << 16).to_le_bytes());
-        }
-        SampleFormat::F32 | SampleFormat::F32P => {
-            dst.extend_from_slice(&(f32::from(v) / 32768.0).to_le_bytes());
-        }
-        SampleFormat::F64 | SampleFormat::F64P => {
-            dst.extend_from_slice(&(f64::from(v) / 32768.0).to_le_bytes());
-        }
-        _ => dst.extend_from_slice(&v.to_le_bytes()),
-    }
-}
-
-/// Whether `format` takes the decoder's float path.
+/// Whether `format` is a floating-point layout.
 fn is_float_format(format: SampleFormat) -> bool {
     matches!(
         format,
@@ -226,12 +214,28 @@ fn is_float_format(format: SampleFormat) -> bool {
     )
 }
 
+/// Whether `format` is a 32-bit integer layout.
+fn is_s32_format(format: SampleFormat) -> bool {
+    matches!(format, SampleFormat::S32 | SampleFormat::S32P)
+}
+
+/// One float sample (full scale ±1.0) as a 32-bit integer sample:
+/// scaled by 2^31, rounded, saturated. Exact for every 16-bit value
+/// (`s / 32768` maps to `s << 16`).
+fn f32_to_s32(v: f32) -> i32 {
+    // `as` saturates out-of-range floats (and maps NaN to 0).
+    (f64::from(v) * 2_147_483_648.0).round() as i32
+}
+
 /// Lay interleaved float PCM (full scale ±1.0) out as the planes of a
-/// float `format`.
+/// float or 32-bit integer `format`.
 fn planes_from_f32(pcm: &[f32], channels: usize, format: SampleFormat) -> Vec<Vec<u8>> {
     let push = |dst: &mut Vec<u8>, v: f32| match format {
         SampleFormat::F64 | SampleFormat::F64P => {
             dst.extend_from_slice(&f64::from(v).to_le_bytes())
+        }
+        SampleFormat::S32 | SampleFormat::S32P => {
+            dst.extend_from_slice(&f32_to_s32(v).to_le_bytes())
         }
         _ => dst.extend_from_slice(&v.to_le_bytes()),
     };
@@ -302,30 +306,29 @@ fn remix_channels<T: Copy + Default>(
 }
 
 /// Decoded packet audio on its way into the output queue: 16-bit for
-/// the integer layouts, float for the float ones.
+/// S16 at unity gain, float otherwise.
 enum PacketPcm {
     Int(Vec<i16>),
     Float(Vec<f32>),
 }
 
-/// Lay interleaved 16-bit PCM out as the planes of `format`.
+/// Lay interleaved 16-bit PCM out as the planes of the S16 `format`.
 fn planes_from_s16(pcm: &[i16], channels: usize, format: SampleFormat) -> Vec<Vec<u8>> {
-    let width = format.bytes_per_sample();
     if format.is_planar() {
         let per = pcm.len() / channels.max(1);
         (0..channels)
             .map(|c| {
-                let mut plane = Vec::with_capacity(per * width);
+                let mut plane = Vec::with_capacity(per * 2);
                 for &v in pcm.iter().skip(c).step_by(channels) {
-                    push_sample(&mut plane, format, v);
+                    plane.extend_from_slice(&v.to_le_bytes());
                 }
                 plane
             })
             .collect()
     } else {
-        let mut plane = Vec::with_capacity(pcm.len() * width);
+        let mut plane = Vec::with_capacity(pcm.len() * 2);
         for &v in pcm {
-            push_sample(&mut plane, format, v);
+            plane.extend_from_slice(&v.to_le_bytes());
         }
         vec![plane]
     }
@@ -422,6 +425,12 @@ impl OpusStreamDecoder {
         })
     }
 
+    /// Whether packets decode through the float path: the float and
+    /// S32 layouts always, S16 only under an output gain.
+    fn format_takes_float(&self) -> bool {
+        is_float_format(self.format) || is_s32_format(self.format) || self.gain_q7_8 != 0
+    }
+
     /// Post-process one decoded packet (remix onto the adapter's fixed
     /// output channel count → §5.1 output gain → pre-skip trim) and
     /// queue the surviving samples as one frame.
@@ -455,6 +464,19 @@ impl OpusStreamDecoder {
                 let dropped = self.pre_skip.consume(samples);
                 pcm.drain(..dropped * ch);
                 let data = if is_float_format(self.format) {
+                    planes_from_f32(&pcm, ch, self.format)
+                } else if is_s32_format(self.format) {
+                    // S32 has 16 more bits of resolution than S16 but no
+                    // more headroom: full scale is still ±1.0. Overs are
+                    // soft clipped with the same gain dips the 16-bit
+                    // output uses (so switching S16 → S32 does not
+                    // bring back flat-topped saturation), or hard
+                    // saturated with the option off. Material within
+                    // full scale — all SILK-only audio among it — is
+                    // untouched either way and converts exactly.
+                    if self.soft_clip_on {
+                        self.out_clip.process_unit_f32(&mut pcm, ch, self.rate);
+                    }
                     planes_from_f32(&pcm, ch, self.format)
                 } else {
                     // Integer layout with an output gain: convert the
@@ -502,13 +524,11 @@ impl oxideav_core::Decoder for OpusStreamDecoder {
     }
 
     fn send_packet(&mut self, packet: &Packet) -> oxideav_core::Result<()> {
-        // The float path feeds the float layouts, and also the integer
-        // ones when an RFC 7845 §5.1 output gain applies: the gain then
-        // scales the unclipped signal and the 16-bit conversion (soft
+        // The float path feeds the float and S32 layouts, and also S16
+        // when an RFC 7845 §5.1 output gain applies: the gain then
+        // scales the unclipped signal and the integer conversion (soft
         // clipper or saturation) comes after it.
-        let float = is_float_format(self.format) || self.gain_q7_8 != 0;
-        let to_float =
-            |pcm: &[i16]| -> Vec<f32> { pcm.iter().map(|&s| f32::from(s) / 32768.0).collect() };
+        let float = self.format_takes_float();
         if packet.data.is_empty() {
             // RFC 7845 §3 calls a zero-octet audio packet malformed;
             // this adapter deliberately conceals it as a lost packet
@@ -524,14 +544,13 @@ impl oxideav_core::Decoder for OpusStreamDecoder {
                     let concealed = dec.conceal_loss();
                     (PacketPcm::Int(concealed.pcm), concealed.channels)
                 }
+                DecodeEngine::Multi(dec) if float => {
+                    let concealed = dec.conceal_loss_f32();
+                    (PacketPcm::Float(concealed.pcm), concealed.channels)
+                }
                 DecodeEngine::Multi(dec) => {
                     let concealed = dec.conceal_loss();
-                    let pcm = if float {
-                        PacketPcm::Float(to_float(&concealed.pcm))
-                    } else {
-                        PacketPcm::Int(concealed.pcm)
-                    };
-                    (pcm, concealed.channels)
+                    (PacketPcm::Int(concealed.pcm), concealed.channels)
                 }
             };
             self.queue_decoded(pcm, ch, packet.pts);
@@ -547,16 +566,13 @@ impl oxideav_core::Decoder for OpusStreamDecoder {
                     dec.decode_packet(&packet.data).map_err(map_err)?;
                 (PacketPcm::Int(pcm), channels)
             }
+            DecodeEngine::Multi(dec) if float => {
+                let audio = dec.decode_packet_f32(&packet.data).map_err(map_err)?;
+                (PacketPcm::Float(audio.pcm), audio.channels)
+            }
             DecodeEngine::Multi(dec) => {
-                // The multistream assembly delivers 16-bit PCM; the
-                // float path carries its exact conversion.
                 let audio = dec.decode_packet(&packet.data).map_err(map_err)?;
-                let pcm = if float {
-                    PacketPcm::Float(to_float(&audio.pcm))
-                } else {
-                    PacketPcm::Int(audio.pcm)
-                };
-                (pcm, audio.channels)
+                (PacketPcm::Int(audio.pcm), audio.channels)
             }
         };
         self.queue_decoded(pcm, ch, packet.pts);

@@ -581,14 +581,11 @@ fn decoder_delivers_every_advertised_output_layout() {
                     }
                     _ => f64::from_le_bytes(b.try_into().unwrap()) * 32_768.0,
                 };
-                if matches!(
-                    format,
-                    SampleFormat::S16 | SampleFormat::S16P | SampleFormat::S32 | SampleFormat::S32P
-                ) {
+                if matches!(format, SampleFormat::S16 | SampleFormat::S16P) {
                     assert_eq!(v, f64::from(w), "{format:?} plane {c} sample {i}");
                 } else {
-                    // The float layouts are the float decode, not a
-                    // conversion of the 16-bit output: within its
+                    // The float and S32 layouts are the float decode,
+                    // not a conversion of the 16-bit output: within its
                     // rounding (nothing in this signal clips).
                     assert!(
                         (v - f64::from(w)).abs() <= 0.5 + 1e-3,
@@ -601,7 +598,7 @@ fn decoder_delivers_every_advertised_output_layout() {
             }
         }
     }
-    assert!(fractional > 0, "float output carries sub-LSB detail");
+    assert!(fractional > 0, "float and S32 output carry sub-LSB detail");
     // Default stays interleaved S16; layouts outside the list refuse.
     let mut d = CodecParameters::audio(CodecId::new("opus"));
     d.extradata = out.extradata.clone();
@@ -896,4 +893,190 @@ fn empty_packet_on_multistream_keeps_the_timeline() {
             "{format:?}: one concealed packet's worth of samples, not a gap"
         );
     }
+}
+
+fn s32s(b: &[u8]) -> Vec<i32> {
+    b.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| i32::from_le_bytes(*c))
+        .collect()
+}
+
+fn f32s(b: &[u8]) -> Vec<f32> {
+    b.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect()
+}
+
+/// S32 is the float decode scaled by 2^31, rounded and saturated; for
+/// SILK-only content (integer-native) it is exactly the 16-bit output
+/// shifted left by 16 — the values the S32 layout carried when it was
+/// derived from the 16-bit output.
+#[test]
+fn s32_output_is_the_float_decode_and_exact_for_silk() {
+    // SILK-only: S32 == S16 << 16, bit for bit, on mono and stereo.
+    for fixture in [
+        &include_bytes!("fixtures/silk-mb-60ms-mono-20kbps.opus")[..],
+        &include_bytes!("fixtures/silk-wb-stereo-20kbps.opus")[..],
+    ] {
+        let (packets, head) = ogg_fixture(fixture);
+        let a = s16(&decode_with(
+            &packets,
+            &head,
+            SampleFormat::S16,
+            CodecOptions::new(),
+        ));
+        let b = s32s(&decode_with(
+            &packets,
+            &head,
+            SampleFormat::S32,
+            CodecOptions::new(),
+        ));
+        assert_eq!(a.len(), b.len());
+        assert!(a.iter().any(|&v| v != 0));
+        for (i, (&x, &y)) in a.iter().zip(&b).enumerate() {
+            assert_eq!(i32::from(x) << 16, y, "sample {i}");
+        }
+    }
+
+    // CELT content within full scale: S32 is the float output rounded
+    // to 32 bits, carrying detail below the 16-bit step.
+    let (packets, head) = ogg_fixture(include_bytes!("fixtures/celt-fb-stereo-128kbps.opus"));
+    let f = f32s(&decode_with(
+        &packets,
+        &head,
+        SampleFormat::F32,
+        CodecOptions::new(),
+    ));
+    let s = s32s(&decode_with(
+        &packets,
+        &head,
+        SampleFormat::S32,
+        CodecOptions::new().set("soft-clip", "false"),
+    ));
+    assert_eq!(f.len(), s.len());
+    let mut sub_lsb = 0usize;
+    for (&v, &got) in f.iter().zip(&s) {
+        let want = (f64::from(v) * 2_147_483_648.0).round() as i32;
+        assert_eq!(got, want);
+        if got & 0xFFFF != 0 {
+            sub_lsb += 1;
+        }
+    }
+    assert!(sub_lsb > s.len() / 2, "S32 keeps sub-16-bit detail");
+}
+
+/// S32 overs: with the soft clipper off they hard-saturate the float
+/// signal; with it on (the default) no flat-topped run remains and
+/// the overs land within full scale.
+#[test]
+fn s32_output_clipping_follows_the_soft_clip_option() {
+    let (packets, head) = loud_fixture();
+    let f = f32s(&decode_with(
+        &packets,
+        &head,
+        SampleFormat::F32,
+        CodecOptions::new(),
+    ));
+    let hard = s32s(&decode_with(
+        &packets,
+        &head,
+        SampleFormat::S32,
+        CodecOptions::new().set("soft-clip", "false"),
+    ));
+    let soft = s32s(&decode_with(
+        &packets,
+        &head,
+        SampleFormat::S32,
+        CodecOptions::new(),
+    ));
+    let want: Vec<i32> = f
+        .iter()
+        .map(|&v| {
+            (f64::from(v) * 2_147_483_648.0)
+                .round()
+                .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+        })
+        .collect();
+    assert_eq!(hard, want, "hard saturation of the float signal");
+    let flat = |pcm: &[i32]| {
+        pcm.windows(3)
+            .filter(|w| w.iter().all(|&s| s == i32::MAX) || w.iter().all(|&s| s == i32::MIN))
+            .count()
+    };
+    assert!(flat(&hard) > 100, "hard saturation flat-tops");
+    assert_eq!(flat(&soft), 0, "soft clipping on S32");
+    // The largest over of the stream is pulled exactly onto full
+    // scale (a smaller over next to a larger one sits inside it).
+    let (peak_at, _) =
+        f.iter().enumerate().fold(
+            (0, 0f32),
+            |m, (i, &v)| if v.abs() > m.1 { (i, v.abs()) } else { m },
+        );
+    assert!(f[peak_at].abs() > 1.0);
+    let want_peak = if f[peak_at] > 0.0 { i32::MAX } else { i32::MIN };
+    assert_eq!(soft[peak_at], want_peak);
+    // The clipper only ever lowers magnitudes.
+    for (&a, &b) in soft.iter().zip(&hard) {
+        assert!(i64::from(a).abs() <= i64::from(b).abs());
+    }
+}
+
+/// A multistream (mapped) stream takes the multistream float decode for
+/// the float and S32 layouts: sub-16-bit detail on the CELT 5.1
+/// fixture, the same samples as the direct float API, S32 its 2^31
+/// scaling, and S16 unchanged.
+#[test]
+fn multistream_float_layouts_take_the_float_decode() {
+    use oxideav_opus::MultistreamDecoder;
+    let (packets, head) = ogg_fixture(include_bytes!("fixtures/multistream-5.1.opus"));
+    let parsed = OpusHead::parse(&head).unwrap();
+    let skip = usize::from(parsed.pre_skip) * 6;
+
+    let mut float_dec = MultistreamDecoder::from_head(&parsed);
+    let mut int_dec = MultistreamDecoder::from_head(&parsed);
+    let mut want_f = Vec::new();
+    let mut want_i = Vec::new();
+    for p in &packets {
+        want_f.extend(float_dec.decode_packet_f32(&p.data).unwrap().pcm);
+        want_i.extend(int_dec.decode_packet(&p.data).unwrap().pcm);
+    }
+    let want_f = &want_f[skip..];
+    let want_i = &want_i[skip..];
+
+    let got_f = f32s(&decode_with(
+        &packets,
+        &head,
+        SampleFormat::F32,
+        CodecOptions::new(),
+    ));
+    assert_eq!(got_f, want_f, "F32 is the multistream float decode");
+    let frac = got_f
+        .iter()
+        .filter(|&&v| (f64::from(v) * 32768.0).fract() != 0.0)
+        .count();
+    assert!(frac > got_f.len() / 2, "sub-LSB detail survives");
+
+    let got_s32 = s32s(&decode_with(
+        &packets,
+        &head,
+        SampleFormat::S32,
+        CodecOptions::new(),
+    ));
+    let max = want_f.iter().fold(0f32, |m, v| m.max(v.abs()));
+    assert!(max <= 1.0, "fixture stays within full scale");
+    for (&v, &got) in want_f.iter().zip(&got_s32) {
+        assert_eq!(got, (f64::from(v) * 2_147_483_648.0).round() as i32);
+    }
+
+    let got_s16 = s16(&decode_with(
+        &packets,
+        &head,
+        SampleFormat::S16,
+        CodecOptions::new(),
+    ));
+    assert_eq!(got_s16, want_i, "S16 stays the 16-bit decode");
 }

@@ -41,6 +41,13 @@ fn needed_reduction(x: i32) -> f64 {
     }
 }
 
+/// [`needed_reduction`] for a float sample with full scale ±1.0.
+#[cfg(feature = "registry")]
+fn needed_unit_reduction(x: f32) -> f64 {
+    let a = f64::from(x).abs();
+    if a > 1.0 { 1.0 - 1.0 / a } else { 0.0 }
+}
+
 impl SoftClip {
     /// Forget any dip carried from earlier output (the next frame does
     /// not continue the timeline this state was built on).
@@ -58,6 +65,47 @@ impl SoftClip {
         rate_hz: u32,
     ) {
         debug_assert_eq!(input.len(), out.len());
+        self.run(input, channels, rate_hz, needed_reduction, |i, x, r| {
+            out[i] = if r == 0.0 {
+                x.clamp(-32768, 32767) as i16
+            } else {
+                (f64::from(x) * (1.0 - r)).round().clamp(-32768.0, 32767.0) as i16
+            };
+        });
+    }
+
+    /// Soft-clip interleaved float samples (full scale ±1.0) in place:
+    /// the same gain dips as [`Self::process`], anchored on samples
+    /// beyond ±1.0 and reaching exactly ±1.0 there, for outputs wider
+    /// than 16 bits. Samples away from any dip are untouched.
+    #[cfg(feature = "registry")]
+    pub(crate) fn process_unit_f32(&mut self, pcm: &mut [f32], channels: usize, rate_hz: u32) {
+        let input = pcm.to_vec();
+        self.run(
+            &input,
+            channels,
+            rate_hz,
+            needed_unit_reduction,
+            |i, x, r| {
+                if r != 0.0 {
+                    pcm[i] = (f64::from(x) * (1.0 - r)).clamp(-1.0, 1.0) as f32;
+                }
+            },
+        );
+    }
+
+    /// The shared dip machinery: compute each sample's gain reduction
+    /// (`need` gives a sample's own requirement) and hand every sample
+    /// to `emit(index, sample, reduction)`, carrying dips that run past
+    /// the frame end into the next call.
+    fn run<T: Copy>(
+        &mut self,
+        input: &[T],
+        channels: usize,
+        rate_hz: u32,
+        need: impl Fn(T) -> f64,
+        mut emit: impl FnMut(usize, T, f64),
+    ) {
         let channels = channels.max(1);
         let per_channel = input.len() / channels;
         let half = (rate_hz as usize * HALF_WIDTH_MS / 1000).max(1);
@@ -65,10 +113,10 @@ impl SoftClip {
             self.carry = vec![Vec::new(); channels];
         }
 
-        let any_over = input.iter().any(|&x| !(-32768..=32767).contains(&x));
+        let any_over = input.iter().any(|&x| need(x) != 0.0);
         if !any_over && self.carry.iter().all(Vec::is_empty) {
-            for (o, &x) in out.iter_mut().zip(input) {
-                *o = x as i16;
+            for (i, &x) in input.iter().enumerate() {
+                emit(i, x, 0.0);
             }
             return;
         }
@@ -85,26 +133,20 @@ impl SoftClip {
                 *r = owed;
             }
             for i in 0..per_channel {
-                let need = needed_reduction(input[i * channels + c]);
-                if need == 0.0 {
+                let own = need(input[i * channels + c]);
+                if own == 0.0 {
                     continue;
                 }
                 let lo = i.saturating_sub(half);
                 for (j, r) in reduction.iter_mut().enumerate().take(i + half + 1).skip(lo) {
-                    let v = need * shape[j.abs_diff(i)];
+                    let v = own * shape[j.abs_diff(i)];
                     if v > *r {
                         *r = v;
                     }
                 }
             }
-            for i in 0..per_channel {
-                let x = input[i * channels + c];
-                let r = reduction[i];
-                out[i * channels + c] = if r == 0.0 {
-                    x.clamp(-32768, 32767) as i16
-                } else {
-                    (f64::from(x) * (1.0 - r)).round().clamp(-32768.0, 32767.0) as i16
-                };
+            for (i, &r) in reduction.iter().enumerate().take(per_channel) {
+                emit(i * channels + c, input[i * channels + c], r);
             }
             let tail = &reduction[per_channel..];
             self.carry[c] = if tail.iter().any(|&r| r > 0.0) {
@@ -180,6 +222,23 @@ mod tests {
         let mut out3 = vec![0i16; 10];
         clip.process(&[123; 10], &mut out3, 1, 48_000);
         assert_eq!(out3, [123; 10]);
+    }
+
+    #[test]
+    #[cfg(feature = "registry")]
+    fn unit_float_overs_land_on_full_scale() {
+        let mut pcm = vec![0.25f32; 300];
+        pcm[100] = 1.6;
+        pcm[150] = -2.0;
+        let quiet = pcm.clone();
+        SoftClip::default().process_unit_f32(&mut pcm, 1, 48_000);
+        assert_eq!(pcm[100], 1.0);
+        assert_eq!(pcm[150], -1.0);
+        assert!(pcm.iter().all(|v| v.abs() <= 1.0));
+        // Far from both overs the samples pass through exactly.
+        assert_eq!(&pcm[..2], &quiet[..2]);
+        assert_eq!(&pcm[250..], &quiet[250..]);
+        assert!(pcm[99] < 0.25);
     }
 
     #[test]
