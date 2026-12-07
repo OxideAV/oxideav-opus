@@ -199,6 +199,48 @@ const LEVEL_GUARD_ATTEMPTS: usize = 6;
 /// ratio beyond the default; see the §5.2.3.9 iterative-loop role).
 const RATE_LAMBDA_SLOPE: f64 = 0.2;
 
+/// Per-channel SILK bitrate (b/s) at and below which the rate-
+/// controlled noise shaping keeps the §5.2.3.3 chirp pair exactly
+/// (`g_ana = 0.95 − 0.01·C`, `g_syn = 0.95 + 0.01·C`). The pair
+/// de-emphasises the coding noise in the spectral valleys at the cost
+/// of a non-flat signal path `G·Wana/Wsyn` — a perceptual trade that
+/// pays at low rates, where the valleys would otherwise fill with
+/// audible noise, and that caps the waveform SNR once the rate can
+/// afford to code the spectrum faithfully (§5's encoder description
+/// is informative: any chirp pair is conformant).
+const SHAPING_SPREAD_FULL_BPS: f64 = 32_000.0;
+
+/// Per-channel SILK bitrate (b/s) at and above which the analysis and
+/// synthesis chirps coincide (`g_ana = g_syn = 0.95`: flat signal
+/// path, white-weighted coding noise). Between this and
+/// [`SHAPING_SPREAD_FULL_BPS`] the spread follows a smoothstep in the
+/// rate (see [`shaping_spread`]).
+const SHAPING_SPREAD_NONE_BPS: f64 = 56_000.0;
+
+/// Time constant (s) of the one-pole average of the elected
+/// per-channel SILK bitrate that drives [`shaping_spread`], so
+/// per-packet VBR swings and mid-stream bitrate changes move the
+/// chirps gradually.
+const SHAPING_RATE_TAU_S: f64 = 0.5;
+
+/// Fraction of the §5.2.3.3 chirp spread kept at a smoothed
+/// per-channel SILK bitrate of `rate_bps`: `1` up to
+/// [`SHAPING_SPREAD_FULL_BPS`] (which covers the "unknown" rate `0`),
+/// `0` from [`SHAPING_SPREAD_NONE_BPS`] on, a smoothstep in between
+/// (continuous with a continuous slope, so a slowly varying rate moves
+/// the chirps without a step).
+pub(crate) fn shaping_spread(rate_bps: f64) -> f64 {
+    if rate_bps <= SHAPING_SPREAD_FULL_BPS {
+        return 1.0;
+    }
+    if rate_bps >= SHAPING_SPREAD_NONE_BPS {
+        return 0.0;
+    }
+    let t =
+        (rate_bps - SHAPING_SPREAD_FULL_BPS) / (SHAPING_SPREAD_NONE_BPS - SHAPING_SPREAD_FULL_BPS);
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
 /// Initial bandwidth-expansion chirp applied to the Burg predictor
 /// before LSF conversion.
 const ANALYSIS_CHIRP: f64 = 0.996;
@@ -584,6 +626,10 @@ pub struct ChannelAnalyzer {
     /// loss-optimised mode raises it toward
     /// [`LBRR_MAX_RATE_RATIO`]).
     lbrr_ratio: f64,
+    /// Smoothed per-channel SILK bitrate (b/s) the rate control is
+    /// electing packets for (`0` = unknown: the §5.2.3.3 chirps
+    /// exactly). Drives [`shaping_spread`].
+    shaping_rate_bps: f64,
 }
 
 impl ChannelAnalyzer {
@@ -619,6 +665,7 @@ impl ChannelAnalyzer {
             force_unvoiced: false,
             nsq_states: 1,
             lbrr_ratio: LBRR_RATE_RATIO,
+            shaping_rate_bps: 0.0,
         })
     }
 
@@ -741,6 +788,25 @@ impl ChannelAnalyzer {
         self.prev_lag = None;
         self.pulse_rms *= self.lbrr_ratio;
         self.force_unvoiced = true;
+        // The redundant copy is a low-rate encode: keep the §5.2.3.3
+        // chirps as specified.
+        self.shaping_rate_bps = 0.0;
+    }
+
+    /// Feed the per-channel SILK bitrate (b/s) one packet of
+    /// `seconds` is being elected for. The analyzer keeps a one-pole
+    /// average of it (time constant [`SHAPING_RATE_TAU_S`]) that sets
+    /// the noise-shaping chirp spread (see [`shaping_spread`]).
+    pub(crate) fn note_shaping_rate(&mut self, bps: f64, seconds: f64) {
+        if !(bps.is_finite() && bps > 0.0 && seconds > 0.0) {
+            return;
+        }
+        if self.shaping_rate_bps <= 0.0 {
+            self.shaping_rate_bps = bps;
+        } else {
+            let a = seconds / (seconds + SHAPING_RATE_TAU_S);
+            self.shaping_rate_bps += a * (bps - self.shaping_rate_bps);
+        }
     }
 
     /// Set the §4.2.5 LBRR rate ratio applied when a clone of this
@@ -1286,10 +1352,14 @@ impl ChannelAnalyzer {
             (PulseRateControl::default(), pcm.to_vec())
         } else {
             // §5.2.3.3: coding quality C in [0, 1]; the chirps
-            // g_ana = 0.95 − 0.01·C and g_syn = 0.95 + 0.01·C.
+            // g_ana = 0.95 − 0.01·C and g_syn = 0.95 + 0.01·C, their
+            // spread narrowed toward g_ana = g_syn as the per-channel
+            // SILK rate rises past SHAPING_SPREAD_FULL_BPS (see
+            // `shaping_spread`; exactly the §5.2.3.3 pair below it).
             let c = (self.pulse_rms / TARGET_PULSE_RMS).clamp(0.0, 1.0);
-            let g_ana = 0.95 - 0.01 * c;
-            let g_syn = 0.95 + 0.01 * c;
+            let spread = 0.01 * c * shaping_spread(self.shaping_rate_bps);
+            let g_ana = 0.95 - spread;
+            let g_syn = 0.95 + spread;
             let chirped = |g: f64| -> Vec<f32> {
                 let mut f = g;
                 a_hat
@@ -2044,6 +2114,11 @@ impl SilkEncoderMono {
         pcm: &[f32],
         elected_bytes: usize,
     ) -> Result<EncodedSilkPacket, Error> {
+        // The rate the noise-shaping chirps follow: the whole elected
+        // packet is SILK here.
+        let seconds = f64::from(self.packet_tenths_ms) / 10_000.0;
+        self.channel
+            .note_shaping_rate(elected_bytes as f64 * 8.0 / seconds, seconds);
         let start = self.channel.pulse_target();
         let hard = self.channel.hard_ceiling;
         // Hard ceiling with §4.2.5 LBRR pending: keep the pre-packet
@@ -2609,6 +2684,13 @@ impl SilkEncoderStereo {
         next_lr: Option<(f32, f32)>,
         elected_bytes: usize,
     ) -> Result<EncodedSilkPacket, Error> {
+        // The rate the noise-shaping chirps follow, per SILK channel
+        // (the elected packet split evenly over mid and side, so both
+        // analyzers shape alike).
+        let seconds = f64::from(self.packet_tenths_ms) / 10_000.0;
+        let per_channel = elected_bytes as f64 * 4.0 / seconds;
+        self.mid.note_shaping_rate(per_channel, seconds);
+        self.side.note_shaping_rate(per_channel, seconds);
         let start = self.mid.pulse_target();
         let hard = self.mid.hard_ceiling;
         // See the mono encoder: LBRR yields to a hard ceiling.
@@ -3759,5 +3841,106 @@ mod tests {
         let out = enc.encode_packet(&pcm).unwrap();
         let mut dec = OpusDecoder::new();
         assert!(dec.decode_packet(&out.packet).is_ok());
+    }
+
+    /// A peaky, slowly moving test spectrum (a 160 Hz harmonic series
+    /// under a sweeping resonance, plus a little of [`mixed_sig`]) on
+    /// which the noise-shaping chirp spread measurably colours the
+    /// coding noise.
+    fn shaped_sig(i: usize, rate_hz: f64) -> f32 {
+        let t = i as f64 / rate_hz;
+        let centre = 600.0 + 1_800.0 * (0.5 - 0.5 * (core::f64::consts::TAU * 0.4 * t).cos());
+        let mut x = 0.0;
+        for h in 1..=30 {
+            let f = 160.0 * h as f64;
+            let d = (f - centre) / 350.0;
+            x += 0.12 * (-d * d).exp() * (core::f64::consts::TAU * f * t + h as f64).sin();
+        }
+        (x + 0.05 * f64::from(mixed_sig(i, rate_hz))) as f32
+    }
+
+    /// The noise-shaping chirp spread is the §5.2.3.3 one up to the
+    /// lower knee (and for an unknown rate), none from the upper knee
+    /// on, and moves continuously and monotonically in between.
+    #[test]
+    fn shaping_spread_curve() {
+        assert_eq!(shaping_spread(0.0), 1.0);
+        assert_eq!(shaping_spread(SHAPING_SPREAD_FULL_BPS), 1.0);
+        assert_eq!(shaping_spread(SHAPING_SPREAD_NONE_BPS), 0.0);
+        assert_eq!(shaping_spread(200_000.0), 0.0);
+        let mut prev = shaping_spread(0.0);
+        let mut bps = 0.0;
+        while bps <= 80_000.0 {
+            let s = shaping_spread(bps);
+            assert!(s <= prev, "spread rises at {bps} b/s");
+            assert!(prev - s < 0.01, "spread jumps at {bps} b/s: {prev} -> {s}");
+            prev = s;
+            bps += 100.0;
+        }
+    }
+
+    /// Code `frames` WB frames of [`shaped_sig`] with a rate-controlled
+    /// analyzer at pulse target `q`, its shaping rate fed `rate_bps`
+    /// per frame (`None` = never fed). Returns the frames and the
+    /// reconstruction SNR (dB) past the first five frames.
+    fn shaped_run(rate_bps: Option<f64>, q: f64, frames: usize) -> (Vec<AnalyzedFrame>, f64) {
+        let mut an = ChannelAnalyzer::new(Bandwidth::Wb).unwrap();
+        an.set_pulse_target(q);
+        let mut out = Vec::new();
+        let (mut sig, mut err) = (0.0f64, 0.0f64);
+        for f in 0..frames {
+            if let Some(r) = rate_bps {
+                an.note_shaping_rate(r, 0.02);
+            }
+            let pcm: Vec<f32> = (0..320)
+                .map(|i| shaped_sig(f * 320 + i, 16_000.0))
+                .collect();
+            let a = an.analyze_frame(&pcm).unwrap();
+            if f >= 5 {
+                for (&x, &y) in pcm.iter().zip(&a.reconstructed) {
+                    sig += f64::from(x) * f64::from(x);
+                    err += f64::from(x - y) * f64::from(x - y);
+                }
+            }
+            out.push(a);
+        }
+        (out, 10.0 * (sig / err.max(1e-30)).log10())
+    }
+
+    /// Low rates keep the §5.2.3.3 chirps EXACTLY: an analyzer told it
+    /// runs at or below [`SHAPING_SPREAD_FULL_BPS`] per channel codes
+    /// bit-identical symbols to one never told any rate (the encoder
+    /// before the rate-dependent spread), at every pulse target.
+    #[test]
+    fn low_rate_shaping_is_exactly_rfc() {
+        for q in [0.5, 2.0, 6.0] {
+            let (rfc, _) = shaped_run(None, q, 12);
+            for rate in [8_000.0, 16_000.0, 24_000.0, SHAPING_SPREAD_FULL_BPS] {
+                let (low, _) = shaped_run(Some(rate), q, 12);
+                assert!(
+                    low == rfc,
+                    "q {q}, {rate} b/s: symbols differ from the RFC chirps"
+                );
+            }
+        }
+    }
+
+    /// High rates drop the spread: the signal path through the
+    /// shaping filters turns flat and the waveform SNR of the
+    /// reconstruction rises well above the §5.2.3.3 pair's.
+    #[test]
+    fn high_rate_shaping_raises_snr() {
+        let (_, rfc) = shaped_run(None, 6.0, 30);
+        let (_, mid) = shaped_run(Some(44_000.0), 6.0, 30);
+        let (_, high) = shaped_run(Some(96_000.0), 6.0, 30);
+        eprintln!("SNR rfc {rfc:.2} mid {mid:.2} high {high:.2}");
+        assert!(
+            high > rfc + 3.0,
+            "no SNR gain: rfc {rfc:.2} dB, high {high:.2} dB"
+        );
+        assert!(
+            mid > rfc,
+            "half spread lost SNR: rfc {rfc:.2} dB, mid {mid:.2} dB"
+        );
     }
 }

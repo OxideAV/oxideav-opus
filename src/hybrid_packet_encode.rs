@@ -947,6 +947,11 @@ impl HybridEncoderMono {
         pcm16: &[f32],
         target_bytes: usize,
     ) -> Result<(u8, RangeEncoder), Error> {
+        // The noise-shaping chirps follow the SILK layer's own rate
+        // (its share of the payload), like a SILK-only stream's.
+        let seconds = self.n as f64 / 48_000.0;
+        self.analyzer
+            .note_shaping_rate(target_bytes as f64 * 8.0 / seconds, seconds);
         let start = self.analyzer.pulse_target();
         let hard = self.analyzer.hard_ceiling();
         let (adopted, product) = elect_by_size(self, start, target_bytes, hard, |enc, q| {
@@ -1432,6 +1437,11 @@ impl HybridEncoderStereo {
         r16: &[f32],
         target_bytes: usize,
     ) -> Result<(u8, RangeEncoder), Error> {
+        // Per SILK channel, as in the SILK-only stereo encoder.
+        let seconds = self.n as f64 / 48_000.0;
+        let per_channel = target_bytes as f64 * 4.0 / seconds;
+        self.mid.note_shaping_rate(per_channel, seconds);
+        self.side.note_shaping_rate(per_channel, seconds);
         let start = self.mid.pulse_target();
         let hard = self.mid.hard_ceiling();
         let (adopted, product) = elect_by_size(self, start, target_bytes, hard, |enc, q| {
