@@ -1041,6 +1041,51 @@ fn adaptive_election_equal_rate_battery() {
     assert!(music_wins >= 3, "only {music_wins} music-class wins");
 }
 
+/// Under `Application::Voip` the analyser biases the election instead
+/// of overriding the profile: below 28 kb/s music follows the same
+/// LP ladder as the bitrate-only election (no CELT-only packet), and
+/// from 28 kb/s it settles on CELT-only, mono and stereo alike; speech
+/// never leaves the LP layer at those rates.
+#[test]
+fn voip_holds_music_on_the_lp_layer_below_28k() {
+    for channels in [1usize, 2] {
+        let music = music_like(5.0, 7, channels);
+        let speech = speech_like(5.0, 7, channels);
+        for rate in [12_000u32, 16_000, 24_000, 32_000] {
+            let m = run(&music, channels, Application::Voip, rate, None, true);
+            let steady = *m.configs.last().expect("packets");
+            if rate < 28_000 {
+                let auto = run(&music, channels, Application::Voip, rate, None, false);
+                assert!(
+                    m.configs.iter().all(|c| c.0 != Mode::CeltOnly),
+                    "{channels} ch {rate}: {}",
+                    mode_tag(&m.configs)
+                );
+                assert_eq!(
+                    steady.0,
+                    auto.configs.last().expect("packets").0,
+                    "{channels} ch {rate}: {} vs {}",
+                    mode_tag(&m.configs),
+                    mode_tag(&auto.configs)
+                );
+            } else {
+                assert_eq!(
+                    steady.0,
+                    Mode::CeltOnly,
+                    "{channels} ch {rate}: {}",
+                    mode_tag(&m.configs)
+                );
+            }
+            let s = run(&speech, channels, Application::Voip, rate, None, true);
+            assert!(
+                s.configs.iter().all(|c| c.0 != Mode::CeltOnly),
+                "speech {channels} ch {rate}: {}",
+                mode_tag(&s.configs)
+            );
+        }
+    }
+}
+
 /// Black-box capture dump: with `OPUS_DUMP_DIR` set, write every
 /// corpus class's adaptive encode (mono + stereo, alternating
 /// speech/music included) in the reference demo program's capture

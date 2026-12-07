@@ -107,26 +107,27 @@ const N: usize = 960; // 20 ms at 48 kHz
 /// the redundancy lands at its normative position.
 #[test]
 fn mono_ladder_places_figure18_redundancy() {
-    // Legs (Audio app, mono): 10k = SILK NB, 22k = SILK WB (bandwidth
-    // change), 24k = Hybrid SWB (from WB SILK: no redundancy), 48k =
-    // CELT FB (Hybrid→CELT: end), 10k = SILK NB (CELT→SILK:
-    // beginning), 24k = Hybrid (NB SILK→Hybrid... via one-packet legs
-    // below), and CELT→Hybrid.
+    // Legs (Voip app, mono — its ladder has a WB SILK row below the
+    // Hybrid one): 10k = SILK NB, 20k = SILK WB (bandwidth change),
+    // 24k = Hybrid FB (from WB SILK: no redundancy), 48k = CELT FB
+    // (Hybrid→CELT: end), 10k = SILK NB (CELT→SILK: beginning), 24k =
+    // Hybrid (NB SILK→Hybrid... via one-packet legs below), and
+    // CELT→Hybrid.
     let schedule: &[(usize, u32)] = &[
         (P, 10_000), // SILK NB
-        (P, 18_000), // SILK WB       — S bw change: end + beginning
-        (P, 24_000), // Hybrid SWB    — WB S → H: none
+        (P, 20_000), // SILK WB       — S bw change: end + beginning
+        (P, 24_000), // Hybrid FB     — WB S → H: none
         (P, 48_000), // CELT FB       — H → C: end
         (P, 10_000), // SILK NB       — C → S: beginning
-        (P, 24_000), // Hybrid SWB    — NB S → H: end
+        (P, 24_000), // Hybrid FB     — NB S → H: end
         (P, 48_000), // CELT FB       — H → C: end
-        (P, 28_000), // Hybrid SWB    — C → H: beginning (deferred |H)
-        (P, 18_000), // SILK WB       — H → WB S: none (overlap flush)
+        (P, 28_000), // Hybrid FB     — C → H: beginning (deferred |H)
+        (P, 20_000), // SILK WB       — H → WB S: none (overlap flush)
         (P, 10_000), // SILK NB       — S bw change: end + beginning
     ];
     let total: usize = schedule.iter().map(|(c, _)| c * N).sum();
     let input = multitone(total + N, 1, 9000.0);
-    let packets = run_ladder(1, Application::Audio, true, &input, schedule);
+    let packets = run_ladder(1, Application::Voip, true, &input, schedule);
     let (pcm, reds) = decode_all(&packets);
 
     // Expected mode/bandwidth per leg, shifted one packet late (the
@@ -134,12 +135,12 @@ fn mono_ladder_places_figure18_redundancy() {
     let legs: &[(Mode, Bandwidth)] = &[
         (Mode::SilkOnly, Bandwidth::Nb),
         (Mode::SilkOnly, Bandwidth::Wb),
-        (Mode::Hybrid, Bandwidth::Swb),
+        (Mode::Hybrid, Bandwidth::Fb),
         (Mode::CeltOnly, Bandwidth::Fb),
         (Mode::SilkOnly, Bandwidth::Nb),
-        (Mode::Hybrid, Bandwidth::Swb),
+        (Mode::Hybrid, Bandwidth::Fb),
         (Mode::CeltOnly, Bandwidth::Fb),
-        (Mode::Hybrid, Bandwidth::Swb),
+        (Mode::Hybrid, Bandwidth::Fb),
         (Mode::SilkOnly, Bandwidth::Wb),
         (Mode::SilkOnly, Bandwidth::Nb),
     ];
@@ -223,7 +224,7 @@ fn redundancy_improves_celt_seams() {
         (P, 48_000), // CELT FB
         (P, 10_000), // SILK NB — C→S seam at packet 25/26
         (P, 48_000), // CELT FB — S→C seam
-        (P, 28_000), // Hybrid SWB — C→H seam
+        (P, 28_000), // Hybrid FB — C→H seam
     ];
     let total: usize = schedule.iter().map(|(c, _)| c * N).sum();
     let input = multitone(total + N, 1, 9000.0);
@@ -280,6 +281,37 @@ fn stereo_ladder_places_redundancy() {
     assert!(snr > 3.0, "stereo whole-stream SNR {snr:.1} dB");
 }
 
+/// The bitrate-only LP ladder (README "Measured"): mono SILK NB below
+/// 12 kb/s, MB to 20 kb/s, WB to the Hybrid row; stereo SILK NB below
+/// 18 kb/s and MB up to its Hybrid row (no WB step at 24 kb/s, where
+/// stereo speech used to lose quality); Hybrid at FB.
+#[test]
+fn lp_ladder_bandwidths() {
+    let cases: &[(usize, Application, u32, Mode, Bandwidth)] = &[
+        (1, Application::Voip, 8_000, Mode::SilkOnly, Bandwidth::Nb),
+        (1, Application::Voip, 12_000, Mode::SilkOnly, Bandwidth::Mb),
+        (1, Application::Voip, 16_000, Mode::SilkOnly, Bandwidth::Mb),
+        (1, Application::Voip, 20_000, Mode::SilkOnly, Bandwidth::Wb),
+        (1, Application::Voip, 24_000, Mode::Hybrid, Bandwidth::Fb),
+        (1, Application::Audio, 16_000, Mode::SilkOnly, Bandwidth::Mb),
+        (1, Application::Audio, 20_000, Mode::Hybrid, Bandwidth::Fb),
+        (2, Application::Voip, 16_000, Mode::SilkOnly, Bandwidth::Nb),
+        (2, Application::Voip, 20_000, Mode::SilkOnly, Bandwidth::Mb),
+        (2, Application::Voip, 24_000, Mode::SilkOnly, Bandwidth::Mb),
+        (2, Application::Voip, 32_000, Mode::SilkOnly, Bandwidth::Mb),
+        (2, Application::Voip, 36_000, Mode::Hybrid, Bandwidth::Fb),
+    ];
+    for &(channels, app, rate, mode, bw) in cases {
+        let input = multitone(2 * N, channels, 9000.0);
+        let packets = run_ladder(channels, app, true, &input, &[(2, rate)]);
+        assert_eq!(
+            mode_of(&packets[1]),
+            (mode, bw),
+            "{channels} ch {app:?} {rate} b/s"
+        );
+    }
+}
+
 /// Knob validation: incompatible mode / frame-duration combinations
 /// are rejected; compatible ones round-trip.
 #[test]
@@ -318,21 +350,21 @@ fn dump_ladder_captures_for_blackbox() {
     let dir = std::path::PathBuf::from(dir);
     let schedule: &[(usize, u32)] = &[
         (P, 10_000),
-        (P, 18_000),
+        (P, 20_000),
         (P, 24_000),
         (P, 48_000),
         (P, 10_000),
         (P, 24_000),
         (P, 48_000),
         (P, 28_000),
-        (P, 18_000),
+        (P, 20_000),
         (P, 10_000),
     ];
     let total: usize = schedule.iter().map(|(c, _)| c * N).sum();
     let redundancy = std::env::var_os("OPUS_DUMP_NO_REDUNDANCY").is_none();
     for (name, channels) in [("ladder-mono", 1usize), ("ladder-stereo", 2)] {
         let input = multitone(total + N, channels, 9000.0);
-        let packets = run_ladder(channels, Application::Audio, redundancy, &input, schedule);
+        let packets = run_ladder(channels, Application::Voip, redundancy, &input, schedule);
         let mut bits = Vec::new();
         for p in &packets {
             bits.extend_from_slice(&(p.len() as u32).to_be_bytes());
