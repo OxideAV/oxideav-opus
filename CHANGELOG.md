@@ -129,6 +129,14 @@ All notable changes to `oxideav-opus` are recorded here.
   for the CELT → SILK/Hybrid switch fill: concealed CELT frames went
   from 14–34 dB to 54–82 dB against the reference decoder, and the
   frame after a loss from 4–15 dB to 74–103 dB.
+- SILK loss concealment across bandwidth changes follows the Appendix A
+  listing: a rate change keeps the loss count, fade-in energy and
+  PLC/CNG states; the first frame after a reset never interpolates LSFs;
+  an unvoiced frame after a concealed voiced one gets the 0.25 pitch
+  tap; a loss releases the gain clamp; a concealed frame carries no
+  redundancy; FEC without LBRR conceals at the carrier's rate. Losses
+  around SILK seams went from a 15.5 dB worst case to ≥ 94 dB, and
+  Appendix A-encoded streams decode bit-exactly under loss.
 - `decode_packet_fec` continues the decode state instead of starting
   from a fresh SILK decoder: the recovered frame went from 1 dB to
   30 dB SNR against the loss-free decode on `fec-on.opus`.
