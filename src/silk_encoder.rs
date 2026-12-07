@@ -375,6 +375,25 @@ fn floor_nlsf_lambda(q: f64) -> f64 {
     }
 }
 
+/// Rate weight of the §5.2.3.5 NLSF search for ordinary frames at a
+/// per-channel SILK rate of 16 kb/s, in the units of
+/// [`crate::silk_nlsf_quantize::NlsfQuantized::weighted_err`] per bit.
+/// It scales inversely with the rate: a bit of envelope precision is
+/// worth more pulses the fewer pulses a frame has.
+const NLSF_RD_LAMBDA_16K: f64 = 1.0e8;
+
+/// The ordinary frames' NLSF rate weight at a per-channel SILK rate of
+/// `rate_bps` (`0` = unknown: the distortion-only search). MB keeps the
+/// distortion-only search: there the rate weight raised the speech
+/// noise-to-mask ratio more than it bought in SNR.
+fn nlsf_rate_lambda(bandwidth: Bandwidth, rate_bps: f64) -> f64 {
+    if bandwidth == Bandwidth::Mb || rate_bps <= 0.0 {
+        0.0
+    } else {
+        NLSF_RD_LAMBDA_16K * 16_000.0 / rate_bps
+    }
+}
+
 /// Time constant of each of the two cascaded one-pole low-passes that
 /// estimate the input's DC offset ([`ChannelAnalyzer::dc_block`]).
 const DC_ESTIMATE_TAU_S: f64 = 0.2;
@@ -521,6 +540,8 @@ struct FrontKey {
     ltp_capped: bool,
     /// Bit pattern of the floor NLSF rate weight.
     floor_lambda: u64,
+    /// Bit pattern of the ordinary frames' NLSF rate weight.
+    nlsf_lambda: u64,
 }
 
 /// The rate-independent half of one frame's analysis.
@@ -690,6 +711,13 @@ pub struct ChannelAnalyzer {
     /// electing packets for (`0` = unknown: the §5.2.3.3 chirps
     /// exactly). Drives [`shaping_spread`].
     shaping_rate_bps: f64,
+    /// The same smoothed rate as seen by the §5.2.3.5 NLSF search's
+    /// rate weight (see [`nlsf_rate_lambda`]); tracked apart from
+    /// [`Self::shaping_rate_bps`] only so tests can hold either fixed.
+    envelope_rate_bps: f64,
+    /// Whether ordinary frames weigh the NLSF search by rate (off
+    /// while in-band FEC is armed: see [`Self::set_envelope_rd`]).
+    envelope_rd: bool,
 }
 
 impl ChannelAnalyzer {
@@ -726,6 +754,8 @@ impl ChannelAnalyzer {
             nsq_states: 1,
             lbrr_ratio: LBRR_RATE_RATIO,
             shaping_rate_bps: 0.0,
+            envelope_rate_bps: 0.0,
+            envelope_rd: true,
         })
     }
 
@@ -742,6 +772,15 @@ impl ChannelAnalyzer {
         self.core.reset();
         self.prev_log_gain = None;
         self.prev_lag = None;
+    }
+
+    /// The ordinary frames' NLSF rate weight in force.
+    fn nlsf_lambda(&self) -> f64 {
+        if self.envelope_rd {
+            nlsf_rate_lambda(self.bandwidth, self.envelope_rate_bps)
+        } else {
+            0.0
+        }
     }
 
     /// Re-read the quantiser's float histories from the decoder
@@ -867,6 +906,21 @@ impl ChannelAnalyzer {
             let a = seconds / (seconds + SHAPING_RATE_TAU_S);
             self.shaping_rate_bps += a * (bps - self.shaping_rate_bps);
         }
+        if self.envelope_rate_bps <= 0.0 {
+            self.envelope_rate_bps = bps;
+        } else {
+            let a = seconds / (seconds + SHAPING_RATE_TAU_S);
+            self.envelope_rate_bps += a * (bps - self.envelope_rate_bps);
+        }
+    }
+
+    /// Arm or disarm the rate-weighted §5.2.3.5 NLSF search of
+    /// ordinary frames. An encoder with in-band FEC armed disarms it:
+    /// the LBRR copy stands in for a coarsened envelope it does not
+    /// share, and on loss the measured recovery then tracked the
+    /// clean decode worse than the precise envelope's.
+    pub(crate) fn set_envelope_rd(&mut self, on: bool) {
+        self.envelope_rd = on;
     }
 
     /// Set the §4.2.5 LBRR rate ratio applied when a clone of this
@@ -1032,6 +1086,7 @@ impl ChannelAnalyzer {
             force_unvoiced: self.force_unvoiced,
             ltp_capped,
             floor_lambda: self.floor_nlsf_lambda.to_bits(),
+            nlsf_lambda: self.nlsf_lambda().to_bits(),
         };
         if let Ok(cache) = self.front_cache.lock()
             && let Some((_, hit)) = cache.iter().find(|(k, _)| *k == key)
@@ -1096,7 +1151,8 @@ impl ChannelAnalyzer {
         };
 
         // ---- 2. NLSF quantisation (§4.2.7.5) + decoder LPC. ----
-        let nq = if self.floor_nlsf_lambda > 0.0 {
+        let nlsf_lambda = self.nlsf_lambda();
+        let mut nq = if self.floor_nlsf_lambda > 0.0 {
             // The deeper floor encodings (unvoiced by construction)
             // spend fewer bits on the envelope.
             quantize_nlsf_rd(
@@ -1105,14 +1161,26 @@ impl ChannelAnalyzer {
                 SignalType::Unvoiced,
                 self.floor_nlsf_lambda,
             )?
+        } else if nlsf_lambda > 0.0 {
+            quantize_nlsf_rd(
+                self.bandwidth,
+                &nlsf_target,
+                SignalType::Unvoiced,
+                nlsf_lambda,
+            )?
         } else {
             quantize_nlsf(self.bandwidth, &nlsf_target)?
         };
-        let lpc_hat = LpcQ17::from_nlsf(self.bandwidth, nq.nlsf_q15())?
-            .range_limited()
-            .prediction_gain_limited();
-        let a_q12 = lpc_hat.a_q12().to_vec();
-        let a_hat: Vec<f64> = a_q12.iter().map(|&c| c as f64 / 4096.0).collect();
+        let lpc_of =
+            |nq: &crate::silk_nlsf_quantize::NlsfQuantized| -> Result<(Vec<i32>, Vec<f64>), Error> {
+                let lpc_hat = LpcQ17::from_nlsf(self.bandwidth, nq.nlsf_q15())?
+                    .range_limited()
+                    .prediction_gain_limited();
+                let a_q12 = lpc_hat.a_q12().to_vec();
+                let a_hat: Vec<f64> = a_q12.iter().map(|&c| c as f64 / 4096.0).collect();
+                Ok((a_q12, a_hat))
+            };
+        let (mut a_q12, mut a_hat) = lpc_of(&nq)?;
 
         // Whitened residual over the whole buffer with the QUANTIZED
         // filter (what the decoder's synthesis will invert).
@@ -1128,6 +1196,17 @@ impl ChannelAnalyzer {
             None
         };
         let voiced = pa.as_ref().is_some_and(|p| p.voiced);
+        if voiced && self.floor_nlsf_lambda <= 0.0 && nlsf_lambda > 0.0 {
+            // The §4.2.7.5.1 stage-1 PDF depends on the signal type:
+            // re-run the rate-weighted search with the voiced costs.
+            nq = quantize_nlsf_rd(
+                self.bandwidth,
+                &nlsf_target,
+                SignalType::Voiced,
+                nlsf_lambda,
+            )?;
+            (a_q12, a_hat) = lpc_of(&nq)?;
+        }
         let (ltp_symbols, ltp_params, decoded_lags, decoded_primary) = if voiced {
             let pa = pa.as_ref().expect("voiced implies analysis ran");
             // Quantize the primary lag first — relative to the previous
@@ -1954,6 +2033,7 @@ impl SilkEncoderMono {
     /// pending redundancy.
     pub fn set_fec(&mut self, enabled: bool) {
         self.fec = enabled;
+        self.channel.set_envelope_rd(!enabled);
         if !enabled {
             self.pending_fec = None;
         }
@@ -2373,6 +2453,8 @@ impl SilkEncoderStereo {
     /// [`SilkEncoderMono::set_fec`]).
     pub fn set_fec(&mut self, enabled: bool) {
         self.fec = enabled;
+        self.mid.set_envelope_rd(!enabled);
+        self.side.set_envelope_rd(!enabled);
         if !enabled {
             self.pending_fec = None;
         }
@@ -4092,6 +4174,9 @@ mod tests {
             if let Some(r) = rate_bps {
                 an.note_shaping_rate(r, 0.02);
             }
+            // The NLSF rate weight sees the same rate either way: only
+            // the chirps are under test.
+            an.envelope_rate_bps = 16_000.0;
             let pcm: Vec<f32> = (0..320)
                 .map(|i| shaped_sig(f * 320 + i, 16_000.0))
                 .collect();

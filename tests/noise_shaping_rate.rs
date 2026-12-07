@@ -90,12 +90,12 @@ fn run(signal: &str, seconds: f64, channels: usize, mode: Mode, kbps: u32, vbr: 
 #[test]
 fn low_rate_streams_keep_the_rfc_chirps() {
     let cases: [(&str, usize, Mode, u32, bool, u64); 6] = [
-        ("speech", 1, Mode::SilkOnly, 16, true, 0x87cb_5049_f8f8_c2f0),
-        ("music", 1, Mode::SilkOnly, 12, false, 0xbb36_fde8_7491_15d3),
-        ("speech", 2, Mode::SilkOnly, 32, true, 0xf6d7_9072_c9f0_c889),
-        ("speech", 1, Mode::Hybrid, 24, true, 0x0d7d_8dfa_446f_0f65),
-        ("music", 1, Mode::Hybrid, 16, false, 0x68d4_52ee_9e7f_0e0f),
-        ("music", 2, Mode::Hybrid, 32, true, 0xe08a_5a5f_5400_51ee),
+        ("speech", 1, Mode::SilkOnly, 16, true, 0x8b33_48bd_6e19_d2ab),
+        ("music", 1, Mode::SilkOnly, 12, false, 0x9377_fcb5_dd13_9263),
+        ("speech", 2, Mode::SilkOnly, 32, true, 0xbf9e_8ec2_181c_a302),
+        ("speech", 1, Mode::Hybrid, 24, true, 0x6942_c6aa_a2a6_768d),
+        ("music", 1, Mode::Hybrid, 16, false, 0x5051_4f68_e29b_a525),
+        ("music", 2, Mode::Hybrid, 32, true, 0xffac_e03e_adf0_3e56),
     ];
     let mut bad = Vec::new();
     for (signal, ch, mode, kbps, vbr, want) in cases {

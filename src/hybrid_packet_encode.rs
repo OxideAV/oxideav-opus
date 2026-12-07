@@ -787,6 +787,7 @@ impl HybridEncoderMono {
     /// information). Disabling drops any pending redundancy.
     pub fn set_fec(&mut self, enabled: bool) {
         self.fec = enabled;
+        self.analyzer.set_envelope_rd(!enabled);
         if !enabled {
             self.pending_fec = None;
         }
@@ -1289,6 +1290,8 @@ impl HybridEncoderStereo {
     /// SILK stereo layer (see [`HybridEncoderMono::set_fec`]).
     pub fn set_fec(&mut self, enabled: bool) {
         self.fec = enabled;
+        self.mid.set_envelope_rd(!enabled);
+        self.side.set_envelope_rd(!enabled);
         if !enabled {
             self.pending_fec = None;
         }
