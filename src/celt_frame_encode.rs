@@ -491,6 +491,12 @@ pub fn encode_celt_frame<S: PcmSample>(
             }
         }
     }
+    // 10 / 20 ms CELT-only frames: at 5 ms the frame is too small to
+    // spare the boost (measured: a 15-byte stereo sweep lost 0.6 dB).
+    if start == 0 && lm >= 2 {
+        let avail_q3 = ((total_bits << BITRES) - i64::from(enc.tell_frac())) as i32;
+        peak_band_boosts(&band_log_e, channels, end, lm, avail_q3, &mut offsets);
+    }
 
     // Dynalloc boost encode (1/8-bit units from here on).
     let total_bits_q3 = (total_bits << BITRES) as i32;
@@ -663,6 +669,92 @@ pub fn encode_celt_frame<S: PcmSample>(
         postfilter_period: if pf_on { pitch_index } else { 0 },
         postfilter_gain: if pf_on { gain1 } else { 0.0 },
         postfilter_tapset: if pf_on { coded_tapset } else { 0 },
+    }
+}
+
+/// How far (log2 amplitude units, 6 dB each) the loudest band must
+/// stand above the median band for [`peak_band_boosts`] to act.
+const PEAK_BOOST_PROMINENCE: f64 = 4.0;
+/// Bands within this distance (log2 units) of the loudest one are
+/// boosted with it (a tone on a band edge splits between two bands).
+const PEAK_BOOST_SPAN: f64 = 1.75;
+/// The boost target, in 1/16 bit per coefficient: one bit per
+/// coefficient, well clear of the §5.3.4.3 band-skipping threshold
+/// (9/16 bit/sample for a band not coded in the previous frame) and
+/// enough for a few pulses on the tone.
+const PEAK_BOOST_SIXTEENTHS: i32 = 16;
+/// Most boost steps requested for one band.
+const PEAK_BOOST_MAX_STEPS: i32 = 8;
+/// Share (percent) of the frame's remaining budget the peak boosts
+/// may claim together.
+const PEAK_BOOST_SHARE_PCT: i32 = 60;
+
+/// §5.3.4.1 band boost for a peaky spectrum (this encoder's extension
+/// of the listing's `D_j` rule, 10 and 20 ms CELT-only frames).
+///
+/// The static allocation (§4.3.3) funds bands from the bottom of the
+/// spectrum up and the band skipping drops the top ones, whatever the
+/// energy envelope. On a strongly tonal frame — one band 24 dB or more
+/// above the median band — at a low rate that leaves the band holding
+/// nearly all the energy unfunded: the decoder fills it by folding at
+/// its full energy, so a pure tone comes back as a noise-like band
+/// whose crest factor puts sample peaks at 4–6x the source peak. The
+/// `D_j` rule cannot catch it (the listing gates it at 50 bytes, its
+/// one or two steps are far short of the band's skip threshold, and
+/// a tone on a band edge has two equal neighbours).
+///
+/// Here every band within [`PEAK_BOOST_SPAN`] of the loudest one,
+/// loudest first, is boosted toward [`PEAK_BOOST_SIXTEENTHS`] (at most
+/// [`PEAK_BOOST_MAX_STEPS`] steps per band, and all of them together
+/// at most [`PEAK_BOOST_SHARE_PCT`] percent of the bits the frame has
+/// left: an over-claimed allocation funds none of them). A boosted
+/// band is also never skipped (§4.3.3: skipping stops at the last
+/// boosted band), so its shape is coded with real pulses. The boost
+/// loop's own budget gate keeps the frame within its size.
+///
+/// `avail_q3` is the frame's remaining budget in 1/8 bits.
+fn peak_band_boosts(
+    band_log_e: &EnergyGrid,
+    channels: usize,
+    end: usize,
+    lm: i32,
+    avail_q3: i32,
+    offsets: &mut [i32; CELT_NUM_BANDS],
+) {
+    if end < 3 {
+        return;
+    }
+    let level = |i: usize| -> f64 {
+        (0..channels)
+            .map(|c| band_log_e[c][i])
+            .fold(f64::NEG_INFINITY, f64::max)
+    };
+    let mut levels: Vec<f64> = (0..end).map(level).collect();
+    let peak = levels.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    levels.sort_by(f64::total_cmp);
+    let median = levels[levels.len() / 2];
+    if peak - median < PEAK_BOOST_PROMINENCE {
+        return;
+    }
+    let mut order: Vec<usize> = (0..end)
+        .filter(|&i| level(i) >= peak - PEAK_BOOST_SPAN)
+        .collect();
+    order.sort_by(|&a, &b| level(b).total_cmp(&level(a)));
+    let mut room = avail_q3 * PEAK_BOOST_SHARE_PCT / 100;
+    for i in order {
+        let bins = band_width(i) << lm;
+        // The boost loop's step size (one step = `quanta` 1/8 bits).
+        let width = channels as i32 * bins;
+        let quanta = (width << BITRES).min((6 << BITRES).max(width));
+        let target = (PEAK_BOOST_SIXTEENTHS * bins) << BITRES >> 4;
+        let steps = ((target + quanta - 1) / quanta)
+            .min(PEAK_BOOST_MAX_STEPS)
+            .min(room / quanta);
+        if steps <= 0 {
+            break;
+        }
+        room -= steps * quanta;
+        offsets[i] = offsets[i].max(steps);
     }
 }
 
