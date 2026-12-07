@@ -139,6 +139,7 @@ fuzzing and are not part of the API. With the `registry` feature,
   the decode-exactness oracle
 - RFC 8251 (Opus updates)
 - RFC 7587 (RTP payload) and RFC 7845 (Ogg encapsulation)
+- RFC 8486 (Ambisonics in Ogg Opus)
 - `opusdec` / `opusenc` as black-box validators (binaries only)
 
 History by round is in [`CHANGELOG.md`](CHANGELOG.md).

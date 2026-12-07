@@ -2,7 +2,7 @@
 //!
 //! Pure-Rust Opus decoder and encoder (SILK, CELT and Hybrid modes) for
 //! the [oxideav](https://github.com/OxideAV) framework, written from
-//! RFC 6716, RFC 8251, RFC 7587 and RFC 7845.
+//! RFC 6716, RFC 8251, RFC 7587, RFC 7845 and RFC 8486.
 //!
 //! ## Entry points
 //!
