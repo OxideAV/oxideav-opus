@@ -48,7 +48,7 @@
 //!   [`FrameOutcome`], [`MultistreamAudio`], [`MultistreamAudioF32`],
 //!   [`OpusFrameRouting`], [`OpusTocByte`], [`OpusHead`],
 //!   [`ChannelMappingTable`], [`StreamPacket`], [`SelfDelimitedParse`],
-//!   [`DecodedAudioF32`], [`OpusTags`], `OpusEncoderOptions` and `OpusDecoderOptions`
+//!   [`DecodedAudioF32`], [`OpusTags`], [`DemixingMatrix`], `OpusEncoderOptions` and `OpusDecoderOptions`
 //!   (`#[non_exhaustive]`: build them through their constructors);
 //! * [`OpusTagsError`] and [`SpeakerPosition`] (`#[non_exhaustive]`);
 //! * methods on every type.
@@ -462,14 +462,16 @@ pub use framing_self_delim::{SelfDelimitedParse, parse_self_delimited};
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
 pub use mode_transition_reset::{CeltResetPlacement, StateReset, decide_state_resets};
 pub use multistream::{
-    MultistreamAudio, MultistreamAudioF32, MultistreamDecoder, StreamPacket,
-    assemble_multistream_packet, split_multistream_packet,
+    MAX_AUDIO_PACKET_BYTES_PER_STREAM, MultistreamAudio, MultistreamAudioF32, MultistreamDecoder,
+    StreamPacket, assemble_multistream_packet, ogg_audio_packet_limit, split_multistream_packet,
 };
 pub use opus_encoder::{Application, OpusEncoder};
 pub use opus_head::{
-    ChannelMappingTable, OPUS_HEAD_MAGIC, OPUS_HEAD_MAX_VERSION, OPUS_HEAD_MIN_LEN,
-    OPUS_TAGS_MAGIC, OpusHead, OpusHeadError, OpusTags, OpusTagsError, PreSkip, SpeakerPosition,
-    apply_output_gain,
+    ChannelMappingTable, DemixingMatrix, OPUS_HEAD_MAGIC, OPUS_HEAD_MAX_LEN, OPUS_HEAD_MAX_VERSION,
+    OPUS_HEAD_MIN_LEN, OPUS_TAGS_MAGIC, OPUS_TAGS_MAX_LEN, OpusHead, OpusHeadError, OpusTags,
+    OpusTagsError, PRE_ROLL_SAMPLES_48K, PreSkip, SpeakerPosition, ambisonic_layout,
+    apply_output_gain, downmix_to_stereo, downmix_to_stereo_f32, pre_roll_start,
+    stereo_downmix_matrix,
 };
 pub use packet_compose::{
     compose_packet, compose_packet_code3, compose_plc_gap_packets, compose_self_delimited,

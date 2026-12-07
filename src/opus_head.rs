@@ -36,6 +36,9 @@
 //! family-0 / family-1 / family-255 allowed-channel rules and every MUST
 //! validation (`Version`, `Output Channel Count`, `Stream Count`,
 //! `Coupled Stream Count`, and the `M + N ≤ 255` decoded-channel bound).
+//! RFC 8486 §3 for the Ambisonics families 2 (a Figure-3 table over
+//! ACN-ordered channels) and 3 (a demixing matrix in place of the
+//! mapping octets), and RFC 8486 §5 for its updates to RFC 7845.
 
 /// The fixed 8-octet magic signature `"OpusHead"` (RFC 7845 §5.1, item
 /// 1). A valid identification header begins with exactly these bytes.
@@ -47,6 +50,18 @@ pub const OPUS_HEAD_MAGIC: &[u8; 8] = b"OpusHead";
 /// A family-0 header is exactly this long; family ≥ 1 headers append the
 /// §5.1.1 channel-mapping table.
 pub const OPUS_HEAD_MIN_LEN: usize = 19;
+
+/// The largest identification header that can be valid: 65,025 octets,
+/// one full Ogg page (RFC 7845 §1: "A single page can contain up to
+/// 65,025 octets of packet data"). RFC 7845 §3: the identification
+/// header "is placed alone (without any other packet data) on the
+/// first page of the logical Ogg bitstream and completes on that page".
+///
+/// Only the family-3 demixing matrix (RFC 8486 §3.2) can make the
+/// *required* header bytes exceed this; [`OpusHead::parse`] and
+/// [`OpusHead::compose_with_demixing`] reject such a header with
+/// [`OpusHeadError::HeaderTooLong`].
+pub const OPUS_HEAD_MAX_LEN: usize = 65_025;
 
 /// The largest accepted raw version octet. RFC 7845 §5.1 item 2: an
 /// implementation "SHOULD accept any stream with a version number of
@@ -122,6 +137,37 @@ pub enum OpusHeadError {
         /// The decoded-channel bound `M + N`.
         decoded_channels: u8,
     },
+    /// A family-3 demixing matrix (RFC 8486 §3.2) is not `C` rows by
+    /// `K = M + N` columns, or its coefficient vector does not hold
+    /// exactly `rows × columns` values.
+    DemixingMatrixShape {
+        /// Rows required: the output channel count `C`.
+        expected_rows: usize,
+        /// Columns required: the decoded channel count `K = M + N`.
+        expected_columns: usize,
+    },
+    /// The demixing matrix and the mapping family disagree: a family-3
+    /// header composed without its matrix (RFC 8486 §3.2: "The matrix
+    /// MUST be provided"), a matrix asked of or supplied for another
+    /// family, or a family-3 table whose mapping entries are not all
+    /// 255.
+    DemixingMatrixConflict,
+    /// The identification header would be longer than
+    /// [`OPUS_HEAD_MAX_LEN`] octets and so cannot complete on the first
+    /// Ogg page (RFC 7845 §3).
+    HeaderTooLong {
+        /// Header length the fields require.
+        len: usize,
+    },
+    /// The mapping family is not one this crate recognises (see
+    /// [`OpusHead::is_defined_mapping_family`]); RFC 8486 §5.2 says a
+    /// demuxer "SHOULD NOT attempt to decode the packets". Returned by
+    /// [`crate::MultistreamDecoder::from_head_packet`]; plain
+    /// [`OpusHead::parse`] still accepts such a header.
+    UnsupportedMappingFamily {
+        /// The mapping family octet.
+        family: u8,
+    },
 }
 
 impl core::fmt::Display for OpusHeadError {
@@ -165,6 +211,24 @@ impl core::fmt::Display for OpusHeadError {
                 "OpusHead mapping index {index} for output channel {output_channel} \
                  is neither < {decoded_channels} nor 255"
             ),
+            OpusHeadError::DemixingMatrixShape {
+                expected_rows,
+                expected_columns,
+            } => write!(
+                f,
+                "OpusHead demixing matrix is not {expected_rows} x {expected_columns}"
+            ),
+            OpusHeadError::DemixingMatrixConflict => write!(
+                f,
+                "OpusHead demixing matrix does not match the mapping family or table"
+            ),
+            OpusHeadError::UnsupportedMappingFamily { family } => {
+                write!(f, "OpusHead mapping family {family} is not supported")
+            }
+            OpusHeadError::HeaderTooLong { len } => write!(
+                f,
+                "OpusHead needs {len} bytes, more than one Ogg page ({OPUS_HEAD_MAX_LEN})"
+            ),
         }
     }
 }
@@ -178,6 +242,14 @@ impl std::error::Error for OpusHeadError {}
 /// For mapping family 0 this is synthesized from the RFC-pinned defaults
 /// (the on-wire header omits the table entirely); for families ≥ 1 it is
 /// read from the header bytes following the mapping-family octet.
+///
+/// Mapping family 3 (RFC 8486 §3.2) has no per-channel indices: its
+/// table carries a [`DemixingMatrix`] instead. [`OpusHead::parse`]
+/// gives such a stream a table of `N`, `M` and `C` mapping entries of
+/// 255 (so it routes nothing on its own); read the matrix with
+/// [`DemixingMatrix::from_head_packet`] and hand it to the decoder
+/// ([`crate::MultistreamDecoder::set_demixing_matrix`], or build the
+/// decoder with [`crate::MultistreamDecoder::from_head_packet`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ChannelMappingTable {
@@ -206,6 +278,129 @@ impl ChannelMappingTable {
             mapping,
         }
     }
+}
+
+/// The demixing matrix `D` of mapping family 3 (RFC 8486 §3.2).
+///
+/// "C output channels (the channel count) are generated at the decoder
+/// by multiplying K = N + M decoded channels with a designated demixing
+/// matrix, D, having C rows and K columns": `S = D X`, where `X` holds
+/// the decoded channels in the RFC 7845 §5.1.1 index order (both
+/// channels of each coupled stream, then the mono streams).
+/// Coefficients are signed Q15 (value / 32768), kept column-major as on
+/// the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DemixingMatrix {
+    /// Rows: the output channel count `C`.
+    pub rows: u8,
+    /// Columns: the decoded channel count `K = M + N`.
+    pub columns: u16,
+    /// `rows × columns` Q15 coefficients in column-major order: entry
+    /// `(row, column)` is at `column * rows + row`.
+    pub coefficients_q15: Vec<i16>,
+}
+
+impl DemixingMatrix {
+    /// Build `DemixingMatrix` from every field, in declaration order.
+    pub fn new(rows: u8, columns: u16, coefficients_q15: Vec<i16>) -> Self {
+        Self {
+            rows,
+            columns,
+            coefficients_q15,
+        }
+    }
+
+    /// Read the demixing matrix of a family-3 identification header
+    /// packet (RFC 8486 §3.2, Figure 4): the header is first parsed and
+    /// fully validated by [`OpusHead::parse`], then the `C × (M + N)`
+    /// little-endian Q15 coefficients after `N` and `M` are read.
+    ///
+    /// Fails with the parse error, or with
+    /// [`OpusHeadError::DemixingMatrixConflict`] for a header of any
+    /// other mapping family.
+    pub fn from_head_packet(packet: &[u8]) -> Result<Self, OpusHeadError> {
+        let head = OpusHead::parse(packet)?;
+        if head.mapping_family != 3 {
+            return Err(OpusHeadError::DemixingMatrixConflict);
+        }
+        let columns = head.mapping.decoded_channels();
+        let start = OPUS_HEAD_MIN_LEN + 2;
+        let end = start + 2 * usize::from(columns) * usize::from(head.channel_count);
+        // `OpusHead::parse` checked the packet holds `end` octets.
+        let coefficients_q15 = packet[start..end]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| i16::from_le_bytes(b))
+            .collect();
+        Ok(Self::new(head.channel_count, columns, coefficients_q15))
+    }
+
+    /// The Q15 coefficient `D[row][column]`, or `None` out of range.
+    pub fn coefficient_q15(&self, row: usize, column: usize) -> Option<i16> {
+        if row >= usize::from(self.rows) || column >= usize::from(self.columns) {
+            return None;
+        }
+        self.coefficients_q15
+            .get(column * usize::from(self.rows) + row)
+            .copied()
+    }
+
+    /// `D[row][column]` as a real number (the Q15 value / 32768), or
+    /// `None` out of range.
+    pub fn coefficient(&self, row: usize, column: usize) -> Option<f64> {
+        self.coefficient_q15(row, column)
+            .map(|q| f64::from(q) / 32768.0)
+    }
+
+    /// Check this matrix fits `table`: `C` rows (the table's output
+    /// channel count), `M + N` columns, exactly `rows × columns`
+    /// coefficients, and a table whose mapping entries are all 255
+    /// (RFC 8486 §3.2: "The matrix replaces the need for a channel
+    /// mapping field"). The table itself must pass
+    /// [`ChannelMappingTable::validate`].
+    pub fn validate_for(&self, table: &ChannelMappingTable) -> Result<(), OpusHeadError> {
+        table.validate()?;
+        if table.mapping.iter().any(|&i| i != 255) {
+            return Err(OpusHeadError::DemixingMatrixConflict);
+        }
+        let rows = table.mapping.len();
+        let columns = usize::from(table.decoded_channels());
+        if usize::from(self.rows) != rows
+            || usize::from(self.columns) != columns
+            || self.coefficients_q15.len() != rows * columns
+        {
+            return Err(OpusHeadError::DemixingMatrixShape {
+                expected_rows: rows,
+                expected_columns: columns,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The Ambisonics layout an output channel count stands for under
+/// mapping families 2 and 3 (RFC 8486 §3.3): `Some((n, j))` when
+/// `channel_count = (1 + n)² + 2j` for an order `n` in 0..=14, `j`
+/// being `true` when the last two channels are a non-diegetic stereo
+/// pair. `None` for every other count.
+///
+/// The allowed counts are 1, 3, 4, 6, 9, 11, 16, 18, 25, 27, 36, 38,
+/// 49, 51, 64, 66, 81, 83, 100, 102, 121, 123, 144, 146, 169, 171,
+/// 196, 198, 225 and 227.
+pub fn ambisonic_layout(channel_count: u8) -> Option<(u8, bool)> {
+    let c = u16::from(channel_count);
+    (0..=14u8).find_map(|n| {
+        let full = (u16::from(n) + 1).pow(2);
+        if c == full {
+            Some((n, false))
+        } else if c == full + 2 {
+            Some((n, true))
+        } else {
+            None
+        }
+    })
 }
 
 impl ChannelMappingTable {
@@ -395,6 +590,22 @@ impl OpusHead {
     /// version major-nibble bound, the non-zero channel count and its
     /// per-family range, the non-zero stream count, `M ≤ N`,
     /// `M + N ≤ 255`, and the per-output-channel mapping-index bound.
+    ///
+    /// Mapping families 2 and 3 follow RFC 8486 §3: both need a §3.3
+    /// Ambisonics channel count ([`ambisonic_layout`]). Family 2
+    /// carries the RFC 7845 Figure-3 table. Family 3 carries `N`, `M`
+    /// and a `C × (M + N)` Q15 demixing matrix, which must be present in
+    /// full and leave the header within one Ogg page
+    /// ([`OPUS_HEAD_MAX_LEN`]); the same `N`/`M` MUSTs apply. The
+    /// returned table has `C` entries of 255 — the matrix itself comes
+    /// from [`DemixingMatrix::from_head_packet`].
+    ///
+    /// Other families (4..=254) are read with the Figure-3 table, the
+    /// format RFC 8486 §5.1 RECOMMENDS for new families. RFC 8486 §5.2
+    /// says a demuxer that does not recognise the family "SHOULD NOT
+    /// attempt to decode the packets and SHOULD NOT use any information
+    /// except for the first 19 octets"; check
+    /// [`Self::is_defined_mapping_family`] before decoding.
     pub fn parse(packet: &[u8]) -> Result<Self, OpusHeadError> {
         if packet.len() < OPUS_HEAD_MIN_LEN {
             return Err(OpusHeadError::TooShort {
@@ -434,6 +645,8 @@ impl OpusHead {
                 coupled_count: channel_count - 1,
                 mapping: (0..channel_count).collect(),
             }
+        } else if mapping_family == 3 {
+            parse_demixing_table(packet, channel_count)?
         } else {
             // §5.1.1 families ≥ 1 carry an explicit table: N (1 byte),
             // M (1 byte), then C mapping octets. Family 255 allows
@@ -445,7 +658,11 @@ impl OpusHead {
             // version.
             // `channel_count` is already validated non-zero above, so
             // the family-1 range check is just the upper bound of 8.
-            if mapping_family == 1 && channel_count > 8 {
+            // RFC 8486 §3.1: family 2 uses this table over a §3.3
+            // Ambisonics channel count.
+            if (mapping_family == 1 && channel_count > 8)
+                || (mapping_family == 2 && ambisonic_layout(channel_count).is_none())
+            {
                 return Err(OpusHeadError::ChannelCountForFamily {
                     family: mapping_family,
                     channels: channel_count,
@@ -523,7 +740,37 @@ impl OpusHead {
     /// (`N = 1`, `M = C − 1`, identity map) or composition fails —
     /// otherwise the parse of the produced bytes would not reconstruct
     /// this value. Successful output always reparses equal.
+    ///
+    /// A **family-3** header needs its demixing matrix, which the
+    /// `OpusHead` does not hold: use [`Self::compose_with_demixing`];
+    /// this method fails with [`OpusHeadError::DemixingMatrixConflict`].
+    /// Family 2 is composed like family 1 with an RFC 8486 §3.3 channel
+    /// count.
     pub fn compose(&self) -> Result<Vec<u8>, OpusHeadError> {
+        if self.mapping_family == 3 {
+            return Err(OpusHeadError::DemixingMatrixConflict);
+        }
+        self.compose_inner(None)
+    }
+
+    /// Compose a family-3 (RFC 8486 §3.2) identification header with its
+    /// demixing matrix: the 19 fixed octets, `N`, `M`, then `matrix` as
+    /// little-endian Q15 values in column-major order. The output
+    /// reparses equal, and [`DemixingMatrix::from_head_packet`] returns
+    /// `matrix` again.
+    ///
+    /// Requires `mapping_family == 3`, a §3.3 channel count, a table of
+    /// `C` entries of 255 that passes [`ChannelMappingTable::validate`],
+    /// a matrix that fits it ([`DemixingMatrix::validate_for`]), and a
+    /// header no longer than [`OPUS_HEAD_MAX_LEN`].
+    pub fn compose_with_demixing(&self, matrix: &DemixingMatrix) -> Result<Vec<u8>, OpusHeadError> {
+        if self.mapping_family != 3 {
+            return Err(OpusHeadError::DemixingMatrixConflict);
+        }
+        self.compose_inner(Some(matrix))
+    }
+
+    fn compose_inner(&self, matrix: Option<&DemixingMatrix>) -> Result<Vec<u8>, OpusHeadError> {
         if self.version > OPUS_HEAD_MAX_VERSION {
             return Err(OpusHeadError::IncompatibleVersion {
                 version: self.version,
@@ -563,8 +810,34 @@ impl OpusHead {
                     channels: self.channel_count,
                 });
             }
+        } else if let Some(matrix) = matrix {
+            // RFC 8486 §3.2 / Figure 4.
+            if ambisonic_layout(self.channel_count).is_none() {
+                return Err(OpusHeadError::ChannelCountForFamily {
+                    family: 3,
+                    channels: self.channel_count,
+                });
+            }
+            if self.mapping.mapping.len() != self.channel_count as usize {
+                return Err(OpusHeadError::DemixingMatrixShape {
+                    expected_rows: self.channel_count as usize,
+                    expected_columns: usize::from(self.mapping.decoded_channels()),
+                });
+            }
+            matrix.validate_for(&self.mapping)?;
+            let len = OPUS_HEAD_MIN_LEN + 2 + 2 * matrix.coefficients_q15.len();
+            if len > OPUS_HEAD_MAX_LEN {
+                return Err(OpusHeadError::HeaderTooLong { len });
+            }
+            out.push(self.mapping.stream_count);
+            out.push(self.mapping.coupled_count);
+            for q in &matrix.coefficients_q15 {
+                out.extend_from_slice(&q.to_le_bytes());
+            }
         } else {
-            if self.mapping_family == 1 && self.channel_count > 8 {
+            if (self.mapping_family == 1 && self.channel_count > 8)
+                || (self.mapping_family == 2 && ambisonic_layout(self.channel_count).is_none())
+            {
                 return Err(OpusHeadError::ChannelCountForFamily {
                     family: self.mapping_family,
                     channels: self.channel_count,
@@ -609,14 +882,26 @@ impl OpusHead {
         Ok(out)
     }
 
+    /// The RFC 8486 §3.3 Ambisonics layout of a family-2 or family-3
+    /// stream, `Some((order, non_diegetic_stereo))` (see
+    /// [`ambisonic_layout`]); `None` for every other family. Output
+    /// channel `k < (order + 1)²` is Ambisonic Channel Number `k`
+    /// (SN3D-normalised, RFC 8486 §3.1); with the non-diegetic pair the
+    /// last two channels are its left and right.
+    pub fn ambisonic_layout(&self) -> Option<(u8, bool)> {
+        matches!(self.mapping_family, 2 | 3)
+            .then(|| ambisonic_layout(self.channel_count))
+            .flatten()
+    }
+
     /// The speaker position of each output channel, in output-channel
     /// order, for the mapping families that define one: family 0
     /// (§5.1.1.1: mono / stereo) and family 1 (§5.1.1.2: the Vorbis
     /// channel order for 1..=8 channels).
     ///
     /// Returns `None` for family 255 (§5.1.1.3: "No defined channel
-    /// meaning") and for every reserved family 2..=254, which §5.1.1.4
-    /// says a demuxer "SHOULD act as though the value is 255".
+    /// meaning"), for the Ambisonics families 2 and 3 (see
+    /// [`Self::ambisonic_layout`]) and for every other family.
     pub fn speaker_positions(&self) -> Option<&'static [SpeakerPosition]> {
         match self.mapping_family {
             0 if (1..=2).contains(&self.channel_count) => {
@@ -629,12 +914,17 @@ impl OpusHead {
         }
     }
 
-    /// `true` when the mapping family is one RFC 7845 defines (0, 1 or
-    /// 255); `false` for the reserved families 2..=254 (§5.1.1.4),
-    /// which [`Self::parse`] reads exactly like family 255 — an explicit
-    /// §5.1.1 table with no defined channel meaning.
+    /// `true` when the mapping family is one this crate recognises:
+    /// 0, 1 and 255 (RFC 7845 §5.1.1) and the Ambisonics families 2
+    /// and 3 (RFC 8486 §3). `false` for the reserved families 4..=254
+    /// (including the experimental 240..=254, RFC 8486 §6), which
+    /// [`Self::parse`] reads with the Figure-3 table. RFC 8486 §5.2
+    /// (updating RFC 7845 §5.1.1.4): a demuxer meeting a family it does
+    /// not recognise "SHOULD NOT attempt to decode the packets and
+    /// SHOULD NOT use any information except for the first 19 octets of
+    /// the ID header packet".
     pub fn is_defined_mapping_family(&self) -> bool {
-        matches!(self.mapping_family, 0 | 1 | 255)
+        matches!(self.mapping_family, 0..=3 | 255)
     }
 
     /// Linear playback scale factor derived from the §5.1 output gain:
@@ -650,6 +940,50 @@ impl OpusHead {
     pub fn apply_gain(&self, pcm: &mut [i16]) {
         apply_output_gain(pcm, self.output_gain_q7_8);
     }
+}
+
+/// Check the family-3 channel mapping table of RFC 8486 §3.2 (Figure 4)
+/// — `N`, `M`, then the `C × K` Q15 demixing matrix, `K = M + N` — and
+/// return its routing-free table (`C` entries of 255). `channel_count`
+/// is the already-validated non-zero `C`.
+fn parse_demixing_table(
+    packet: &[u8],
+    channel_count: u8,
+) -> Result<ChannelMappingTable, OpusHeadError> {
+    if ambisonic_layout(channel_count).is_none() {
+        return Err(OpusHeadError::ChannelCountForFamily {
+            family: 3,
+            channels: channel_count,
+        });
+    }
+    let fixed = OPUS_HEAD_MIN_LEN + 2;
+    if packet.len() < fixed {
+        return Err(OpusHeadError::TooShort {
+            got: packet.len(),
+            need: fixed,
+        });
+    }
+    let table = ChannelMappingTable {
+        stream_count: packet[19],
+        coupled_count: packet[20],
+        mapping: vec![255; usize::from(channel_count)],
+    };
+    // N ≥ 1, M ≤ N, M + N ≤ 255: the RFC 7845 §5.1.1 field rules,
+    // which RFC 8486 Figure 4 reuses.
+    table.validate()?;
+    let need = fixed + 2 * usize::from(table.decoded_channels()) * usize::from(channel_count);
+    // RFC 7845 §3: the ID header completes on the first page.
+    if need > OPUS_HEAD_MAX_LEN {
+        return Err(OpusHeadError::HeaderTooLong { len: need });
+    }
+    // RFC 8486 §3.2: "The matrix MUST be provided".
+    if packet.len() < need {
+        return Err(OpusHeadError::TooShort {
+            got: packet.len(),
+            need,
+        });
+    }
+    Ok(table)
 }
 
 /// Apply a §5.1 output gain (raw Q7.8 dB value) in place to a buffer of
@@ -670,6 +1004,161 @@ pub fn apply_output_gain(pcm: &mut [i16], gain_q7_8: i16) {
         let scaled = (*s as f64 * scale).round();
         *s = scaled.clamp(i16::MIN as f64, i16::MAX as f64) as i16;
     }
+}
+
+/// Stereo downmix coefficients `(left, right)` per input channel for
+/// RFC 7845 §5.1.1.5 Figures 4–9, indexed by `C − 3` for `C` in 3..=8.
+/// The exact values the figures give (e.g. 1 and 1/√2 multiplied by
+/// 1/(1 + 1/√2) for 3 channels), to double precision; the figures print
+/// them rounded to six places.
+const VORBIS_STEREO_DOWNMIX: [&[[f64; 2]]; 6] = {
+    // Figure 4, linear surround: L, C, R.
+    const A: f64 = 0.585786437626905;
+    const B: f64 = 0.41421356237309503;
+    // Figure 5, quadraphonic: FL, FR, RL, RR.
+    const Q1: f64 = 0.42264973081037427;
+    const Q3: f64 = 0.36602540378443865;
+    const Q2: f64 = 0.21132486540518713;
+    // Figure 6, 5.0: FL, FC, FR, RL, RR.
+    const F1: f64 = 0.6508018137914501;
+    const FC: f64 = 0.4601863757404391;
+    const F3: f64 = 0.5636109035723855;
+    const F2: f64 = 0.32540090689572504;
+    // Figure 7, 5.1: FL, FC, FR, RL, RR, LFE.
+    const S1: f64 = 0.5290670822413438;
+    const SC: f64 = 0.374106921555435;
+    const S3: f64 = 0.45818553352711455;
+    const S2: f64 = 0.2645335411206719;
+    // Figure 8, 6.1: FL, FC, FR, SL, SR, RC, LFE.
+    const G1: f64 = 0.4553100233624493;
+    const GC: f64 = 0.32195280506179325;
+    const G3: f64 = 0.39431004682956733;
+    const G2: f64 = 0.22765501168122465;
+    const GR: f64 = 0.2788193080031722;
+    // Figure 9, 7.1: FL, FC, FR, SL, SR, RL, RR, LFE.
+    const H1: f64 = 0.3886314142121213;
+    const HC: f64 = 0.2748039083715089;
+    const H3: f64 = 0.33656467741636975;
+    const H2: f64 = 0.19431570710606064;
+    [
+        &[[A, 0.0], [B, B], [0.0, A]],
+        &[[Q1, 0.0], [0.0, Q1], [Q3, Q2], [Q2, Q3]],
+        &[[F1, 0.0], [FC, FC], [0.0, F1], [F3, F2], [F2, F3]],
+        &[[S1, 0.0], [SC, SC], [0.0, S1], [S3, S2], [S2, S3], [SC, SC]],
+        &[
+            [G1, 0.0],
+            [GC, GC],
+            [0.0, G1],
+            [G3, G2],
+            [G2, G3],
+            [GR, GR],
+            [GC, GC],
+        ],
+        &[
+            [H1, 0.0],
+            [HC, HC],
+            [0.0, H1],
+            [H3, H2],
+            [H2, H3],
+            [H3, H2],
+            [H2, H3],
+            [HC, HC],
+        ],
+    ]
+};
+
+/// The stereo downmix matrix for a stream's channel layout, as one
+/// `[left, right]` coefficient pair per input channel (so
+/// `L = Σ coef[c][0] · x[c]`, `R = Σ coef[c][1] · x[c]`), or `None`
+/// when no downmix is defined for the family and channel count.
+///
+/// * Families 0 and 1 (RFC 7845 §5.1.1.5): mono is copied to both
+///   outputs and stereo passes through; 3–8 channels use Figures 4–9
+///   ("known to give acceptable results for stereo"), with their exact
+///   coefficient values.
+/// * Families 2 and 3, Ambisonics (RFC 8486 §4), for any §3.3 channel
+///   count ([`ambisonic_layout`]): Figure 5, `L = 0.5 W + 0.5 Y` and
+///   `R = 0.5 W − 0.5 Y` (`W` and `Y` being ACN channels 0 and 1, every
+///   other channel weighted 0); with a non-diegetic stereo pair,
+///   Figure 6 halves those weights and adds `0.5 Ls` / `0.5 Rs`. At
+///   order 0 there is no `Y`, so only `W` (and the pair) contribute.
+///   For family 3 these apply to the demixed output channels.
+/// * Family 255 and unrecognised families have no defined channel
+///   meaning: `None`.
+///
+/// RFC 7845 §5.1.1.5: players "SHOULD perform channel mixing to
+/// increase or reduce the number of channels as needed"; the matrices
+/// are a MAY, so this is opt-in through [`downmix_to_stereo`] and
+/// [`downmix_to_stereo_f32`].
+pub fn stereo_downmix_matrix(mapping_family: u8, channel_count: u8) -> Option<Vec<[f64; 2]>> {
+    match (mapping_family, channel_count) {
+        (0 | 1, 1) => Some(vec![[1.0, 1.0]]),
+        (0 | 1, 2) => Some(vec![[1.0, 0.0], [0.0, 1.0]]),
+        (1, 3..=8) => Some(VORBIS_STEREO_DOWNMIX[usize::from(channel_count) - 3].to_vec()),
+        (2 | 3, _) => {
+            let (order, non_diegetic) = ambisonic_layout(channel_count)?;
+            let c = usize::from(channel_count);
+            let mut m = vec![[0.0; 2]; c];
+            let w = if non_diegetic { 0.25 } else { 0.5 };
+            m[0] = [w, w];
+            if order >= 1 {
+                m[1] = [w, -w];
+            }
+            if non_diegetic {
+                m[c - 2] = [0.5, 0.0];
+                m[c - 1] = [0.0, 0.5];
+            }
+            Some(m)
+        }
+        _ => None,
+    }
+}
+
+/// Downmix interleaved 16-bit PCM of `head`'s layout to interleaved
+/// stereo with [`stereo_downmix_matrix`] (RFC 7845 §5.1.1.5 for
+/// families 0 and 1, RFC 8486 §4 for the Ambisonics families 2 and 3).
+///
+/// `pcm` holds `head.channel_count` channels per sample frame; a
+/// trailing partial frame is ignored. Each output is the weighted sum
+/// in `f64`, rounded to nearest and saturated to the `i16` range — the
+/// same convention as [`apply_output_gain`]. The family-1 matrices for
+/// 5 or more channels have rows summing to 2 (§5.1.1.5: "a compromise
+/// between clipping and dynamic range reduction"), so loud input can
+/// saturate. Mono is copied to both channels and stereo is returned
+/// unchanged. Returns `None` when the layout has no defined downmix.
+pub fn downmix_to_stereo(head: &OpusHead, pcm: &[i16]) -> Option<Vec<i16>> {
+    downmix(head, pcm, f64::from, |v| {
+        v.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16
+    })
+}
+
+/// [`downmix_to_stereo`] for floating-point PCM (full scale ±1.0).
+/// The weighted sums are computed in `f64` and not clipped, like the
+/// decoder's float output.
+pub fn downmix_to_stereo_f32(head: &OpusHead, pcm: &[f32]) -> Option<Vec<f32>> {
+    downmix(head, pcm, f64::from, |v| v as f32)
+}
+
+fn downmix<T: Copy>(
+    head: &OpusHead,
+    pcm: &[T],
+    to_f64: fn(T) -> f64,
+    out: fn(f64) -> T,
+) -> Option<Vec<T>> {
+    let matrix = stereo_downmix_matrix(head.mapping_family, head.channel_count)?;
+    let c = matrix.len();
+    let mut stereo = Vec::with_capacity(pcm.len() / c * 2);
+    for frame in pcm.chunks_exact(c) {
+        let (mut l, mut r) = (0f64, 0f64);
+        for (&x, &[cl, cr]) in frame.iter().zip(&matrix) {
+            let x = to_f64(x);
+            l += cl * x;
+            r += cr * x;
+        }
+        stereo.push(out(l));
+        stereo.push(out(r));
+    }
+    Some(stereo)
 }
 
 /// Pre-skip accumulator (RFC 7845 §5.1 item 4 / §4.2 trimming).
@@ -1537,7 +2026,8 @@ mod tests {
     }
 
     /// §5.1.1.3: family 255 allows up to 255 output channels;
-    /// §5.1.1.4: reserved families 2..=254 are read like 255.
+    /// §5.1.1.4: reserved families 4..=254 are read with the same
+    /// table (RFC 8486 §5.1), but are not recognised (RFC 8486 §5.2).
     #[test]
     fn family_255_and_reserved_families() {
         let map: Vec<u8> = (0..255u8)
@@ -1549,7 +2039,7 @@ mod tests {
         assert!(head.is_defined_mapping_family());
         assert_eq!(head.speaker_positions(), None);
 
-        for family in [2u8, 3, 100, 254] {
+        for family in [4u8, 100, 240, 254] {
             let h = table_header(family, 1, 1, 0, &[0, 255, 0]);
             let head = OpusHead::parse(&h).unwrap();
             assert_eq!(head.mapping_family, family);

@@ -31,7 +31,7 @@
 
 use crate::Error;
 use crate::framing_self_delim::parse_self_delimited;
-use crate::opus_head::{ChannelMappingTable, OpusHead};
+use crate::opus_head::{ChannelMappingTable, DemixingMatrix, OpusHead, OpusHeadError};
 
 /// The audio data packet size RFC 7845 §6 expects every implementation
 /// to handle, per Opus stream: 61,440 octets.
@@ -240,12 +240,20 @@ pub fn assemble_multistream_packet(packets: &[&[u8]]) -> Result<Vec<u8>, Error> 
 /// first `M` (coupled) streams, mono for the rest — regardless of the
 /// per-packet §3.1 stereo flag (RFC 6716 §2.1.2: mono duplicates into
 /// both channels, stereo averages down to mono).
+///
+/// For mapping family 3 (RFC 8486 §3.2) a [`DemixingMatrix`] replaces
+/// the routing: the `C` outputs are the matrix times the `M + N`
+/// decoded channels. Build the decoder with [`Self::from_head_packet`]
+/// or call [`Self::set_demixing_matrix`]; without the matrix a family-3
+/// table (all indices 255) decodes to silence.
 #[derive(Debug)]
 pub struct MultistreamDecoder {
     mapping: ChannelMappingTable,
     /// One decoder per coded stream (length `N`). The first `M` are
     /// coupled (stereo) streams; the rest are mono.
     decoders: Vec<crate::decoder::OpusDecoder>,
+    /// The RFC 8486 §3.2 demixing matrix, validated against `mapping`.
+    demixing: Option<DemixingMatrix>,
 }
 
 impl MultistreamDecoder {
@@ -270,7 +278,35 @@ impl MultistreamDecoder {
         let decoders = (0..n)
             .map(|_| crate::decoder::OpusDecoder::with_output_rate(output_rate_hz))
             .collect::<Option<Vec<_>>>()?;
-        Some(MultistreamDecoder { mapping, decoders })
+        Some(MultistreamDecoder {
+            mapping,
+            decoders,
+            demixing: None,
+        })
+    }
+
+    /// Build a 48 kHz decoder straight from identification header
+    /// bytes, including a family-3 stream's demixing matrix (RFC 8486
+    /// §3.2, read with [`DemixingMatrix::from_head_packet`]).
+    ///
+    /// Fails with the [`OpusHead::parse`] error, or with
+    /// [`OpusHeadError::UnsupportedMappingFamily`] for a family this
+    /// crate does not recognise
+    /// ([`OpusHead::is_defined_mapping_family`]): RFC 8486 §5.2 says a
+    /// demuxer "SHOULD NOT attempt to decode the packets" of such a
+    /// stream.
+    pub fn from_head_packet(packet: &[u8]) -> Result<Self, OpusHeadError> {
+        let head = OpusHead::parse(packet)?;
+        if !head.is_defined_mapping_family() {
+            return Err(OpusHeadError::UnsupportedMappingFamily {
+                family: head.mapping_family,
+            });
+        }
+        let mut dec = Self::from_head(&head);
+        if head.mapping_family == 3 {
+            dec.set_demixing_matrix(Some(DemixingMatrix::from_head_packet(packet)?))?;
+        }
+        Ok(dec)
     }
 
     /// Build a multistream decoder straight from a parsed
@@ -295,6 +331,34 @@ impl MultistreamDecoder {
     /// The §5.1.1 channel-mapping table this decoder was built with.
     pub fn mapping(&self) -> &ChannelMappingTable {
         &self.mapping
+    }
+
+    /// Install (or with `None`, remove) the RFC 8486 §3.2 demixing
+    /// matrix of a mapping-family-3 stream. While one is set every
+    /// decoded or concealed packet's `C` outputs are `S = D X`: output
+    /// `c` is `Σₖ D[c][k] · X[k]` over the `M + N` decoded channels `X`
+    /// in §5.1.1 index order, with `D` in Q15 (coefficient / 32768).
+    /// The 16-bit output rounds each sum to nearest and saturates it to
+    /// the `i16` range; the float output is not clipped.
+    ///
+    /// The matrix must fit this decoder's table
+    /// ([`DemixingMatrix::validate_for`]: `C` rows, `M + N` columns, a
+    /// table of all-255 indices); otherwise the error is returned and
+    /// nothing changes.
+    pub fn set_demixing_matrix(
+        &mut self,
+        matrix: Option<DemixingMatrix>,
+    ) -> Result<(), OpusHeadError> {
+        if let Some(m) = &matrix {
+            m.validate_for(&self.mapping)?;
+        }
+        self.demixing = matrix;
+        Ok(())
+    }
+
+    /// The demixing matrix in use, if any ([`Self::set_demixing_matrix`]).
+    pub fn demixing_matrix(&self) -> Option<&DemixingMatrix> {
+        self.demixing.as_ref()
     }
 
     /// Turn the output soft clipper of every stream's decoder on (the
@@ -471,7 +535,12 @@ impl MultistreamDecoder {
                 (audio.pcm, audio.channels)
             })
             .collect();
-        let (pcm, samples_per_channel) = self.route(&decoded);
+        let (pcm, samples_per_channel) = match &self.demixing {
+            Some(matrix) => self.demix(matrix, &decoded, f64::from, |v| {
+                v.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16
+            }),
+            None => self.route(&decoded),
+        };
         MultistreamAudio {
             pcm,
             channels: self.mapping.output_channels(),
@@ -491,7 +560,10 @@ impl MultistreamDecoder {
                 (audio.pcm, audio.channels)
             })
             .collect();
-        let (pcm, samples_per_channel) = self.route(&decoded);
+        let (pcm, samples_per_channel) = match &self.demixing {
+            Some(matrix) => self.demix(matrix, &decoded, f64::from, |v| v as f32),
+            None => self.route(&decoded),
+        };
         MultistreamAudioF32 {
             pcm,
             channels: self.mapping.output_channels(),
@@ -537,6 +609,61 @@ impl MultistreamDecoder {
             }
         }
         (out, samples_per_channel)
+    }
+
+    /// The RFC 8486 §3.2 demixing `S = D X` over width-normalised
+    /// per-stream `(interleaved pcm, channels)`: decoded channel `k`
+    /// is channel `k % 2` of coupled stream `k / 2` for `k < 2M`, else
+    /// mono stream `k − M` (the §5.1.1 index order). Sums run in `f64`
+    /// and `out` converts each to the sample type.
+    fn demix<T: Copy + Default>(
+        &self,
+        matrix: &DemixingMatrix,
+        decoded: &[(Vec<T>, u8)],
+        to_f64: fn(T) -> f64,
+        out: fn(f64) -> T,
+    ) -> (Vec<T>, usize) {
+        let coupled = self.mapping.coupled_count as usize;
+        let samples_per_channel = decoded
+            .iter()
+            .map(|(pcm, ch)| pcm.len() / (*ch).max(1) as usize)
+            .min()
+            .unwrap_or(0);
+        let rows = usize::from(matrix.rows);
+        let columns = usize::from(matrix.columns);
+        let coefficients: Vec<f64> = matrix
+            .coefficients_q15
+            .iter()
+            .map(|&q| f64::from(q) / 32768.0)
+            .collect();
+        // (stream, channel within stream) of each decoded channel.
+        let sources: Vec<(usize, usize)> = (0..columns)
+            .map(|k| {
+                if k < 2 * coupled {
+                    (k / 2, k % 2)
+                } else {
+                    (k - coupled, 0)
+                }
+            })
+            .collect();
+        let mut x = vec![0f64; columns];
+        let mut pcm = Vec::with_capacity(samples_per_channel * rows);
+        for sample in 0..samples_per_channel {
+            for (xk, &(stream, chan)) in x.iter_mut().zip(&sources) {
+                *xk = decoded.get(stream).map_or(0.0, |(pcm, channels)| {
+                    to_f64(pcm[sample * (*channels).max(1) as usize + chan])
+                });
+            }
+            for row in 0..rows {
+                let s: f64 = x
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &xk)| coefficients[k * rows + row] * xk)
+                    .sum();
+                pcm.push(out(s));
+            }
+        }
+        (pcm, samples_per_channel)
     }
 }
 

@@ -6,10 +6,10 @@
 
 use oxideav_opus::{
     Application, Bandwidth, ChannelMapping, ChannelMappingTable, DecodedAudio, DecodedAudioF32,
-    Error, FecDecodeStatus, FecRecovered, FrameCountCode, FrameDecodeStatus, FrameOutcome, Mode,
-    MultistreamAudio, MultistreamAudioF32, MultistreamDecoder, OperatingMode, OpusDecoder,
-    OpusEncoder, OpusFrameRouting, OpusHead, OpusHeadError, OpusPacket, OpusTocByte, PreSkip,
-    SelfDelimitedParse, SilkBandwidth, StreamPacket,
+    DemixingMatrix, Error, FecDecodeStatus, FecRecovered, FrameCountCode, FrameDecodeStatus,
+    FrameOutcome, Mode, MultistreamAudio, MultistreamAudioF32, MultistreamDecoder, OperatingMode,
+    OpusDecoder, OpusEncoder, OpusFrameRouting, OpusHead, OpusHeadError, OpusPacket, OpusTocByte,
+    PreSkip, SelfDelimitedParse, SilkBandwidth, StreamPacket,
 };
 // Reachable through the public `opus_head` module (not re-exported at
 // the crate root).
@@ -39,6 +39,7 @@ const _: () = {
         ChannelMappingTable,
         DecodedAudio,
         DecodedAudioF32,
+        DemixingMatrix,
         Error,
         FecDecodeStatus,
         FecRecovered,
@@ -97,6 +98,8 @@ const _: () = {
     eq::<OpusFrameRouting>();
     eq::<OpusHead>();
     eq::<ChannelMappingTable>();
+    eq::<DemixingMatrix>();
+    clone::<DemixingMatrix>();
     eq::<OpusPacket<'static>>();
 
     // Owning types that are `Clone`.
