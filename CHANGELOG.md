@@ -152,6 +152,12 @@ All notable changes to `oxideav-opus` are recorded here.
   rate and bands); a stereo side channel without LBRR after one that
   had it is concealed instead of muted. With `-inbandfec` losses, cases
   below 60 dB against the reference fell from 2 951 to 28 of 28 760.
+- CELT concealment computes its LPC fit and pitch extension in single
+  precision, as the listing does, and a Hybrid → CELT fill conceals up
+  to the new packet's band end; FEC recovers every interval of 40/60 ms
+  and multi-frame carriers (partial LBRR is concealed in place, not
+  dropped). Loss sweeps against the reference: cases at 60–80 dB fell
+  from 946 to 92, none below 40 dB; partial-LBRR streams are bit-exact.
 - `decode_packet_fec` continues the decode state instead of starting
   from a fresh SILK decoder: the recovered frame went from 1 dB to
   30 dB SNR against the loss-free decode on `fec-on.opus`.
