@@ -558,29 +558,42 @@ fn is_lpc_stable(a32_q12: &[i32]) -> bool {
             let cur = row;
             let round_b1 = 1i64 << (b1 - 1);
             for n in 0..k {
-                let num_q24 = cur[n] - (((cur[k - n - 1] * rc_q31) + (1i64 << 30)) >> 31);
-                // §4.2.7.5.8: "otherwise all intermediate results fit
-                // in 32 bits or less". A value escaping that envelope
-                // can only arise for a filter outside the procedure's
-                // guaranteed domain (an adversarial coefficient set a
-                // round-382 fuzz run produced overflowed the next
-                // product here) — classify it unstable so the caller
-                // applies another round of bandwidth expansion instead
-                // of overflowing.
-                if i32::try_from(num_q24).is_err() {
-                    return false;
+                match levinson_step_down(cur[n], cur[k - n - 1], rc_q31, gain_qb1, b1, round_b1) {
+                    Some(next) => row[n] = next,
+                    None => return false,
                 }
-                let next = ((num_q24 * gain_qb1) + round_b1) >> b1;
-                if i32::try_from(next).is_err() {
-                    return false;
-                }
-                row[n] = next;
             }
         }
     }
 
     // Every k passed both checks ⇒ stable.
     true
+}
+
+/// One coefficient of the §4.2.7.5.8 step-down recurrence, with the
+/// RFC 8251 §6 overflow rule:
+///
+/// ```text
+/// num_Q24        = sat32(a32_Q24[k][n] - ((a32_Q24[k][k-n-1]*rc_Q31 + (1<<30)) >> 31))
+/// a32_Q24[k-1][n] = (num_Q24*gain_Qb1 + (1<<(b1-1))) >> b1
+/// ```
+///
+/// RFC 6716 lets the subtraction and the product wrap in 32 bits on
+/// adversarial input; RFC 8251 §6 saturates the subtraction and
+/// declares the filter unstable (`None`) when the new coefficient does
+/// not fit in 32 bits.
+fn levinson_step_down(
+    a_n: i64,
+    a_mirror: i64,
+    rc_q31: i64,
+    gain_qb1: i64,
+    b1: i64,
+    round_b1: i64,
+) -> Option<i64> {
+    let num_q24 = (a_n - (((a_mirror * rc_q31) + (1i64 << 30)) >> 31))
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+    let next = ((num_q24 * gain_qb1) + round_b1) >> b1;
+    i32::try_from(next).ok().map(i64::from)
 }
 
 /// `ilog(n)` per RFC 6716 §1.1.10 for a non-negative `i64`: the minimum
@@ -671,6 +684,47 @@ fn bwexpander_32(a32_q17: &mut [i32], sc_q16_0: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- RFC 8251 §6: step-down overflow ------------------------------
+
+    /// RFC 8251 §6 saturates the subtraction before the gain multiply
+    /// and only then tests the 32-bit range. With a tiny reflection
+    /// coefficient (`rc_Q31 < 2^16`, so `div_Q30 = 2^30` and the §4.2.7.5.8
+    /// gain is `2147483644 / 2^31`, just under one), a coefficient that
+    /// overflows 32 bits *before* the multiply comes back in range and
+    /// the filter is not declared unstable on that account.
+    #[test]
+    fn step_down_saturates_before_the_range_test() {
+        let (gain, b1) = (2_147_483_644i64, 31i64);
+        let round = 1i64 << (b1 - 1);
+        // a_mirror * rc_Q31 / 2^31 = -20, so the raw difference is
+        // i32::MAX + 10.
+        let a_n = i64::from(i32::MAX) - 10;
+        let a_mirror = -(20i64 << 15);
+        let rc = 1i64 << 16;
+        let got = levinson_step_down(a_n, a_mirror, rc, gain, b1, round)
+            .expect("saturated difference times a sub-unit gain fits 32 bits");
+        assert_eq!(got, ((i64::from(i32::MAX) * gain) + round) >> b1);
+        // Unsaturated, the same step would have left the 32-bit range.
+        assert!(((a_n + 20) * gain + round) >> b1 > i64::from(i32::MAX));
+    }
+
+    /// A result outside 32 bits after the multiply declares the filter
+    /// unstable (RFC 8251 §6 `return 0`).
+    #[test]
+    fn step_down_rejects_out_of_range_result() {
+        // Gain 2.0 (Q30) on a coefficient of 2^30 + 1.
+        let (gain, b1) = (1i64 << 31, 30i64);
+        let round = 1i64 << (b1 - 1);
+        assert_eq!(
+            levinson_step_down((1 << 30) + 1, 0, 1 << 20, gain, b1, round),
+            None
+        );
+        assert_eq!(
+            levinson_step_down((1 << 29) - 1, 0, 1 << 20, gain, b1, round),
+            Some((1 << 30) - 2)
+        );
+    }
 
     // --- Table 27 transcription self-checks --------------------------
 
