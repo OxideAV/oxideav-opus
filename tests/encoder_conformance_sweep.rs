@@ -493,8 +493,9 @@ fn full_forced_matrix_cbr() {
 /// economise on its side information (rate-weighted §4.2.7.5 NLSF,
 /// one gain a frame, the cheapest §4.2.7.3 frame type and §4.2.7.1
 /// weights) and the Hybrid layer to give up its CELT tail under a hard
-/// ceiling, 43% of these frames were concealed — every 10 ms mono SILK
-/// packet at 6 kb/s and every 10 ms Hybrid packet up to 16 kb/s.
+/// ceiling, 596 of these 1920 frames (31%) were concealed — every 10 ms
+/// mono SILK packet at 6 kb/s and every 10 ms Hybrid packet up to 16 kb/s;
+/// now 14 (0.7%), all in the corner below.
 ///
 /// The one corner left is a 10 ms stereo Hybrid packet at 6 kb/s
 /// (7 bytes, 48 payload bits): its WB SILK layer needs 48–51 bits at
