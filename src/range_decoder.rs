@@ -8,7 +8,7 @@
 //!
 //! The range decoder is the SHARED entropy primitive that both the SILK
 //! and CELT layers of Opus invoke for every coded symbol. The
-//! [`oxideav-celt`] crate carries its own copy of the same primitive;
+//! `oxideav-celt` crate carries its own copy of the same primitive;
 //! each crate owns its copy until a shared low-level primitive crate
 //! exists in the workspace. The two copies are independent clean-room
 //! transcriptions of the same RFC sections and are expected to be

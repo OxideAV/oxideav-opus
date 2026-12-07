@@ -221,8 +221,8 @@ pub const fn band_boost_quanta(n_bins: u32) -> u32 {
 pub struct BandBoost {
     /// §4.3.3 boost accumulator for this band, in 1/8 bits. Always a
     /// non-negative multiple of the band's quanta. The §4.3.3
-    /// "boost < cap[band]" inner-loop check guarantees this value
-    /// does not exceed `cap[band] + quanta − 1` (the worst case where
+    /// "boost < cap\[band\]" inner-loop check guarantees this value
+    /// does not exceed `cap\[band\] + quanta − 1` (the worst case where
     /// one final boost is decoded with `boost = cap − 1`).
     pub boost_eighth_bits: u32,
     /// §4.3.3 boost-bit count: the number of bits this band's inner

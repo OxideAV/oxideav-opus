@@ -4,9 +4,9 @@
 //! After the §4.3.3 reservation block (round 34,
 //! [`crate::celt_reservations::reserve_block`]) skims the four
 //! fixed-cost reservations off the working budget, the §4.3.3 procedure
-//! computes a per-band *hard minimum* shape allocation `thresh[band]`.
+//! computes a per-band *hard minimum* shape allocation `thresh\[band\]`.
 //! This minimum is higher than the technical limit of the §4.3.4 PVQ
-//! process; bands whose allocation would drop below `thresh[band]`
+//! process; bands whose allocation would drop below `thresh\[band\]`
 //! receive no shape allocation at all — they are skipped rather than
 //! coded sparsely.
 //!
@@ -17,7 +17,7 @@
 //! > This minimum is higher than the technical limit of the PVQ
 //! > process, but very low rate allocations produce an excessively
 //! > sparse spectrum and these bands are better served by having no
-//! > allocation at all. For each coded band, set thresh[band] to 24
+//! > allocation at all. For each coded band, set thresh\[band\] to 24
 //! > times the number of MDCT bins in the band and divide by 16. If 8
 //! > times the number of channels is greater, use that instead. This
 //! > sets the minimum allocation to one bit per channel or 48 128th
@@ -74,7 +74,7 @@
 //!   a quality index `q` whose interpolated allocation fits the
 //!   budget. The search runs at the §4.3.3 allocator's consumer site;
 //!   this module owns only the per-band lower bound it consults.
-//! * Any bitstream read. `thresh[band]` is a pure function of the
+//! * Any bitstream read. `thresh\[band\]` is a pure function of the
 //!   band layout (Table 55 via
 //!   [`crate::celt_band_layout::celt_band_bins_per_channel`]) and the
 //!   channel count. No range-coder symbol is consumed here.
@@ -97,7 +97,7 @@
 //! * Largest: `N = 176` ⇒ `(24 * 176) / 16 = 264`, and
 //!   `8 * channels` ∈ {8, 16} always loses ⇒ `thresh = 264`.
 //!
-//! Every `thresh[band]` value fits in `u32` by a wide margin.
+//! Every `thresh\[band\]` value fits in `u32` by a wide margin.
 //!
 //! ## Provenance
 //!

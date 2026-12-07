@@ -95,7 +95,7 @@ fn scale(samples_48k: usize, rate_hz: u32) -> usize {
 /// The §4.4 energy-decay gain applied to the `k`-th *consecutive*
 /// concealed frame (`k` counts from 1). The first concealed frame
 /// plays at full gain; each further loss multiplies by
-/// [`LOSS_DECAY_PER_FRAME`].
+/// `LOSS_DECAY_PER_FRAME`.
 #[must_use]
 pub fn loss_gain(k: u32) -> f32 {
     if k <= 1 {
@@ -107,7 +107,7 @@ pub fn loss_gain(k: u32) -> f32 {
 
 /// Pitch estimate over `hist`: the lag in
 /// [`PITCH_MIN_LAG`]..=[`PITCH_MAX_LAG`] maximizing the normalized
-/// cross-correlation between the trailing [`PITCH_CORR_WINDOW`] (or as
+/// cross-correlation between the trailing `PITCH_CORR_WINDOW` (or as
 /// much as the history allows) and the same window one lag earlier.
 ///
 /// Returns `(lag, normalized_correlation)`, or `None` when the history
@@ -206,7 +206,7 @@ pub fn conceal_celt_at(
 }
 
 /// SILK-flavor concealment (§4.4): LPC extrapolation from the previous
-/// frame. A Burg LPC fit over the trailing [`LPC_FIT_WINDOW`] samples
+/// frame. A Burg LPC fit over the trailing `LPC_FIT_WINDOW` samples
 /// (bandwidth-expanded so the recursion always decays) is driven by
 /// the pitch-cyclic LPC residual of the final period, seeded with the
 /// history tail — the long-term (pitch) + short-term (LPC) predictor

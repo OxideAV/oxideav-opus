@@ -79,7 +79,7 @@
 //! Narrative + algorithm: RFC 6716 §4.3.4.5 (pp. 119–120), reproduced
 //! from `docs/audio/opus/rfc6716-opus.txt`. The Walsh–Hadamard
 //! transform and its sequency (Walsh) ordering are standard
-//! mathematical definitions [HADAMARD]. No external library source was
+//! mathematical definitions \[HADAMARD\]. No external library source was
 //! consulted.
 
 use crate::celt_tf_adjust::TfDirection;

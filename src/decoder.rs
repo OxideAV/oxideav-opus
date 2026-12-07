@@ -25,8 +25,8 @@
 //!   its spectrum at the output Nyquist and decimates the de-emphasized
 //!   48 kHz-grid signal).
 //! * The per-frame routing seam: each Opus frame is dispatched to
-//!   [`Self::decode_silk_only_frame`], [`Self::decode_celt_only_frame`],
-//!   or [`Self::decode_hybrid_frame`] based on its [`OpusFrameRouting`].
+//!   `decode_silk_only_frame`, `decode_celt_only_frame`,
+//!   or `decode_hybrid_frame` based on its [`OpusFrameRouting`].
 //!
 //! ## What this module does not own
 //!

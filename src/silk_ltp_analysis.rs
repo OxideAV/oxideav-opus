@@ -124,7 +124,7 @@ pub fn ltp_analysis(
     )
 }
 
-/// [`ltp_analysis`] restricted to filters whose [`peak_loop_gain`]
+/// [`ltp_analysis`] restricted to filters whose `peak_loop_gain`
 /// does not exceed `max_loop_gain` (the first row of each codebook
 /// always remains eligible).
 pub fn ltp_analysis_capped(

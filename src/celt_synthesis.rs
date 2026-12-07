@@ -164,7 +164,7 @@ struct CeltChannelState {
 ///
 /// Construct once at stream start with the frame's `N` (transform
 /// half-length = total per-channel bin count for the frame size) and the
-/// channel count, then call [`Self::synthesize_frame`] per CELT frame.
+/// channel count, then call `synthesize_frame` per CELT frame.
 /// The frame size `N` is fixed for the life of the state — a CELT stream
 /// whose frame size changes mid-stream resets the CELT state (§4.5.2), so
 /// a fresh [`CeltSynthState`] is built at the transition.

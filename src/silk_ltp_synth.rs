@@ -275,7 +275,7 @@ pub struct LtpSynthSubframe<'a> {
 ///
 /// For voiced frames `state` must already carry the prior-subframe
 /// histories. For unvoiced frames the histories are not consulted. Either
-/// way the caller must invoke [`LtpSynthState::push_subframe`] (via the
+/// way the caller must invoke `LtpSynthState::push_subframe` (via the
 /// companion [`ltp_synth_commit_subframe`] helper) once it has run the
 /// §4.2.7.9.2 LPC synthesis and has both the clamped `out[]` and
 /// unclamped `lpc[]` for the subframe in hand.

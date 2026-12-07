@@ -90,7 +90,7 @@ pub struct LtpFrameParams {
 /// * `lambda_pulses` — the linear rate penalty on each pulse
 ///   decision: candidate `q` costs `(r − q)² + λ·|q|` (in pulse
 ///   units), so noise-level corrections quantize to zero while large
-///   signal-driven residuals still code (see [`choose_pulse`]).
+///   signal-driven residuals still code (see `choose_pulse`).
 /// * `a_syn` — the §5.2.3.3 synthesis-shaping coefficients (the
 ///   quantized predictor bandwidth-expanded by `g_syn`). When
 ///   present, each pulse target ADDS the a_syn-filtered quantized
@@ -133,7 +133,7 @@ pub struct ExcitationQuantized {
     pub e_q23: Vec<i32>,
     /// Measured whole-frame rate/distortion cost: the sum of the
     /// per-sample `(recon − want)² + λ·|e_raw|` quantizer costs (Q23²
-    /// units — see [`choose_pulse`]'s cost). Comparable across
+    /// units — see `choose_pulse`'s cost). Comparable across
     /// quantizer variants run on the same frame (the §5.2.3.8
     /// delayed-decision election's measure).
     pub rd_q23: f64,
@@ -463,7 +463,7 @@ fn choose_pulse(want: f32, offset_q23: i32, lambda_pulses: f32) -> i32 {
 }
 
 /// The best and second-best `e_raw` candidates under the same
-/// rate-penalized cost as [`choose_pulse`] — the two quantization
+/// rate-penalized cost as `choose_pulse` — the two quantization
 /// level candidates each §5.2.3.8 delayed-decision state forks on
 /// (the reference listing's `q1` / `q2` pair, generalized to the
 /// λ-shifted candidate set). Returns `[(e_raw, cost); 2]` with

@@ -23,11 +23,11 @@
 //!
 //! The RFC §4.2.7.9 preamble says: "If this is the first or second
 //! subframe of a 20 ms SILK frame and the LSF interpolation factor,
-//! w_Q2 …, is less than 4, then [a_Q12] correspond to the final LPC
+//! w_Q2 …, is less than 4, then \[a_Q12\] correspond to the final LPC
 //! coefficients produced … from the interpolated LSF coefficients,
-//! n1_Q15[k] …. Otherwise, they correspond to the final LPC
+//! n1_Q15\[k\] …. Otherwise, they correspond to the final LPC
 //! coefficients produced from the uninterpolated LSF coefficients for
-//! the current frame, n2_Q15[k]." [`SilkFrameDecoded`] carries both and
+//! the current frame, n2_Q15\[k\]." [`SilkFrameDecoded`] carries both and
 //! the core maps subframes 0 / 1 of an interpolation-split 20 ms frame
 //! to `lpc_first_half`, everything else to `lpc_second_half`; the
 //! companion §4.2.7.9.1 re-whitening at subframe 2 fires under the same

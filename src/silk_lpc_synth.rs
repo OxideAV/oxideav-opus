@@ -10,11 +10,11 @@
 //! ```text
 //!                                   d_LPC-1
 //!                  gain_Q16[s]        __              a_Q12[k]
-//!         lpc[i] = ----------- * res[i] + \  lpc[i-k-1] * --------
+//!         lpc\[i\] = ----------- * res[i] + \  lpc[i-k-1] * --------
 //!                    65536.0              /_               4096.0
 //!                                         k=0
 //!
-//!         out[i] = clamp(-1.0, lpc[i], 1.0)
+//!         out[i] = clamp(-1.0, lpc\[i\], 1.0)
 //! ```
 //!
 //! The §4.2.7.9 preamble of RFC 6716 explicitly notes that "the
@@ -22,13 +22,13 @@
 //! to be bit-exact, as small errors should only introduce
 //! proportionally small distortions". We therefore implement this stage
 //! in `f32`, using the spec's formula verbatim with a left-to-right
-//! accumulator. The d_LPC unclamped `lpc[i]` history samples are
+//! accumulator. The d_LPC unclamped `lpc\[i\]` history samples are
 //! retained between subframes (the spec mandates this — the LPC
 //! synthesis is recursive across the SILK frame boundary).
 //!
 //! Two unclamped values are saved per the §4.2.7.9.2 wording:
 //!
-//!   * `lpc[i]` (unclamped) feeds the next subframe's LPC synthesis
+//!   * `lpc\[i\]` (unclamped) feeds the next subframe's LPC synthesis
 //!     filter.
 //!   * `out[i]` (clamped to `[-1.0, 1.0]`) is the rendered audio sample
 //!     and also feeds the §4.2.7.9.1 LTP rewhitening path for the next
@@ -64,7 +64,7 @@ pub fn subframe_samples(bandwidth: Bandwidth) -> Result<usize, Error> {
 }
 
 /// LPC-synthesis history buffer (size `d_LPC`, holding the unclamped
-/// `lpc[i]` values from the previous subframe).
+/// `lpc\[i\]` values from the previous subframe).
 ///
 /// Initially cleared to zeros on a decoder reset or after an uncoded
 /// regular SILK frame for this channel (RFC 6716 §4.2.7.9.2 first
@@ -125,7 +125,7 @@ impl LpcSynthState {
 /// Run one subframe of LPC synthesis per RFC 6716 §4.2.7.9.2.
 ///
 /// * `state` — `d_LPC` history samples from the previous subframe. On
-///   return, holds the last `d_LPC` *unclamped* `lpc[i]` values for the
+///   return, holds the last `d_LPC` *unclamped* `lpc\[i\]` values for the
 ///   next subframe.
 /// * `res` — the LPC residual for this subframe (length must equal
 ///   `subframe_samples(bandwidth)`).
@@ -135,12 +135,12 @@ impl LpcSynthState {
 /// * `a_q12` — the §4.2.7.5.8 stabilised Q12 short-term LPC predictor
 ///   for this subframe. Length must equal `state.d_lpc()`.
 /// * `out_clamped` — output buffer, same length as `res`. Receives the
-///   `out[i] = clamp(-1.0, lpc[i], 1.0)` samples.
+///   `out[i] = clamp(-1.0, lpc\[i\], 1.0)` samples.
 ///
-/// Returns the unclamped `lpc[i]` vector for this subframe (length =
+/// Returns the unclamped `lpc\[i\]` vector for this subframe (length =
 /// `res.len()`); callers that need to re-whiten through the §4.2.7.9.1
 /// LTP path on the next subframe consume `out_clamped`, but the §4.2.7.9.2
-/// "decoder saves the unclamped values lpc[i] to feed into the LPC
+/// "decoder saves the unclamped values lpc\[i\] to feed into the LPC
 /// filter for the next subframe" wording is implemented by updating
 /// `state` from the unclamped buffer before this function returns.
 ///

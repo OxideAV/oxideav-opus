@@ -83,7 +83,7 @@
 //! for all in-range streams; the clamp only ever engages on pathological
 //! dynamic range, which a well-formed bitstream does not exercise. When
 //! the clamp bounds are added to the clean-room `docs/` material they
-//! drop into [`CoarseEnergyState::clamp_history`] (currently the
+//! drop into `CoarseEnergyState::clamp_history` (currently the
 //! identity).
 //!
 //! Provenance: the §4.3.2.1 narrative and the z-transform are transcribed

@@ -50,7 +50,7 @@
 //!
 //! RFC 6716 Appendix B (September 2012), pp. 321–325. The §3.2.1
 //! one/two-byte length encoding is shared with the §3.2 path via the
-//! crate-private [`crate::frames::decode_length`] helper. Reads of the
+//! crate-private `frames::decode_length` helper. Reads of the
 //! §3.2 source, the §3 narrative on pp. 13–18, and Appendix B itself
 //! are the only inputs.
 

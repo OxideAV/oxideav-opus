@@ -152,7 +152,7 @@ const COS_Q12: [i32; 129] = [
 /// stabilized / interpolated normalized-LSF vector `nlsf_q15[]`.
 ///
 /// Each `nlsf_q15[k]` is split into the top 7 bits `i = nlsf >> 8` (in
-/// `0..=127`, so `i+1` indexes a valid cell in [`COS_Q12`]) and the next
+/// `0..=127`, so `i+1` indexes a valid cell in `COS_Q12`) and the next
 /// 8 bits `f = nlsf & 255`. The §4.2.7.5.6 piecewise-linear interpolation
 ///
 /// ```text
