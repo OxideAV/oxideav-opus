@@ -4,25 +4,27 @@
 //! lags, and their quantisation to the §4.2.7.6.1 wire indices
 //! (primary lag high/low or relative delta + contour codebook index).
 //!
-//! §5.2.3.2 describes the reference's three-stage
-//! downsample-and-refine correlator; the analysis strategy is an
-//! encoder freedom, and this implementation runs a single-stage
-//! normalized time correlation at the SILK internal rate:
+//! The search follows §5.2.3.2's coarse-to-fine outline on the
+//! LPC-whitened input:
 //!
-//!  1. Whole-frame normalized autocorrelation over every lag in the
-//!     bandwidth's `[lag_min, lag_max]` (Table 30), with the
-//!     §5.2.3.2 "small bias towards short lags to avoid ending up
-//!     with a multiple of the true pitch lag".
-//!  2. Voiced iff the best biased correlation exceeds a threshold.
-//!  3. Per-subframe refinement in a narrow window around the winner.
-//!  4. Joint quantisation: over primary-lag candidates near the
-//!     winner and every Table 33-36 contour codebook entry, minimize
-//!     the squared distance between the DECODED per-subframe lags
-//!     (primary + offset, clamped exactly as §4.2.7.6.1 does) and the
-//!     measured per-subframe lags.
+//!  1. The whitened signal is low-passed and decimated to 4 kHz and
+//!     correlated over the whole lag range. Each subframe may drift by
+//!     one 4 kHz sample from the frame lag, so a gliding pitch (several
+//!     samples over a 20 ms frame at the internal rate, where the
+//!     whitened pitch pulses are only a sample or two wide) still
+//!     correlates. The correlation carries the §5.2.3.2 "small bias
+//!     towards short lags to avoid ending up with a multiple of the
+//!     true pitch lag", and the best few lags go on.
+//!  2. Around each, every primary lag and every Table 33-36 contour
+//!     codebook entry is scored at the internal rate by the frame's
+//!     normalized correlation at the per-subframe lags the decoder
+//!     will reconstruct (primary + offset, clamped exactly as
+//!     §4.2.7.6.1 does). The lags and the contour are thereby chosen
+//!     jointly, for prediction rather than for a lag-distance fit.
+//!  3. The frame is voiced when the best (unbiased) score exceeds
+//!     [`PITCH_CORR_THRESHOLD`].
 //!
-//! The caller hands the analysis the whitened signal (§5.2.3.2 runs
-//! the correlator on the LPC-whitened input; see
+//! The caller hands the analysis the whitened signal (see
 //! [`crate::silk_lpc_analysis::lpc_residual`]) as one contiguous
 //! buffer with at least `lag_max` history samples ahead of the frame.
 //!
@@ -35,31 +37,26 @@ use crate::silk_lpc_synth::subframe_samples;
 use crate::silk_ltp::{LagSymbols, contour_codebook_len, contour_offsets, lag_range};
 use crate::toc::Bandwidth;
 
-/// Voicing decision threshold on the biased normalized correlation
-/// (encoder freedom; §5.2.3.2's reference threshold adapts to speech
-/// activity and spectral tilt, which this front end does not model).
+/// Voicing decision threshold on the contour-aligned normalized
+/// correlation (encoder freedom; §5.2.3.2's reference threshold adapts
+/// to speech activity and spectral tilt, which this front end does not
+/// model).
 pub const PITCH_CORR_THRESHOLD: f64 = 0.45;
 
-/// Half-width of the per-subframe refinement window around the
-/// whole-frame winner lag (samples at the internal rate).
-const SUBFRAME_SEARCH_HALF_WIDTH: i32 = 8;
+/// Strength of the short-lag bias: a score is scaled by
+/// `1 - BIAS * log2(lag / lag_min) / log2(lag_max / lag_min)`.
+const SHORT_LAG_BIAS: f64 = 0.1;
 
-/// Half-width of the primary-lag candidate sweep in the joint
-/// (primary, contour) quantisation step.
-const PRIMARY_SEARCH_HALF_WIDTH: i32 = 4;
-
-/// Strength of the short-lag bias: the correlation is scaled by
-/// `1 - BIAS * (lag - lag_min) / (lag_max - lag_min)`.
-const SHORT_LAG_BIAS: f64 = 0.02;
+/// Lags kept from the 4 kHz search for the full-rate refinement.
+const STAGE1_CANDIDATES: usize = 3;
 
 /// Result of the §5.2.3.2 pitch analysis for one SILK frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PitchAnalysis {
-    /// Voicing decision (biased correlation above
-    /// [`PITCH_CORR_THRESHOLD`]).
+    /// Voicing decision (correlation above [`PITCH_CORR_THRESHOLD`]).
     pub voiced: bool,
-    /// Best whole-frame normalized correlation (unbiased, for
-    /// diagnostics / mode decisions).
+    /// Best contour-aligned normalized correlation of the frame
+    /// (unbiased, for diagnostics / mode decisions).
     pub correlation: f64,
     /// The quantized primary lag the decoder will reconstruct.
     pub primary_lag: i32,
@@ -79,7 +76,7 @@ pub struct PitchAnalysis {
 ///   `num_subframes * subframe_samples(bandwidth)`.
 /// * `num_subframes` — 2 (10 ms) or 4 (20 ms).
 ///
-/// Returns the classification plus the jointly quantized
+/// Returns the classification plus the jointly chosen
 /// (primary lag, contour) pair when voiced; for an unvoiced frame the
 /// quantisation fields hold `lag_min` / index 0 placeholders and
 /// should not be coded.
@@ -98,108 +95,184 @@ pub fn pitch_analysis(
     if frame_start < lag_max as usize || x.len() != frame_start + frame_len {
         return Err(Error::MalformedPacket);
     }
+    let unvoiced = PitchAnalysis {
+        voiced: false,
+        correlation: 0.0,
+        primary_lag: lag_min,
+        contour_index: 0,
+        subframe_lags: [lag_min; 4],
+    };
+    let xx_total = energy_of(&x[frame_start..]);
+    if xx_total <= 0.0 {
+        return Ok(unvoiced);
+    }
+    let span = (f64::from(lag_max) / f64::from(lag_min)).log2();
+    let bias = |lag: f64| 1.0 - SHORT_LAG_BIAS * (lag / f64::from(lag_min)).log2() / span;
 
-    // ---- Stage 1: whole-frame lag sweep with short-lag bias. ----
-    let frame = &x[frame_start..];
-    let mut best_lag = lag_min;
-    let mut best_biased = f64::MIN;
-    let mut best_unbiased = 0.0f64;
-    // The window's own energy does not depend on the lag.
-    let frame_energy = energy_of(&frame[..frame_len]);
-    // Cross terms and delayed-window energies of every lag, four lags
-    // per pass (see [`lagged_correlation_sums`]).
-    let lag_count = (lag_max - lag_min + 1) as usize;
-    let mut cross = vec![0.0f64; lag_count];
-    let mut delayed_energy = vec![0.0f64; lag_count];
-    lagged_correlation_sums(
+    // ---- Stage 1: 4 kHz search. ----
+    // Decimation factor 2 / 3 / 4 at NB / MB / WB (a 5 ms subframe is
+    // 20 samples at 4 kHz).
+    let d = (n / 20).max(1);
+    let cands = coarse_candidates(
         x,
         frame_start,
-        frame_len,
-        lag_min as usize,
-        &mut cross,
-        &mut delayed_energy,
+        num_subframes,
+        n,
+        d,
+        (lag_min, lag_max),
+        &bias,
     );
-    for lag in lag_min..=lag_max {
-        let k = (lag - lag_min) as usize;
-        let c = if frame_energy <= 0.0 || delayed_energy[k] <= 0.0 {
-            0.0
-        } else {
-            cross[k] / (frame_energy * delayed_energy[k]).sqrt()
-        };
-        let bias = 1.0 - SHORT_LAG_BIAS * (lag - lag_min) as f64 / (lag_max - lag_min) as f64;
-        let biased = c * bias;
-        if biased > best_biased {
-            best_biased = biased;
-            best_unbiased = c;
-            best_lag = lag;
-        }
+    if cands.is_empty() {
+        return Ok(unvoiced);
     }
 
-    let energy: f64 = frame.iter().map(|&v| v * v).sum();
-    let voiced = energy > 0.0 && best_biased > PITCH_CORR_THRESHOLD;
-    if !voiced {
+    // ---- Stage 2: full-rate (primary, contour) search. ----
+    let lag_count = (lag_max - lag_min + 1) as usize;
+    // Per-subframe cross terms and delayed-window energies, filled on
+    // demand.
+    let mut memo = vec![vec![None::<(f64, f64)>; lag_count]; num_subframes];
+    let mut corr_at = |s: usize, lag: i32| -> (f64, f64) {
+        let k = (lag - lag_min) as usize;
+        *memo[s][k].get_or_insert_with(|| {
+            let a0 = frame_start + s * n;
+            let b0 = a0 - lag as usize;
+            let (mut c, mut e) = (0.0, 0.0);
+            for j in 0..n {
+                c += x[a0 + j] * x[b0 + j];
+                e += x[b0 + j] * x[b0 + j];
+            }
+            (c, e)
+        })
+    };
+    let cb_len = contour_codebook_len(bandwidth, num_subframes)?;
+    let mut contours = Vec::with_capacity(cb_len);
+    for idx in 0..cb_len as u8 {
+        contours.push(contour_offsets(bandwidth, num_subframes, idx)?);
+    }
+    // Best (biased score, unbiased score, primary, contour).
+    let mut best: Option<(f64, f64, i32, u8)> = None;
+    let half = d as i32 + 2;
+    for &centre in &cands {
+        for primary in (centre - half).max(lag_min)..=(centre + half).min(lag_max) {
+            for (idx, offs) in contours.iter().enumerate() {
+                let (mut num, mut den) = (0.0, 0.0);
+                for (s, &o) in offs.iter().enumerate().take(num_subframes) {
+                    let lag = (primary + i32::from(o)).clamp(lag_min, lag_max);
+                    let (cxy, cyy) = corr_at(s, lag);
+                    num += cxy;
+                    den += cyy;
+                }
+                if den <= 0.0 {
+                    continue;
+                }
+                let score = num / (xx_total * den).sqrt();
+                let biased = score * bias(f64::from(primary));
+                if best.is_none_or(|b| biased > b.0) {
+                    best = Some((biased, score, primary, idx as u8));
+                }
+            }
+        }
+    }
+    let Some((_, score, primary, contour_index)) = best else {
+        return Ok(unvoiced);
+    };
+
+    // ---- Stage 3: voicing decision. ----
+    if score <= PITCH_CORR_THRESHOLD {
         return Ok(PitchAnalysis {
-            voiced: false,
-            correlation: best_unbiased.max(0.0),
-            primary_lag: lag_min,
-            contour_index: 0,
-            subframe_lags: [lag_min; 4],
+            correlation: score.max(0.0),
+            ..unvoiced
         });
     }
-
-    // ---- Stage 2: per-subframe refinement near the winner. ----
-    let mut measured = [best_lag; 4];
-    for (s, slot) in measured.iter_mut().enumerate().take(num_subframes) {
-        let lo = (best_lag - SUBFRAME_SEARCH_HALF_WIDTH).max(lag_min);
-        let hi = (best_lag + SUBFRAME_SEARCH_HALF_WIDTH).min(lag_max);
-        let mut best = (best_lag, f64::MIN);
-        let sub_energy = energy_of(&frame[s * n..(s + 1) * n]);
-        for lag in lo..=hi {
-            let c = normalized_corr(x, frame_start, s * n, n, lag, sub_energy);
-            if c > best.1 {
-                best = (lag, c);
-            }
-        }
-        *slot = best.0;
-    }
-
-    // ---- Stage 3: joint (primary, contour) quantisation. ----
-    let cb_len = contour_codebook_len(bandwidth, num_subframes)?;
-    let mut best_pick: Option<(i32, u8, i64)> = None;
-    let p_lo = (best_lag - PRIMARY_SEARCH_HALF_WIDTH).max(lag_min);
-    let p_hi = (best_lag + PRIMARY_SEARCH_HALF_WIDTH).min(lag_max);
-    for primary in p_lo..=p_hi {
-        for idx in 0..cb_len as u8 {
-            let offs = contour_offsets(bandwidth, num_subframes, idx)?;
-            let mut cost: i64 = 0;
-            for (s, &m) in measured.iter().enumerate().take(num_subframes) {
-                let decoded = (primary + offs[s] as i32).clamp(lag_min, lag_max);
-                let d = (decoded - m) as i64;
-                cost += d * d;
-            }
-            let better = match best_pick {
-                None => true,
-                Some((_, _, c)) => cost < c,
-            };
-            if better {
-                best_pick = Some((primary, idx, cost));
-            }
-        }
-    }
-    let (primary, contour_index, _) = best_pick.ok_or(Error::MalformedPacket)?;
     let offs = contour_offsets(bandwidth, num_subframes, contour_index)?;
     let mut subframe_lags = [lag_min; 4];
     for (s, slot) in subframe_lags.iter_mut().enumerate().take(num_subframes) {
-        *slot = (primary + offs[s] as i32).clamp(lag_min, lag_max);
+        *slot = (primary + i32::from(offs[s])).clamp(lag_min, lag_max);
     }
-
     Ok(PitchAnalysis {
         voiced: true,
-        correlation: best_unbiased,
+        correlation: score,
         primary_lag: primary,
         contour_index,
         subframe_lags,
     })
+}
+
+/// Stage 1 of [`pitch_analysis`]: the best [`STAGE1_CANDIDATES`]
+/// local maxima (as internal-rate lags) of the biased 4 kHz frame
+/// correlation, where each subframe takes its best cross term within
+/// one decimated sample of the frame lag.
+fn coarse_candidates(
+    x: &[f64],
+    frame_start: usize,
+    num_subframes: usize,
+    n: usize,
+    d: usize,
+    (lag_min, lag_max): (i32, i32),
+    bias: &dyn Fn(f64) -> f64,
+) -> Vec<i32> {
+    // Triangular low-pass ahead of the decimation, on a grid aligned
+    // to the frame start.
+    let off = frame_start % d;
+    let y_len = (x.len() - off) / d;
+    let half = d as isize - 1;
+    let y: Vec<f64> = (0..y_len)
+        .map(|j| {
+            let c = (off + j * d) as isize;
+            let mut acc = 0.0;
+            for t in -half..=half {
+                let p = c + t;
+                if p >= 0 && (p as usize) < x.len() {
+                    acc += (d as isize - t.abs()) as f64 * x[p as usize];
+                }
+            }
+            acc
+        })
+        .collect();
+    let jf = (frame_start - off) / d;
+    let n1 = n / d;
+    let l_min = (lag_min as usize / d).max(2);
+    let l_max = (lag_max as usize).div_ceil(d).min(jf.saturating_sub(1));
+    if l_max < l_min + 3 {
+        return Vec::new();
+    }
+    // Lags l_min - 1 ..= l_max + 1 (the drift neighbours of the ends).
+    let lags = l_max + 3 - l_min;
+    let lag_of = |k: usize| l_min - 1 + k;
+    let xx = energy_of(&y[jf..jf + num_subframes * n1]);
+    let mut xy = vec![vec![0.0f64; lags]; num_subframes];
+    for (s, row) in xy.iter_mut().enumerate() {
+        let a0 = jf + s * n1;
+        for (k, slot) in row.iter_mut().enumerate() {
+            let lag = lag_of(k);
+            if a0 >= lag {
+                *slot = (0..n1).map(|j| y[a0 + j] * y[a0 + j - lag]).sum();
+            }
+        }
+    }
+    let mut score = vec![f64::MIN; lags];
+    for k in 1..lags - 1 {
+        let lag = lag_of(k);
+        if lag > jf {
+            continue;
+        }
+        let yy = energy_of(&y[jf - lag..jf - lag + num_subframes * n1]);
+        if xx <= 0.0 || yy <= 0.0 {
+            continue;
+        }
+        let num: f64 = xy
+            .iter()
+            .map(|row| row[k - 1].max(row[k]).max(row[k + 1]))
+            .sum();
+        score[k] = num / (xx * yy).sqrt() * bias((lag * d) as f64);
+    }
+    let mut maxima: Vec<(f64, i32)> = (1..lags - 1)
+        .filter(|&k| score[k] > f64::MIN && score[k] >= score[k - 1] && score[k] >= score[k + 1])
+        .map(|k| (score[k], (lag_of(k) * d) as i32))
+        .collect();
+    maxima.sort_by(|a, b| b.0.total_cmp(&a.0));
+    maxima.truncate(STAGE1_CANDIDATES);
+    maxima.into_iter().map(|(_, lag)| lag).collect()
 }
 
 /// Sum of squares of a window, accumulated in sample order.
@@ -209,83 +282,6 @@ fn energy_of(window: &[f64]) -> f64 {
         acc += v * v;
     }
     acc
-}
-
-/// For each lag `lag_lo + k`: the cross term `Σ x[a0+j]·x[a0+j−lag]`
-/// and the delayed window's energy `Σ x[a0+j−lag]²` over `len`
-/// samples, every sum accumulated in sample order. Four lags advance
-/// together — eight independent accumulation chains instead of two —
-/// and each individual sum is formed by the same sequence of
-/// operations as [`normalized_corr`] uses, so the values are
-/// bit-identical to it.
-fn lagged_correlation_sums(
-    x: &[f64],
-    a0: usize,
-    len: usize,
-    lag_lo: usize,
-    cross: &mut [f64],
-    delayed_energy: &mut [f64],
-) {
-    let current = &x[a0..a0 + len];
-    let mut k = 0usize;
-    while k + 4 <= cross.len() {
-        let lag = lag_lo + k;
-        let d0 = &x[a0 - lag..a0 - lag + len];
-        let d1 = &x[a0 - lag - 1..a0 - lag - 1 + len];
-        let d2 = &x[a0 - lag - 2..a0 - lag - 2 + len];
-        let d3 = &x[a0 - lag - 3..a0 - lag - 3 + len];
-        let mut xy = [0.0f64; 4];
-        let mut yy = [0.0f64; 4];
-        for j in 0..len {
-            let xa = current[j];
-            let b = [d0[j], d1[j], d2[j], d3[j]];
-            for c in 0..4 {
-                xy[c] += xa * b[c];
-                yy[c] += b[c] * b[c];
-            }
-        }
-        cross[k..k + 4].copy_from_slice(&xy);
-        delayed_energy[k..k + 4].copy_from_slice(&yy);
-        k += 4;
-    }
-    for i in k..cross.len() {
-        let lag = lag_lo + i;
-        let delayed = &x[a0 - lag..a0 - lag + len];
-        let (mut xy, mut yy) = (0.0f64, 0.0f64);
-        for (&xa, &xb) in current.iter().zip(delayed) {
-            xy += xa * xb;
-            yy += xb * xb;
-        }
-        cross[i] = xy;
-        delayed_energy[i] = yy;
-    }
-}
-
-/// Normalized cross-correlation between the window
-/// `x[frame_start+off .. +len]` (whose energy is `xx`) and the same
-/// window delayed by `lag` samples (reaching into the history prefix).
-fn normalized_corr(
-    x: &[f64],
-    frame_start: usize,
-    off: usize,
-    len: usize,
-    lag: i32,
-    xx: f64,
-) -> f64 {
-    let a0 = frame_start + off;
-    let b0 = a0 - lag as usize;
-    let current = &x[a0..a0 + len];
-    let delayed = &x[b0..b0 + len];
-    let mut xy = 0.0f64;
-    let mut yy = 0.0f64;
-    for (&xa, &xb) in current.iter().zip(delayed) {
-        xy += xa * xb;
-        yy += xb * xb;
-    }
-    if xx <= 0.0 || yy <= 0.0 {
-        return 0.0;
-    }
-    xy / (xx * yy).sqrt()
 }
 
 /// Quantize a primary pitch lag to the §4.2.7.6.1 [`LagSymbols`],
