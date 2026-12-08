@@ -190,15 +190,16 @@ keeps speech on SILK / Hybrid anyway, as `libopus` does, since the
 measures here are not listening tests.
 
 Speed (`cargo bench --bench codec_speed`, single thread, × real time;
-x86-64 Linux, median of five runs on a heavily shared machine whose
-speed switched between two levels about 25 % apart):
+x86-64 Linux, medians of five runs interleaved with the previous build
+on a shared machine whose speed switched between levels up to 30–40 %
+apart; the one-channel SILK decode sat at 1 240 or 1 760 run to run):
 
 | mode | channels | kb/s | encode | decode |
 | --- | --- | --- | --- | --- |
-| SILK | 1 | 16 | 20 | 1 620 |
-| Hybrid | 1 | 32 | 22 | 571 |
-| CELT | 1 | 64 | 206 | 607 |
-| CELT | 2 | 128 | 135 | 261 |
+| SILK | 1 | 16 | 31 | 1 250 |
+| Hybrid | 1 | 32 | 34 | 753 |
+| CELT | 1 | 64 | 288 | 895 |
+| CELT | 2 | 128 | 188 | 490 |
 
 SILK encoding runs a 2-state §5.2.3.8 delayed-decision quantizer at
 the default complexity (about 40 % more instructions than one state;
