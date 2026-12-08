@@ -65,7 +65,7 @@ const HIST_LEN: usize = crate::celt_loss::DECODE_BUFFER;
 ///
 /// The signal path runs in single precision in the Appendix A
 /// reference decoder's operation order
-/// ([`crate::celt_synth_f32`]), so the carried state follows the
+/// (`celt_synth_f32`), so the carried state follows the
 /// reference's bit for bit whenever the decoded spectra do.
 #[derive(Debug, Clone)]
 pub struct CeltSynthesis {

@@ -222,7 +222,7 @@ fn plan(n: usize) -> Option<&'static Plan> {
 /// (leaving `out` untouched) when `N` is not an Opus block size.
 ///
 /// The decoder synthesizes through the single-precision kernel of
-/// [`crate::celt_synth_f32`]; this double-precision inverse remains as
+/// `celt_synth_f32`; this double-precision inverse remains as
 /// the reference the forward transform is checked against.
 #[cfg(test)]
 pub(crate) fn imdct_unscaled(spec: &[f64], out: &mut [f64]) -> bool {

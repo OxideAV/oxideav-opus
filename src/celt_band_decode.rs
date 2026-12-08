@@ -35,7 +35,7 @@
 //! the spreading rotation's angle, the Haar `0.70710678`, the stereo
 //! merge, the anti-collapse level), so the decoded shapes match the
 //! listing's bit for bit. (The encoder's analysis keeps the
-//! double-precision [`exp_rotation`].)
+//! double-precision `exp_rotation`.)
 //!
 //! ## Provenance
 //!
