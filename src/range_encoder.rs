@@ -475,6 +475,88 @@ impl RangeEncoder {
     }
 }
 
+/// A [`RangeEncoder`] that only counts: the same `(val, rng, rem,
+/// ext)` evolution under [`Self::enc_icdf`], with the emitted bytes
+/// counted instead of stored, so [`Self::finish_len`] equals
+/// `RangeEncoder::finish().len()` after the same symbols (no raw bits).
+/// For measuring candidate encodes.
+#[derive(Debug, Clone)]
+pub(crate) struct RangeSizer {
+    rng: u32,
+    val: u32,
+    rem: i32,
+    ext: u32,
+    bytes: usize,
+}
+
+impl RangeSizer {
+    pub(crate) fn new() -> Self {
+        Self {
+            rng: 1 << 31,
+            val: 0,
+            rem: -1,
+            ext: 0,
+            bytes: 0,
+        }
+    }
+
+    /// [`RangeEncoder::enc_icdf`].
+    #[inline]
+    pub(crate) fn enc_icdf(&mut self, k: usize, icdf: &[u8], ftb: u32) {
+        let r = self.rng >> ftb;
+        if k > 0 {
+            let hi = icdf[k - 1] as u32;
+            let lo = icdf[k] as u32;
+            self.val = self.val.wrapping_add(self.rng - r.wrapping_mul(hi));
+            self.rng = r.wrapping_mul(hi - lo);
+        } else {
+            self.rng -= r.wrapping_mul(icdf[0] as u32);
+        }
+        while self.rng <= RangeEncoder::RNG_MIN {
+            self.carry_out(self.val >> 23);
+            self.val = (self.val << 8) & 0x7FFF_FFFF;
+            self.rng <<= 8;
+        }
+    }
+
+    #[inline]
+    fn carry_out(&mut self, c: u32) {
+        if c == 0xFF {
+            self.ext += 1;
+            return;
+        }
+        if self.rem >= 0 {
+            self.bytes += 1;
+        }
+        self.bytes += self.ext as usize;
+        self.ext = 0;
+        self.rem = (c & 0xFF) as i32;
+    }
+
+    /// The length [`RangeEncoder::finish`] would return.
+    pub(crate) fn finish_len(mut self) -> usize {
+        let val = self.val;
+        let rng = self.rng;
+        let mut end = val;
+        for b in (1..=31u32).rev() {
+            let m = (1u64 << b) - 1;
+            let end_b = ((val as u64) + m) & !m;
+            if end_b + m < (val as u64) + (rng as u64) {
+                end = end_b as u32;
+                break;
+            }
+        }
+        while end != 0 {
+            self.carry_out(end >> 23);
+            end = (end << 8) & 0x7FFF_FFFF;
+        }
+        if (self.rem != -1 && self.rem != 0) || self.ext > 0 {
+            self.carry_out(0);
+        }
+        self.bytes
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,6 +620,41 @@ mod tests {
                 assert_eq!(rd.dec_bits(4), v, "size {size} raw #{i}");
             }
             assert!(!rd.has_error());
+        }
+    }
+
+    #[test]
+    fn sizer_matches_finish_len() {
+        let mut rng = Lcg(0x5eed_1234);
+        for case in 0..2000 {
+            let mut re = RangeEncoder::new();
+            let mut sz = RangeSizer::new();
+            let symbols = rng.below(400);
+            for _ in 0..symbols {
+                // A random valid icdf of 2..=8 cells over 8 bits.
+                let cells = 2 + rng.below(7) as usize;
+                let mut icdf = Vec::with_capacity(cells);
+                let mut prev = 256u32;
+                for c in 0..cells {
+                    let left = (cells - 1 - c) as u32;
+                    let v = if left == 0 {
+                        0
+                    } else {
+                        left + rng.below(prev - left)
+                    };
+                    icdf.push(v as u8);
+                    prev = v;
+                }
+                // Skewed cells too: case parity picks extreme symbols.
+                let k = if case % 2 == 0 {
+                    rng.below(cells as u32) as usize
+                } else {
+                    0
+                };
+                re.enc_icdf(k, &icdf, 8);
+                sz.enc_icdf(k, &icdf, 8);
+            }
+            assert_eq!(re.finish().len(), sz.finish_len(), "case {case}");
         }
     }
 

@@ -901,7 +901,7 @@ impl Excitation {
         }
         let mut best = (0u8, usize::MAX);
         for rl in 0..=8u8 {
-            let mut re = RangeEncoder::new();
+            let mut re = crate::range_encoder::RangeSizer::new();
             re.enc_icdf(rl as usize, rate_level_icdf, 8);
             for (block, &pb) in pulses_per_block.iter().enumerate() {
                 let lsbs = symbols.lsb_counts[block] as u32;
@@ -923,7 +923,7 @@ impl Excitation {
             for &(k, icdf) in &tail {
                 re.enc_icdf(usize::from(k), icdf, 8);
             }
-            let len = re.finish().len();
+            let len = re.finish_len();
             if len < best.1 {
                 best = (rl, len);
             }
