@@ -165,6 +165,13 @@ All notable changes to `oxideav-opus` are recorded here.
   and multi-frame carriers (partial LBRR is concealed in place, not
   dropped). Loss sweeps against the reference: cases at 60–80 dB fell
   from 946 to 92, none below 40 dB; partial-LBRR streams are bit-exact.
+- The decoder is bit-exact against the RFC 6716 Appendix A reference
+  decoder (RFC 8251 applied, float build) with hard clipping: CELT band
+  decode, energies, synthesis (the listing's mixed-radix inverse FFT and
+  tables), layer sums and §4.5 cross-fades now follow the listing's
+  single-precision arithmetic. Third-party streams went from 309 to
+  1 495 of 1 495 bit-exact, loss sweeps from about a third to all of
+  29 056 variants. CELT decode is about 1.4× faster.
 - `decode_packet_fec` continues the decode state instead of starting
   from a fresh SILK decoder: the recovered frame went from 1 dB to
   30 dB SNR against the loss-free decode on `fec-on.opus`.

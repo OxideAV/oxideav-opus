@@ -81,8 +81,9 @@ decoder checks acceptance and final range.
 
 | check | result |
 | --- | --- |
-| SILK decode vs the RFC 6716 Appendix A reference decoder | bit-exact |
-| CELT / Hybrid decode vs the reference decoder | 88–104 dB / 71–105 dB SNR (float noise floor) |
+| Decode vs the RFC 6716 Appendix A reference decoder (RFC 8251 applied, float build), SILK / CELT / Hybrid, hard clipping | bit-exact |
+| … on the third-party corpus below | 1 495 / 1 495 single-stream streams |
+| … under packet loss, plain and in-band FEC (loss sweeps over 3 corpora, 48 / 24 / 16 / 8 kHz, mono / stereo output) | 29 056 / 29 056 variants each |
 | §6 conformance corpus: final range on every packet | 1 785 / 1 785 packets |
 | §6 conformance corpus: quality `Q ≥ 0`, 5 rates × mono/stereo | 120 / 120 cells |
 | Third-party streams (1 514 from `ffmpeg -c:a libopus` / `-c:a opus`) decode without error | 1 514 / 1 514 |
@@ -97,14 +98,14 @@ Most mismatches are decodes that exceed 16-bit full scale: a pure sine
 sweep at 6–32 kb/s (18 third-party streams, 29 of ours) and 13
 two-channel MDCT-layer streams of ours at 6–12 kb/s. Decoders clip
 these differently (the RFC leaves clipping open). With hard clipping
-this crate matches the RFC 8251 reference decoder at 86–104 dB on all
+this crate matches the RFC 8251 reference decoder bit for bit on all
 60. Of the rest, 42 of ours use DTX (comfort noise and concealment,
 which no specification defines), 4 are empty sources the tools refuse,
 and on 3 third-party 6 kb/s streams `libopus` departs from the RFC 8251
-reference decoder, which this crate matches bit for bit. Fifteen are
-open: hard-CBR `libopus` streams at 16–24 kb/s that switch from Hybrid
-to CELT-only, where the 20 ms block at the switch differs from both
-reference decoders.
+reference decoder, which this crate matches bit for bit. The
+`libopus` comparison counts above predate the decoder's move to the
+listing's single-precision arithmetic and transition handling; against
+the Appendix A decoder every one of these streams is now bit-exact.
 
 Every packet the encoder emits passes RFC 6716 §3 (R1–R7) across the
 mode × bandwidth × duration × rate matrix, and the Appendix A reference
