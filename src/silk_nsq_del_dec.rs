@@ -252,7 +252,10 @@ pub fn quantize_excitation_frame_del_dec(
             res_zero.push(rz);
         }
 
-        // Per-sample trellis walk over two fixed banks of states.
+        // Per-sample trellis walk over a fixed bank of states, kept in
+        // survivor order through `order`: a survivor extends its parent
+        // in place; only a parent's second survivor is copied, into the
+        // slot of a state that left none.
         let hist_len = heavies[0].lpc.history().len();
         let mut lights: Vec<Light> = heavies
             .iter()
@@ -266,13 +269,17 @@ pub fn quantize_excitation_frame_del_dec(
                 l
             })
             .collect();
-        let mut spare: Vec<Light> = (0..n_states).map(|_| Light::blank()).collect();
+        let mut order = [0usize; MAX_DEL_DEC_STATES];
         let mut n_live = lights.len();
+        for (k, o) in order.iter_mut().enumerate().take(n_live) {
+            *o = k;
+        }
         let mut forks: Vec<Fork> = Vec::with_capacity(2 * MAX_DEL_DEC_STATES);
         for i in 0..n {
             // Fork every light state on its two candidates.
             forks.clear();
-            for (li, light) in lights[..n_live].iter().enumerate() {
+            for &li in &order[..n_live] {
+                let light = &lights[li];
                 // LTP part: res_base = res_zero + delta ringing.
                 let mut res_base = res_zero[light.heavy][i];
                 if voiced {
@@ -321,8 +328,41 @@ pub fn quantize_excitation_frame_del_dec(
             forks.sort_by(|a, b| a.rd.total_cmp(&b.rd));
             forks.truncate(n_states);
 
-            for (dst, f) in spare.iter_mut().zip(forks.iter()) {
-                dst.copy_prefix(&lights[f.light], hist_len, i);
+            let mut children = [0usize; MAX_DEL_DEC_STATES];
+            for f in &forks {
+                children[f.light] += 1;
+            }
+            let mut free = [0usize; MAX_DEL_DEC_STATES];
+            let mut n_free = 0usize;
+            for (k, &c) in children.iter().enumerate().take(lights.len()) {
+                if c == 0 {
+                    free[n_free] = k;
+                    n_free += 1;
+                }
+            }
+            let mut extended = [false; MAX_DEL_DEC_STATES];
+            let mut next_order = [0usize; MAX_DEL_DEC_STATES];
+            for (j, f) in forks.iter().enumerate() {
+                let t = if extended[f.light] {
+                    n_free -= 1;
+                    let t = free[n_free];
+                    // The parent's prefix is untouched by its in-place
+                    // extension (which writes sample `i` only).
+                    let (src, dst) = if t < f.light {
+                        let (a, b) = lights.split_at_mut(f.light);
+                        (&b[0], &mut a[t])
+                    } else {
+                        let (a, b) = lights.split_at_mut(t);
+                        (&a[f.light], &mut b[0])
+                    };
+                    dst.copy_prefix(src, hist_len, i);
+                    t
+                } else {
+                    extended[f.light] = true;
+                    f.light
+                };
+                next_order[j] = t;
+                let dst = &mut lights[t];
                 dst.seed = f.seed_pre.wrapping_add(f.e_raw as u32);
                 dst.rd = f.rd;
                 // Decoder-identical e_Q23 for the candidate.
@@ -343,14 +383,13 @@ pub fn quantize_excitation_frame_del_dec(
                 dst.e_q23[i] = e_q23;
             }
             n_live = forks.len();
-            core::mem::swap(&mut lights, &mut spare);
+            order = next_order;
         }
-        lights.truncate(n_live);
 
         // Subframe boundary: advance each survivor's own mirrors
         // through the real §4.2.7.9 chain with its trajectory.
-        let mut next_heavies: Vec<Heavy> = Vec::with_capacity(lights.len());
-        for light in &lights {
+        let mut next_heavies: Vec<Heavy> = Vec::with_capacity(n_live);
+        for light in order[..n_live].iter().map(|&k| &lights[k]) {
             let mut h = heavies[light.heavy].clone();
             let mut res_actual = vec![0.0f32; n];
             ltp_synthesis_subframe(&h.ltp, cfg, &light.e_q23[..n], &mut res_actual)?;
