@@ -292,6 +292,246 @@ pub fn ltp_synthesis_subframe(
     e_q23: &[i32],
     res_out: &mut [f32],
 ) -> Result<(), Error> {
+    if cfg.signal_type == SignalType::Voiced && cfg.pitch_lag as usize + 2 > LTP_LOOKBACK_MAX {
+        return ltp_synthesis_subframe_general(state, cfg, e_q23, res_out);
+    }
+    ltp_lookback(state, cfg)?.synthesize(e_q23, res_out)
+}
+
+/// Largest rewhitened lookback a subframe's LTP convolution reads:
+/// `pitch_lag + 2` samples at the WB `lag_max`.
+const LTP_LOOKBACK_MAX: usize = LTP_MAX_PITCH_LAG + 2;
+
+/// Largest subframe (WB, 5 ms at 16 kHz).
+const LTP_SUBFRAME_MAX: usize = 80;
+
+/// Outputs rewhitened together (independent accumulators, each summed
+/// in the same tap order as one output at a time).
+const REWHITEN_LANES: usize = 8;
+
+/// One subframe's §4.2.7.9.1 rewhitened residual lookback — everything
+/// of [`ltp_synthesis_subframe`] that does not depend on the
+/// subframe's excitation. Callers that synthesize the same subframe
+/// from the same state for several excitations (the encoder's
+/// zero-input response and its final pass) build it once.
+#[derive(Clone)]
+pub(crate) struct LtpLookback {
+    n: usize,
+    voiced: bool,
+    pitch_lag: i32,
+    b_f: [f32; LTP_FILTER_TAPS],
+    /// `res[j - pitch_lag - 2 .. j]`: the only lookback values the
+    /// convolution reads.
+    res: [f32; LTP_LOOKBACK_MAX],
+}
+
+/// Rewhiten `count` consecutive history samples ending before index
+/// `end` of `hist` (oldest first; reads before index 0 are zero):
+/// `dst[t] = hist[i] - Σ_k hist[i-k-1]·a_f[k]` for `i = end - count +
+/// t`, every sum accumulated in tap order from `0.0`.
+fn rewhiten_into(hist: &[f32], a_f: &[f32], end: i32, dst: &mut [f32]) {
+    let d = a_f.len() as i32;
+    let count = dst.len() as i32;
+    let fetch = |idx: i32| -> f32 {
+        if (0..hist.len() as i32).contains(&idx) {
+            hist[idx as usize]
+        } else {
+            0.0
+        }
+    };
+    let mut t = 0i32;
+    while t < count {
+        let i = end - count + t;
+        if t + REWHITEN_LANES as i32 <= count
+            && i - d >= 0
+            && i + REWHITEN_LANES as i32 <= hist.len() as i32
+        {
+            let i = i as usize;
+            let mut acc = [0.0f32; REWHITEN_LANES];
+            for (k, &af) in a_f.iter().enumerate() {
+                let src = &hist[i - k - 1..i - k - 1 + REWHITEN_LANES];
+                for (a, &h) in acc.iter_mut().zip(src) {
+                    *a += h * af;
+                }
+            }
+            let cur = &hist[i..i + REWHITEN_LANES];
+            let out = &mut dst[t as usize..t as usize + REWHITEN_LANES];
+            for ((o, &c), &a) in out.iter_mut().zip(cur).zip(&acc) {
+                *o = c - a;
+            }
+            t += REWHITEN_LANES as i32;
+        } else {
+            let mut sum = 0.0f32;
+            for (k, &af) in a_f.iter().enumerate() {
+                sum += fetch(i - (k as i32) - 1) * af;
+            }
+            dst[t as usize] = fetch(i) - sum;
+            t += 1;
+        }
+    }
+}
+
+/// Validate `cfg` against `state` and build the subframe's
+/// [`LtpLookback`] (the §4.2.7.9.1 rewhitening).
+pub(crate) fn ltp_lookback(
+    state: &LtpSynthState,
+    cfg: LtpSynthSubframe<'_>,
+) -> Result<LtpLookback, Error> {
+    let n = subframe_samples(cfg.bandwidth)?;
+    if cfg.a_q12.len() != state.d_lpc {
+        return Err(Error::MalformedPacket);
+    }
+    if state.bandwidth != cfg.bandwidth {
+        return Err(Error::MalformedPacket);
+    }
+    let num_subframes = match cfg.frame_size {
+        SilkFrameSize::TenMs => 2u8,
+        SilkFrameSize::TwentyMs => 4u8,
+    };
+    if cfg.subframe_index >= num_subframes {
+        return Err(Error::MalformedPacket);
+    }
+    let mut lb = LtpLookback {
+        n,
+        voiced: cfg.signal_type == SignalType::Voiced,
+        pitch_lag: cfg.pitch_lag,
+        b_f: [0.0; LTP_FILTER_TAPS],
+        res: [0.0; LTP_LOOKBACK_MAX],
+    };
+    if !lb.voiced {
+        return Ok(lb);
+    }
+
+    // --- voiced: rewhiten the lookback -------------------------------
+    // The subframe occupies indices [j, j+n) in the SILK-frame
+    // coordinate system; the histories carry what the spec calls
+    // out[i] / lpc[i] for i < j. Two rewhitening regions:
+    //
+    //   region A:  (j - pitch_lag - 2) <= i <  out_end    (from out[])
+    //   region B:           out_end    <= i <  j          (from lpc[])
+    //
+    // The convolution below reads res[i - pitch_lag + 2 - k] for
+    // j <= i < j + n and k <= 4, i.e. never before j - pitch_lag - 2:
+    // only that window is rewhitened (region B is clipped to it).
+    let s = cfg.subframe_index as usize;
+    let pitch_lag = cfg.pitch_lag;
+    if pitch_lag <= 0 || pitch_lag as usize + 2 > LTP_LOOKBACK_MAX {
+        return Err(Error::MalformedPacket);
+    }
+    let d_lpc = state.d_lpc;
+
+    // out_end and effective LTP_scale_Q14 per §4.2.7.9.1.
+    let (out_end_off, ltp_scale_q14): (i32, u16) = {
+        let n_i = n as i32;
+        let s_i = s as i32;
+        let split_branch =
+            matches!(cfg.frame_size, SilkFrameSize::TwentyMs) && (s >= 2) && cfg.lsf_interp_used;
+        if split_branch {
+            (-(s_i - 2) * n_i, LTP_SCALE_FRESH_Q14)
+        } else {
+            (-s_i * n_i, cfg.ltp_scaling_q14)
+        }
+    };
+    let start_off = -(pitch_lag + 2);
+
+    // Pre-scale Q12 coefficients to floating point once.
+    let mut a_f = [0.0f32; LPC_SYNTH_MAX_ORDER];
+    for (slot, &q12) in a_f.iter_mut().zip(cfg.a_q12.iter()).take(d_lpc) {
+        *slot = (q12 as f32) / 4096.0;
+    }
+    let a_f = &a_f[..d_lpc];
+    let gain_q16 = cfg.gain_q16 as f32;
+    let inv_gain = 65536.0 / gain_q16;
+    let ltp_scale_factor = 4.0 * (ltp_scale_q14 as f32) / gain_q16;
+    let res = &mut lb.res[..(pitch_lag + 2) as usize];
+
+    // --- region A: rewhiten out[] -------------------------------------
+    //   res[i] = (4*LTP_scale / gain) * clamp(-1.0, out[i] - Σ out[i-k-1] * a_Q12[k]/4096, 1.0)
+    // The history is MSB-recent: out[j + off] = out_history[len + off].
+    let a_end = out_end_off.max(start_off);
+    let a_count = (a_end - start_off) as usize;
+    if a_count > 0 {
+        let out_hist = state.out_history();
+        let dst = &mut res[..a_count];
+        rewhiten_into(out_hist, a_f, out_hist.len() as i32 + a_end, dst);
+        for v in dst.iter_mut() {
+            *v = ltp_scale_factor * v.clamp(-1.0, 1.0);
+        }
+    }
+
+    // --- region B: rewhiten lpc[] -------------------------------------
+    //   res[i] = (65536 / gain) * (lpc[i] - Σ lpc[i-k-1] * a_Q12[k]/4096)
+    if a_count < res.len() {
+        let lpc_hist = state.lpc_history();
+        let dst = &mut res[a_count..];
+        rewhiten_into(lpc_hist, a_f, lpc_hist.len() as i32, dst);
+        for v in dst.iter_mut() {
+            *v *= inv_gain;
+        }
+    }
+
+    for (slot, &q7) in lb.b_f.iter_mut().zip(cfg.b_q7.iter()) {
+        *slot = (q7 as f32) / 128.0;
+    }
+    Ok(lb)
+}
+
+impl LtpLookback {
+    /// Produce the subframe's residual `res_out` for the excitation
+    /// `e_q23` (both of the subframe's length).
+    pub(crate) fn synthesize(&self, e_q23: &[i32], res_out: &mut [f32]) -> Result<(), Error> {
+        let n = self.n;
+        if e_q23.len() != n || res_out.len() != n {
+            return Err(Error::MalformedPacket);
+        }
+        // --- unvoiced: trivial copy -----------------------------------
+        if !self.voiced {
+            for i in 0..n {
+                res_out[i] = (e_q23[i] as f32) / 8_388_608.0; // 2^23
+            }
+            return Ok(());
+        }
+        // --- main convolution: produce j..j+n -------------------------
+        // res[i] = e_Q23[i]/2^23 + Σ_{k=0..4} res[i - pitch_lag + 2 - k] * b_Q7[k]/128
+        //
+        // Working buffer: index 0 is res[j - pitch_lag - 2], so
+        // res[i - pitch_lag + 2 - k] sits at (i - j) + 4 - k. The
+        // §4.2.7.6.1 lag_min >= 16 keeps every read behind the sample
+        // being produced.
+        let look = (self.pitch_lag + 2) as usize;
+        let mut buf = [0.0f32; LTP_LOOKBACK_MAX + LTP_SUBFRAME_MAX];
+        buf[..look].copy_from_slice(&self.res[..look]);
+        let end = look + n;
+        for (local_i, (e_sample, out_sample)) in e_q23.iter().zip(res_out.iter_mut()).enumerate() {
+            let mut sum = (*e_sample as f32) / 8_388_608.0;
+            if look > 4 {
+                for (k, &bf) in self.b_f.iter().enumerate() {
+                    sum += buf[local_i + 4 - k] * bf;
+                }
+            } else {
+                // Lags below 3 (out of spec) can reach past the
+                // subframe's end, which reads as absent.
+                for (k, &bf) in self.b_f.iter().enumerate() {
+                    if local_i + 4 - k < end {
+                        sum += buf[local_i + 4 - k] * bf;
+                    }
+                }
+            }
+            buf[look + local_i] = sum;
+            *out_sample = sum;
+        }
+        Ok(())
+    }
+}
+
+/// The straightforward §4.2.7.9.1 walk, kept for pitch lags beyond the
+/// SILK `lag_max` (out of spec; [`LtpLookback`] covers every coded lag).
+fn ltp_synthesis_subframe_general(
+    state: &LtpSynthState,
+    cfg: LtpSynthSubframe<'_>,
+    e_q23: &[i32],
+    res_out: &mut [f32],
+) -> Result<(), Error> {
     let n = subframe_samples(cfg.bandwidth)?;
     if e_q23.len() != n || res_out.len() != n {
         return Err(Error::MalformedPacket);

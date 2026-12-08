@@ -45,7 +45,7 @@ use crate::silk_lpc_synth::{LpcSynthState, lpc_synthesis_subframe, subframe_samp
 use crate::silk_lsf_stage2::D_LPC_MAX;
 use crate::silk_ltp::LTP_FILTER_TAPS;
 use crate::silk_ltp_synth::{
-    LtpSynthState, LtpSynthSubframe, ltp_synth_commit_subframe, ltp_synthesis_subframe,
+    LtpLookback, LtpSynthState, LtpSynthSubframe, ltp_lookback, ltp_synth_commit_subframe,
 };
 use crate::toc::Bandwidth;
 
@@ -84,47 +84,35 @@ struct Heavy {
 /// Largest subframe (WB, 5 ms at 16 kHz).
 const MAX_SUBFRAME: usize = 80;
 
-/// One trellis state inside a subframe's sample walk. Fixed-size
-/// buffers: a fork copies only the filled prefix, never allocates.
-#[derive(Clone)]
+/// One trellis state inside a subframe's sample walk. Its histories
+/// live in the walk's slot-interleaved [`Lanes`] (the state's slot is
+/// its index in the light bank).
+#[derive(Clone, Copy, Default)]
 struct Light {
     /// Index of the subframe-start [`Heavy`] this walk grew from.
     heavy: usize,
     seed: u32,
     rd: f64,
-    /// Quantized local LPC history: the heavy state's `d_LPC` mirror
-    /// history, then one value per sample walked.
-    lpc_local: [f32; D_LPC_MAX + MAX_SUBFRAME],
-    /// Excitation-delta history for the LTP ringing (subframe-local).
-    delta: [f32; MAX_SUBFRAME],
-    e_raw: [i32; MAX_SUBFRAME],
-    e_q23: [i32; MAX_SUBFRAME],
 }
 
-impl Light {
-    fn blank() -> Self {
-        Light {
-            heavy: 0,
-            seed: 0,
-            rd: 0.0,
-            lpc_local: [0.0; D_LPC_MAX + MAX_SUBFRAME],
-            delta: [0.0; MAX_SUBFRAME],
-            e_raw: [0; MAX_SUBFRAME],
-            e_q23: [0; MAX_SUBFRAME],
-        }
-    }
+/// The light states' sample histories, one lane per state slot, so a
+/// prediction runs every state's sum side by side (each in its own
+/// tap order). A fork copies only the live windows, never allocates.
+struct Lanes {
+    /// Quantized local LPC history: the heavy state's `d_LPC` mirror
+    /// history, then one value per sample walked.
+    lpc: [[f32; MAX_DEL_DEC_STATES]; D_LPC_MAX + MAX_SUBFRAME],
+    /// Excitation-delta history for the LTP ringing (subframe-local).
+    delta: [[f32; MAX_DEL_DEC_STATES]; MAX_SUBFRAME],
+}
 
-    /// Copy `src`'s first `hist_len + i` history values and `i`
-    /// walked samples into `self`.
-    fn copy_prefix(&mut self, src: &Light, hist_len: usize, i: usize) {
-        self.heavy = src.heavy;
-        self.seed = src.seed;
-        self.rd = src.rd;
-        self.lpc_local[..hist_len + i].copy_from_slice(&src.lpc_local[..hist_len + i]);
-        self.delta[..i].copy_from_slice(&src.delta[..i]);
-        self.e_raw[..i].copy_from_slice(&src.e_raw[..i]);
-        self.e_q23[..i].copy_from_slice(&src.e_q23[..i]);
-    }
+/// One sample of a subframe walk's traceback, per state slot: the
+/// slot the state extended at the previous sample and its pulse.
+#[derive(Clone, Copy, Default)]
+struct TraceStep {
+    parent: [u8; MAX_DEL_DEC_STATES],
+    e_raw: [i32; MAX_DEL_DEC_STATES],
+    e_q23: [i32; MAX_DEL_DEC_STATES],
 }
 
 /// One candidate continuation of a trellis state at one sample.
@@ -244,38 +232,75 @@ pub fn quantize_excitation_frame_del_dec(
 
         // Zero-input LTP response per heavy state (each state's own
         // §4.2.7.9.1 lookback + ringing).
-        let zeros = vec![0i32; n];
-        let mut res_zero: Vec<Vec<f32>> = Vec::with_capacity(heavies.len());
+        // The rewhitened lookback is built once per state and serves
+        // the survivor's final pass below too.
+        let zeros = [0i32; MAX_SUBFRAME];
+        let mut res_zero: Vec<[f32; MAX_SUBFRAME]> = Vec::with_capacity(heavies.len());
+        let mut lookbacks: Vec<LtpLookback> = Vec::with_capacity(heavies.len());
         for h in &heavies {
-            let mut rz = vec![0.0f32; n];
-            ltp_synthesis_subframe(&h.ltp, cfg, &zeros, &mut rz)?;
+            let lb = ltp_lookback(&h.ltp, cfg)?;
+            let mut rz = [0.0f32; MAX_SUBFRAME];
+            lb.synthesize(&zeros[..n], &mut rz[..n])?;
             res_zero.push(rz);
+            lookbacks.push(lb);
         }
 
         // Per-sample trellis walk over a fixed bank of states, kept in
         // survivor order through `order`: a survivor extends its parent
         // in place; only a parent's second survivor is copied, into the
-        // slot of a state that left none.
+        // slot of a state that left none. A copy carries only what the
+        // walk still reads (the last `d_LPC` history values and the
+        // LTP ringing window); the pulses go to a per-sample traceback
+        // that the subframe boundary walks back from each survivor.
         let hist_len = heavies[0].lpc.history().len();
-        let mut lights: Vec<Light> = heavies
-            .iter()
-            .enumerate()
-            .map(|(idx, h)| {
-                let mut l = Light::blank();
-                l.heavy = idx;
-                l.seed = h.seed;
-                l.rd = h.rd;
-                l.lpc_local[..hist_len].copy_from_slice(h.lpc.history());
-                l
-            })
-            .collect();
+        let mut lanes = Lanes {
+            lpc: [[0.0; MAX_DEL_DEC_STATES]; D_LPC_MAX + MAX_SUBFRAME],
+            delta: [[0.0; MAX_DEL_DEC_STATES]; MAX_SUBFRAME],
+        };
+        let mut lights = [Light::default(); MAX_DEL_DEC_STATES];
+        for (idx, h) in heavies.iter().enumerate() {
+            lights[idx] = Light {
+                heavy: idx,
+                seed: h.seed,
+                rd: h.rd,
+            };
+            for (row, &v) in lanes.lpc.iter_mut().zip(h.lpc.history()) {
+                row[idx] = v;
+            }
+        }
+        let n_lights = heavies.len();
         let mut order = [0usize; MAX_DEL_DEC_STATES];
-        let mut n_live = lights.len();
+        let mut n_live = n_lights;
         for (k, o) in order.iter_mut().enumerate().take(n_live) {
             *o = k;
         }
+        let mut trace = [TraceStep::default(); MAX_SUBFRAME];
         let mut forks: Vec<Fork> = Vec::with_capacity(2 * MAX_DEL_DEC_STATES);
-        for i in 0..n {
+        for (i, step) in trace.iter_mut().enumerate().take(n) {
+            // LPC prediction (and the shaped-mode n_AR feedback) of
+            // every live state from its own quantized history, the
+            // states' sums interleaved (each in its own tap order).
+            // (Lanes are slots; unused slots compute discarded sums.)
+            let mut lpc_pred = [0.0f32; MAX_DEL_DEC_STATES];
+            let mut n_ar = [0.0f32; MAX_DEL_DEC_STATES];
+            let window = &lanes.lpc[i..hist_len + i];
+            match &rate.a_syn {
+                Some(a_syn) => {
+                    for ((&af, &sf), row) in a_f.iter().zip(a_syn.iter()).zip(window.iter().rev()) {
+                        for j in 0..MAX_DEL_DEC_STATES {
+                            lpc_pred[j] += row[j] * af;
+                            n_ar[j] += row[j] * sf;
+                        }
+                    }
+                }
+                None => {
+                    for (&af, row) in a_f.iter().zip(window.iter().rev()) {
+                        for j in 0..MAX_DEL_DEC_STATES {
+                            lpc_pred[j] += row[j] * af;
+                        }
+                    }
+                }
+            }
             // Fork every light state on its two candidates.
             forks.clear();
             for &li in &order[..n_live] {
@@ -286,22 +311,12 @@ pub fn quantize_excitation_frame_del_dec(
                     for (k, &bf) in b_f.iter().enumerate() {
                         let src = i as i32 - pitch_lag + 2 - k as i32;
                         if src >= 0 {
-                            res_base += light.delta[src as usize] * bf;
+                            res_base += lanes.delta[src as usize][li] * bf;
                         }
                     }
                 }
-                // LPC prediction (and the shaped-mode n_AR feedback)
-                // from the state's own quantized history.
-                let mut lpc_pred = 0.0f32;
-                let mut n_ar = 0.0f32;
-                for (k, &af) in a_f.iter().enumerate() {
-                    let idx = hist_len + i - k - 1;
-                    lpc_pred += light.lpc_local[idx] * af;
-                    if let Some(a_syn) = &rate.a_syn {
-                        n_ar += light.lpc_local[idx] * a_syn[k];
-                    }
-                }
-                let desired_res = (target[s * n + i] + n_ar - lpc_pred) * inv_gain;
+                let lpc_pred = lpc_pred[li];
+                let desired_res = (target[s * n + i] + n_ar[li] - lpc_pred) * inv_gain;
                 let e_target_q23 = (desired_res - res_base) * 8_388_608.0;
 
                 // §4.2.7.8.6 LCG advance + flip for THIS state.
@@ -334,28 +349,34 @@ pub fn quantize_excitation_frame_del_dec(
             }
             let mut free = [0usize; MAX_DEL_DEC_STATES];
             let mut n_free = 0usize;
-            for (k, &c) in children.iter().enumerate().take(lights.len()) {
+            for (k, &c) in children.iter().enumerate().take(n_lights) {
                 if c == 0 {
                     free[n_free] = k;
                     n_free += 1;
                 }
             }
+            // The LTP ringing reads `delta` no further back than
+            // `i - pitch_lag - 2` from here on.
+            let delta_from = if voiced {
+                (i as i32 - pitch_lag - 2).clamp(0, i as i32) as usize
+            } else {
+                i
+            };
             let mut extended = [false; MAX_DEL_DEC_STATES];
             let mut next_order = [0usize; MAX_DEL_DEC_STATES];
             for (j, f) in forks.iter().enumerate() {
                 let t = if extended[f.light] {
                     n_free -= 1;
                     let t = free[n_free];
-                    // The parent's prefix is untouched by its in-place
-                    // extension (which writes sample `i` only).
-                    let (src, dst) = if t < f.light {
-                        let (a, b) = lights.split_at_mut(f.light);
-                        (&b[0], &mut a[t])
-                    } else {
-                        let (a, b) = lights.split_at_mut(t);
-                        (&a[f.light], &mut b[0])
-                    };
-                    dst.copy_prefix(src, hist_len, i);
+                    // The parent's live window is untouched by its
+                    // in-place extension (which writes sample `i` only).
+                    lights[t].heavy = lights[f.light].heavy;
+                    for row in &mut lanes.lpc[i..hist_len + i] {
+                        row[t] = row[f.light];
+                    }
+                    for row in &mut lanes.delta[delta_from..i] {
+                        row[t] = row[f.light];
+                    }
                     t
                 } else {
                     extended[f.light] = true;
@@ -376,11 +397,12 @@ pub fn quantize_excitation_frame_del_dec(
                     e_q23 = -e_q23;
                 }
                 let e_f = e_q23 as f32 / 8_388_608.0;
-                dst.delta[i] = e_f + (f.res_base - res_zero[dst.heavy][i]);
+                lanes.delta[i][t] = e_f + (f.res_base - res_zero[dst.heavy][i]);
                 let res_i = f.res_base + e_f;
-                dst.lpc_local[hist_len + i] = gain_f * res_i + f.lpc_pred;
-                dst.e_raw[i] = f.e_raw;
-                dst.e_q23[i] = e_q23;
+                lanes.lpc[hist_len + i][t] = gain_f * res_i + f.lpc_pred;
+                step.parent[t] = f.light as u8;
+                step.e_raw[t] = f.e_raw;
+                step.e_q23[t] = e_q23;
             }
             n_live = forks.len();
             order = next_order;
@@ -389,10 +411,19 @@ pub fn quantize_excitation_frame_del_dec(
         // Subframe boundary: advance each survivor's own mirrors
         // through the real §4.2.7.9 chain with its trajectory.
         let mut next_heavies: Vec<Heavy> = Vec::with_capacity(n_live);
-        for light in order[..n_live].iter().map(|&k| &lights[k]) {
+        for &slot in &order[..n_live] {
+            let light = &lights[slot];
+            let mut e_raw = [0i32; MAX_SUBFRAME];
+            let mut e_q23 = [0i32; MAX_SUBFRAME];
+            let mut at = slot;
+            for i in (0..n).rev() {
+                e_raw[i] = trace[i].e_raw[at];
+                e_q23[i] = trace[i].e_q23[at];
+                at = usize::from(trace[i].parent[at]);
+            }
             let mut h = heavies[light.heavy].clone();
             let mut res_actual = vec![0.0f32; n];
-            ltp_synthesis_subframe(&h.ltp, cfg, &light.e_q23[..n], &mut res_actual)?;
+            lookbacks[light.heavy].synthesize(&e_q23[..n], &mut res_actual)?;
             let mut out_sub = vec![0.0f32; n];
             let lpc_unclamped = lpc_synthesis_subframe(
                 bandwidth,
@@ -404,8 +435,8 @@ pub fn quantize_excitation_frame_del_dec(
             )?;
             ltp_synth_commit_subframe(&mut h.ltp, &out_sub, &lpc_unclamped)?;
             h.recon.extend_from_slice(&out_sub);
-            h.e_raw.extend_from_slice(&light.e_raw[..n]);
-            h.e_q23.extend_from_slice(&light.e_q23[..n]);
+            h.e_raw.extend_from_slice(&e_raw[..n]);
+            h.e_q23.extend_from_slice(&e_q23[..n]);
             h.seed = light.seed;
             h.rd = light.rd;
             next_heavies.push(h);
@@ -461,6 +492,7 @@ mod tests {
     use crate::silk_lsf_recon::cb1_q8;
     use crate::silk_lsf_to_lpc::LpcQ17;
     use crate::silk_ltp::{LTP_MAX_SUBFRAMES, ltp_filter_taps_q7};
+    use crate::silk_ltp_synth::ltp_synthesis_subframe;
 
     fn wb_codebook_lpc(i1: u8) -> Vec<i32> {
         let cb = cb1_q8(Bandwidth::Wb, i1).unwrap();

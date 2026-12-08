@@ -29,7 +29,7 @@
 //!     inversion, whose flip decision is a deterministic function of
 //!     the seed state at that sample.
 //!  3. Feed the chosen excitation through the real
-//!     [`ltp_synthesis_subframe`] / [`lpc_synthesis_subframe`] /
+//!     [`ltp_synthesis_subframe`](crate::silk_ltp_synth::ltp_synthesis_subframe) / [`lpc_synthesis_subframe`] /
 //!     [`ltp_synth_commit_subframe`] chain so the carried decoder
 //!     state is authoritative (bit-identical to a decoder walking the
 //!     produced bitstream).
@@ -54,7 +54,7 @@ use crate::silk_frame::{QuantizationOffsetType, SignalType};
 use crate::silk_lpc_synth::{LpcSynthState, lpc_synthesis_subframe, subframe_samples};
 use crate::silk_ltp::{LTP_FILTER_TAPS, LTP_MAX_SUBFRAMES};
 use crate::silk_ltp_synth::{
-    LtpSynthState, LtpSynthSubframe, ltp_synth_commit_subframe, ltp_synthesis_subframe,
+    LtpSynthState, LtpSynthSubframe, ltp_lookback, ltp_synth_commit_subframe,
 };
 use crate::toc::Bandwidth;
 
@@ -231,9 +231,12 @@ pub fn quantize_excitation_frame(
         };
 
         // Step 1: zero-input response of the LTP stage (res_zero).
+        // The rewhitened lookback also serves step 3 (the state does
+        // not move in between).
+        let lookback = ltp_lookback(ltp_state, cfg)?;
         let zeros = vec![0i32; n];
         let mut res_zero = vec![0.0f32; n];
-        ltp_synthesis_subframe(ltp_state, cfg, &zeros, &mut res_zero)?;
+        lookback.synthesize(&zeros, &mut res_zero)?;
 
         // Step 2: per-sample closed-loop pulse decisions.
         let b_f: [f32; LTP_FILTER_TAPS] = core::array::from_fn(|k| b_q7[k] as f32 / 128.0);
@@ -324,12 +327,7 @@ pub fn quantize_excitation_frame(
 
         // Step 3: authoritative state update through the real chain.
         let mut res_actual = vec![0.0f32; n];
-        ltp_synthesis_subframe(
-            ltp_state,
-            cfg,
-            &e_q23_all[s * n..(s + 1) * n],
-            &mut res_actual,
-        )?;
+        lookback.synthesize(&e_q23_all[s * n..(s + 1) * n], &mut res_actual)?;
         let mut out_sub = vec![0.0f32; n];
         let lpc_unclamped = lpc_synthesis_subframe(
             bandwidth,
@@ -514,6 +512,7 @@ mod tests {
     use crate::silk_lsf_recon::cb1_q8;
     use crate::silk_lsf_to_lpc::LpcQ17;
     use crate::silk_ltp::ltp_filter_taps_q7;
+    use crate::silk_ltp_synth::ltp_synthesis_subframe;
 
     fn snr_db(reference: &[f32], test: &[f32]) -> f64 {
         let mut sig = 0.0f64;
