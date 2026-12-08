@@ -29,8 +29,13 @@
 //!
 //! All bitstream-facing decisions are exact integer arithmetic
 //! (`FRAC_MUL16`, `bitexact_cos`, `bitexact_log2tan`, the budget
-//! bookkeeping in 1/8-bit units); only the signal values themselves are
-//! computed in `f64`.
+//! bookkeeping in 1/8-bit units). The signal values follow the
+//! Appendix A listing's floating-point build: single precision, in its
+//! operation order and with its constants (the `1/sqrt` normalisations,
+//! the spreading rotation's angle, the Haar `0.70710678`, the stereo
+//! merge, the anti-collapse level), so the decoded shapes match the
+//! listing's bit for bit. (The encoder's analysis keeps the
+//! double-precision [`exp_rotation`].)
 //!
 //! ## Provenance
 //!
@@ -136,8 +141,10 @@ fn isqrt32(v: u32) -> u32 {
 
 /// The Haar transform used for time/frequency resolution changes
 /// (orthonormal butterfly with `1/sqrt(2)` scaling).
-fn haar1(x: &mut [f64], n0: usize, stride: usize) {
-    const INV_SQRT2: f64 = std::f64::consts::FRAC_1_SQRT_2;
+fn haar1(x: &mut [f32], n0: usize, stride: usize) {
+    // The listing's float literal (not the correctly rounded 1/sqrt(2)).
+    #[allow(clippy::excessive_precision, clippy::approx_constant)]
+    const INV_SQRT2: f32 = 0.70710678;
     let n0 = n0 >> 1;
     for i in 0..stride {
         for j in 0..n0 {
@@ -151,9 +158,9 @@ fn haar1(x: &mut [f64], n0: usize, stride: usize) {
 
 /// De-interleave the samples of `nb` interleaved short blocks into
 /// time order, with the Hadamard reordering on the long-block path.
-fn deinterleave_hadamard(x: &mut [f64], n0: usize, stride: usize, hadamard: bool) {
+fn deinterleave_hadamard(x: &mut [f32], n0: usize, stride: usize, hadamard: bool) {
     let n = n0 * stride;
-    let mut tmp = vec![0.0f64; n];
+    let mut tmp = vec![0.0f32; n];
     debug_assert!(stride > 0);
     if hadamard {
         let ordery = &ORDERY_TABLE[stride - 2..];
@@ -173,9 +180,9 @@ fn deinterleave_hadamard(x: &mut [f64], n0: usize, stride: usize, hadamard: bool
 }
 
 /// Inverse of [`deinterleave_hadamard`].
-fn interleave_hadamard(x: &mut [f64], n0: usize, stride: usize, hadamard: bool) {
+fn interleave_hadamard(x: &mut [f32], n0: usize, stride: usize, hadamard: bool) {
     let n = n0 * stride;
-    let mut tmp = vec![0.0f64; n];
+    let mut tmp = vec![0.0f32; n];
     if hadamard {
         let ordery = &ORDERY_TABLE[stride - 2..];
         for i in 0..stride {
@@ -278,6 +285,64 @@ pub(crate) fn exp_rotation(x: &mut [f64], dir: i32, stride: usize, k: i32, sprea
     }
 }
 
+/// [`exp_rotation1`] in single precision (the decoder's path).
+fn exp_rotation1_f32(x: &mut [f32], stride: usize, c: f32, s: f32) {
+    let len = x.len();
+    if len < 2 * stride {
+        return;
+    }
+    for i in 0..len - stride {
+        let x1 = x[i];
+        let x2 = x[i + stride];
+        x[i + stride] = c * x2 + s * x1;
+        x[i] = c * x1 - s * x2;
+    }
+    let mut i = len as i32 - 2 * stride as i32 - 1;
+    while i >= 0 {
+        let iu = i as usize;
+        let x1 = x[iu];
+        let x2 = x[iu + stride];
+        x[iu + stride] = c * x2 + s * x1;
+        x[iu] = c * x1 - s * x2;
+        i -= 1;
+    }
+}
+
+/// The decode-direction spreading rotation in the listing's
+/// single-precision arithmetic: the rotation gain and angle in single
+/// precision, the cosines in double rounded to single.
+fn exp_rotation_decode(x: &mut [f32], stride: usize, k: i32, spread: u8) {
+    const SPREAD_FACTOR: [i32; 3] = [15, 10, 5];
+    #[allow(clippy::excessive_precision, clippy::approx_constant)]
+    const PI_F32: f32 = 3.141592653;
+    let len = x.len();
+    if 2 * (k as usize) >= len || spread == SPREAD_NONE {
+        return;
+    }
+    let factor = SPREAD_FACTOR[(spread - 1) as usize];
+    let gain = (1.0f32 * len as f32) / (len as i32 + factor * k) as f32;
+    let theta = 0.5f32 * (gain * gain);
+    let cos_norm = |v: f32| -> f32 { f64::from((0.5f32 * PI_F32) * v).cos() as f32 };
+    let c = cos_norm(theta);
+    let s = cos_norm(1.0f32 - theta);
+
+    let mut stride2 = 0usize;
+    if len >= 8 * stride {
+        stride2 = 1;
+        while (stride2 * stride2 + stride2) * stride + (stride >> 2) < len {
+            stride2 += 1;
+        }
+    }
+    let sub = len / stride;
+    for i in 0..stride {
+        let seg = &mut x[i * sub..(i + 1) * sub];
+        if stride2 != 0 {
+            exp_rotation1_f32(seg, stride2, s, c);
+        }
+        exp_rotation1_f32(seg, 1, c, s);
+    }
+}
+
 /// Per-short-block non-zero mask of the integer PVQ vector.
 pub(crate) fn extract_collapse_mask(iy: &[i32], b: usize) -> u32 {
     if b <= 1 {
@@ -294,9 +359,12 @@ pub(crate) fn extract_collapse_mask(iy: &[i32], b: usize) -> u32 {
 }
 
 /// Normalize `x` to L2 norm `gain` (§4.3.4.2 tail + folding renorm).
-fn renormalise_vector(x: &mut [f64], gain: f64) {
-    let e: f64 = 1e-15 + x.iter().map(|v| v * v).sum::<f64>();
-    let g = gain / e.sqrt();
+fn renormalise_vector(x: &mut [f32], gain: f32) {
+    let mut e = 1e-15f32;
+    for &v in x.iter() {
+        e += v * v;
+    }
+    let g = (1.0f32 / e.sqrt()) * gain;
     for v in x.iter_mut() {
         *v *= g;
     }
@@ -307,11 +375,11 @@ fn renormalise_vector(x: &mut [f64], gain: f64) {
 /// report the collapse mask.
 fn alg_unquant(
     rd: &mut RangeDecoder<'_>,
-    x: &mut [f64],
+    x: &mut [f32],
     k: i32,
     spread: u8,
     b: usize,
-    gain: f64,
+    gain: f32,
 ) -> u32 {
     debug_assert!(k > 0, "alg_unquant needs at least one pulse");
     debug_assert!(x.len() > 1, "alg_unquant needs at least two dimensions");
@@ -320,19 +388,22 @@ fn alg_unquant(
     let ft = pvq_codebook_size(n, k as u32).unwrap_or(1);
     let index = rd.dec_uint(ft).unwrap_or(0);
     let _ = decode_pvq_vector_into(n, k as u32, index, &mut iy);
-    let ryy: f64 = iy.iter().map(|&v| (v as f64) * (v as f64)).sum();
-    let g = gain / ryy.max(1e-15).sqrt();
-    for (dst, &src) in x.iter_mut().zip(iy.iter()) {
-        *dst = g * src as f64;
+    let mut ryy = 0.0f32;
+    for &v in &iy {
+        ryy += v as f32 * v as f32;
     }
-    exp_rotation(x, -1, b, k, spread);
+    let g = (1.0f32 / ryy.sqrt()) * gain;
+    for (dst, &src) in x.iter_mut().zip(iy.iter()) {
+        *dst = g * src as f32;
+    }
+    exp_rotation_decode(x, b, k, spread);
     extract_collapse_mask(&iy, b)
 }
 
 /// Stereo mid/side reconstruction (the decode-side merge).
-fn stereo_merge(x: &mut [f64], y: &mut [f64], mid: f64) {
-    let mut xp = 0.0f64;
-    let mut side = 0.0f64;
+fn stereo_merge(x: &mut [f32], y: &mut [f32], mid: f32) {
+    let mut xp = 0.0f32;
+    let mut side = 0.0f32;
     for (xv, yv) in x.iter().zip(y.iter()) {
         xp += xv * yv;
         side += yv * yv;
@@ -345,8 +416,8 @@ fn stereo_merge(x: &mut [f64], y: &mut [f64], mid: f64) {
         y.copy_from_slice(x);
         return;
     }
-    let lgain = 1.0 / el.sqrt();
-    let rgain = 1.0 / er.sqrt();
+    let lgain = 1.0f32 / el.sqrt();
+    let rgain = 1.0f32 / er.sqrt();
     for (xv, yv) in x.iter_mut().zip(y.iter_mut()) {
         let l = mid * *xv;
         let r = *yv;
@@ -459,10 +530,10 @@ pub(crate) fn quant_all_bands_decode_with(
     let m = 1usize << lm;
     let b_blocks: usize = if short_blocks { m } else { 1 };
     let plane = m * band_edge(CELT_NUM_BANDS) as usize;
-    let mut x_out = vec![0.0f64; channels * plane];
+    let mut x_out = vec![0.0f32; channels * plane];
     let mut collapse_masks = vec![0u8; channels * CELT_NUM_BANDS];
     // Folding buffers: one per channel (norm / norm2).
-    let mut norm = vec![0.0f64; channels * plane];
+    let mut norm = vec![0.0f32; channels * plane];
 
     let mut ctx = BandCtx {
         rd,
@@ -650,7 +721,7 @@ pub(crate) fn quant_all_bands_decode_with(
     }
 
     BandDecodeResult {
-        x: x_out,
+        x: x_out.into_iter().map(f64::from).collect(),
         plane,
         collapse_masks,
         seed: ctx.seed,
@@ -665,16 +736,16 @@ pub(crate) fn quant_all_bands_decode_with(
 fn quant_band(
     ctx: &mut BandCtx<'_, '_>,
     band: usize,
-    x: &mut [f64],
-    mut y: Option<&mut [f64]>,
+    x: &mut [f32],
+    mut y: Option<&mut [f32]>,
     mut b: i32,
     mut blocks: usize,
     mut tf_change: i32,
-    lowband: Option<&[f64]>,
+    lowband: Option<&[f32]>,
     mut lm: i32,
-    mut lowband_out: Option<&mut [f64]>,
+    mut lowband_out: Option<&mut [f32]>,
     level: i32,
-    gain: f64,
+    gain: f32,
     mut fill: u32,
 ) -> u32 {
     let n0 = x.len();
@@ -706,7 +777,7 @@ fn quant_band(
     }
 
     // Local copy of the folding source when transforms must run on it.
-    let mut lowband_local: Option<Vec<f64>> = lowband.map(|l| l.to_vec());
+    let mut lowband_local: Option<Vec<f32>> = lowband.map(|l| l.to_vec());
 
     if !stereo && level == 0 {
         if tf_change > 0 {
@@ -849,8 +920,8 @@ fn quant_band(
             // Mid/side allocation minimizing squared error in the band.
             delta = frac_mul16((n as i32 - 1) << 7, bitexact_log2tan(iside, imid));
         }
-        let mid = imid as f64 / 32768.0;
-        let side = iside as f64 / 32768.0;
+        let mid = (1.0f32 / 32768.0) * imid as f32;
+        let side = (1.0f32 / 32768.0) * iside as f32;
 
         if n == 2 && stereo {
             // Special stereo N=2 case: one sign bit for the side.
@@ -871,7 +942,7 @@ fn quant_band(
             // Decode the dominant channel; reconstruct the other by
             // the orthogonality trick.
             {
-                let x2: &mut [f64] = if c_swap { &mut *y_ref } else { &mut *x };
+                let x2: &mut [f32] = if c_swap { &mut *y_ref } else { &mut *x };
                 cm = quant_band(
                     ctx,
                     band,
@@ -894,9 +965,9 @@ fn quant_band(
                 (x[0], x[1])
             };
             {
-                let y2: &mut [f64] = if c_swap { &mut *x } else { &mut *y_ref };
-                y2[0] = -(sign as f64) * x2_1;
-                y2[1] = (sign as f64) * x2_0;
+                let y2: &mut [f32] = if c_swap { &mut *x } else { &mut *y_ref };
+                y2[0] = (-sign) as f32 * x2_1;
+                y2[1] = sign as f32 * x2_0;
             }
             // Resynthesis: scale and rotate mid/side into left/right.
             x[0] *= mid;
@@ -1128,7 +1199,7 @@ fn quant_band(
                         // Noise.
                         for v in x.iter_mut() {
                             ctx.seed = celt_lcg_rand(ctx.seed);
-                            *v = ((ctx.seed as i32) >> 20) as f64;
+                            *v = ((ctx.seed as i32) >> 20) as f32;
                         }
                         cm = cm_mask;
                     }
@@ -1137,9 +1208,9 @@ fn quant_band(
                         for (v, &l) in x.iter_mut().zip(lb.iter()) {
                             ctx.seed = celt_lcg_rand(ctx.seed);
                             let tmp = if ctx.seed & 0x8000 != 0 {
-                                1.0 / 256.0
+                                1.0f32 / 256.0
                             } else {
-                                -1.0 / 256.0
+                                -1.0f32 / 256.0
                             };
                             *v = l + tmp;
                         }
@@ -1176,7 +1247,7 @@ fn quant_band(
 
         // Scale output for later folding.
         if let Some(out) = lowband_out {
-            let g = (n0 as f64).sqrt();
+            let g = (n0 as f64).sqrt() as f32;
             for (o, &v) in out.iter_mut().zip(x.iter()) {
                 *o = g * v;
             }
@@ -1212,27 +1283,32 @@ pub fn anti_collapse(
     pulses: &[i32; CELT_NUM_BANDS],
     mut seed: u32,
 ) -> u32 {
+    // Single precision in the listing's float-build order; `x` and the
+    // energies hold single-precision values.
+    let exp2 = |v: f32| -> f32 { (std::f64::consts::LN_2 * f64::from(v)).exp() as f32 };
     let m = 1usize << lm;
     for i in start..end {
         let n0 = band_width(i) as usize;
         // Depth in 1/8 bits.
-        let depth = ((1 + pulses[i]) / (band_width(i) << lm)) as f64;
-        let thresh = 0.5 * (-0.125 * depth).exp2();
-        let sqrt_1 = 1.0 / ((n0 << lm) as f64).sqrt();
+        let depth = (1 + pulses[i]) / (band_width(i) << lm);
+        let thresh = 0.5f32 * exp2(-0.125f32 * depth as f32);
+        let sqrt_1 = 1.0f32 / (f64::from((n0 << lm) as u32).sqrt() as f32);
 
         for c in 0..channels {
-            let mut prev1v = prev1[c][i];
-            let mut prev2v = prev2[c][i];
+            let mut prev1v = prev1[c][i] as f32;
+            let mut prev2v = prev2[c][i] as f32;
             if channels == 1 {
-                prev1v = prev1v.max(prev1[1][i]);
-                prev2v = prev2v.max(prev2[1][i]);
+                prev1v = prev1v.max(prev1[1][i] as f32);
+                prev2v = prev2v.max(prev2[1][i] as f32);
             }
-            let ediff = (log_e[c][i] - prev1v.min(prev2v)).max(0.0);
+            let ediff = (log_e[c][i] as f32 - prev1v.min(prev2v)).max(0.0);
             // r is doubled (or ×2·√2 at LM=3) because short blocks
             // don't have the same energy as long ones.
-            let mut r = 2.0 * (-ediff).exp2();
+            let mut r = 2.0f32 * exp2(-ediff);
             if lm == 3 {
-                r *= std::f64::consts::SQRT_2;
+                #[allow(clippy::excessive_precision, clippy::approx_constant)]
+                const SQRT2_F32: f32 = 1.41421356;
+                r *= SQRT2_F32;
             }
             r = r.min(thresh) * sqrt_1;
             let band_off = c * plane + m * band_edge(i) as usize;
@@ -1243,14 +1319,20 @@ pub fn anti_collapse(
                     // Fill with noise.
                     for j in 0..n0 {
                         seed = celt_lcg_rand(seed);
-                        x[band_off + (j << lm) + k] = if seed & 0x8000 != 0 { r } else { -r };
+                        x[band_off + (j << lm) + k] =
+                            f64::from(if seed & 0x8000 != 0 { r } else { -r });
                     }
                     renormalize = true;
                 }
             }
             // We just added energy: renormalize.
             if renormalize {
-                renormalise_vector(&mut x[band_off..band_off + (n0 << lm)], 1.0);
+                let band = &mut x[band_off..band_off + (n0 << lm)];
+                let mut v: Vec<f32> = band.iter().map(|&s| s as f32).collect();
+                renormalise_vector(&mut v, 1.0);
+                for (d, s) in band.iter_mut().zip(v) {
+                    *d = f64::from(s);
+                }
             }
         }
     }
@@ -1263,6 +1345,13 @@ mod tests {
 
     fn l2(x: &[f64]) -> f64 {
         x.iter().map(|v| v * v).sum::<f64>().sqrt()
+    }
+
+    fn l2f(x: &[f32]) -> f64 {
+        x.iter()
+            .map(|&v| f64::from(v) * f64::from(v))
+            .sum::<f64>()
+            .sqrt()
     }
 
     #[test]
@@ -1299,13 +1388,13 @@ mod tests {
     fn haar1_is_an_involution_up_to_scale() {
         // haar1 applied twice restores the input (it is orthonormal
         // and symmetric).
-        let orig: Vec<f64> = (0..16).map(|i| (i as f64 * 0.37).sin()).collect();
+        let orig: Vec<f32> = (0..16).map(|i| (i as f32 * 0.37).sin()).collect();
         let mut x = orig.clone();
         haar1(&mut x, 16, 1);
-        assert!((l2(&x) - l2(&orig)).abs() < 1e-12);
+        assert!((l2f(&x) - l2f(&orig)).abs() < 1e-6);
         haar1(&mut x, 16, 1);
         for (a, b) in x.iter().zip(orig.iter()) {
-            assert!((a - b).abs() < 1e-12);
+            assert!((a - b).abs() < 1e-6);
         }
     }
 
@@ -1317,7 +1406,7 @@ mod tests {
             (3, 8, true),
             (5, 2, false),
         ] {
-            let orig: Vec<f64> = (0..n0 * stride).map(|i| i as f64).collect();
+            let orig: Vec<f32> = (0..n0 * stride).map(|i| i as f32).collect();
             let mut x = orig.clone();
             deinterleave_hadamard(&mut x, n0, stride, hadamard);
             interleave_hadamard(&mut x, n0, stride, hadamard);
@@ -1329,13 +1418,18 @@ mod tests {
     fn exp_rotation_roundtrips_and_preserves_norm() {
         for spread in [1u8, 2, 3] {
             let mut x: Vec<f64> = (0..24).map(|i| ((i * 7 + 3) % 11) as f64 - 5.0).collect();
-            renormalise_vector(&mut x, 1.0);
+            let norm = l2(&x);
+            x.iter_mut().for_each(|v| *v /= norm);
             let orig = x.clone();
             exp_rotation(&mut x, 1, 1, 4, spread);
             assert!((l2(&x) - 1.0).abs() < 1e-9, "forward norm");
+            // The decoder's single-precision inverse undoes it too.
+            let mut xf: Vec<f32> = x.iter().map(|&v| v as f32).collect();
+            exp_rotation_decode(&mut xf, 1, 4, spread);
             exp_rotation(&mut x, -1, 1, 4, spread);
-            for (a, b) in x.iter().zip(orig.iter()) {
+            for ((a, b), c) in x.iter().zip(orig.iter()).zip(xf.iter()) {
                 assert!((a - b).abs() < 1e-9, "spread {spread}");
+                assert!((f64::from(*c) - b).abs() < 1e-6, "spread {spread} (f32)");
             }
         }
     }
@@ -1354,9 +1448,9 @@ mod tests {
     fn alg_unquant_yields_gain_norm_and_mask() {
         let buf = [0x9Eu8, 0x11, 0x5C, 0x33, 0x7A, 0x42, 0x99, 0x21];
         let mut rd = RangeDecoder::new(&buf);
-        let mut x = vec![0.0f64; 8];
+        let mut x = vec![0.0f32; 8];
         let cm = alg_unquant(&mut rd, &mut x, 3, 2, 1, 0.75);
-        assert!((l2(&x) - 0.75).abs() < 1e-9);
+        assert!((l2f(&x) - 0.75).abs() < 1e-6);
         assert_eq!(cm, 1);
     }
 
@@ -1464,7 +1558,7 @@ mod tests {
             let n = band_width(i) as usize;
             if n > 1 {
                 let norm = l2(&res.x[off..off + n]);
-                assert!((norm - 1.0).abs() < 1e-9, "band {i} norm {norm}");
+                assert!((norm - 1.0).abs() < 1e-6, "band {i} norm {norm}");
             }
         }
         // The seed advanced (noise was drawn).
@@ -1519,6 +1613,6 @@ mod tests {
         assert_ne!(seed, 99, "noise must be drawn");
         assert!(x[1] != 0.0, "collapsed line must be filled");
         // Renormalized to unit norm.
-        assert!((l2(&x[0..2]) - 1.0).abs() < 1e-9);
+        assert!((l2(&x[0..2]) - 1.0).abs() < 1e-6);
     }
 }

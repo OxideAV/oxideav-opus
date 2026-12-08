@@ -19,6 +19,10 @@
 
 use oxideav_opus::OpusDecoder;
 
+/// [`snr_db`]'s value for identical signals: the windows below are
+/// bit-exact against the reference.
+const EXACT: f64 = 200.0;
+
 /// `(payload, recorded final range)` per capture entry; an empty
 /// payload is a lost packet.
 fn capture(bits: &[u8]) -> Vec<(Vec<u8>, u32)> {
@@ -105,23 +109,22 @@ fn window_snr(ours: &[Vec<i16>], want: &[i16], first: usize, range: std::ops::Ra
 fn celt_to_silk_switch_fill_matches_the_reference() {
     // Hard-CBR streams that drop from CELT-only (NB, 20 ms) to SILK-only
     // at packet 137 with no redundancy. Before the fill was the CELT
-    // concealment the switch frame sat at 22–24 dB (measured now: mono
-    // 69.7 dB, stereo 53.4 dB, limited by the 24th-order LPC fit's
-    // sensitivity to the two decoders' float differences).
+    // concealment the switch frame sat at 22–24 dB; with the CELT path
+    // in the listing's single precision the window is bit-exact.
     for (name, bits, expected, last, floor) in [
         (
             "mono",
             include_bytes!("fixtures/celt-to-silk-mono.bits").as_slice(),
             include_bytes!("fixtures/celt-to-silk-mono.expected48.pcm").as_slice(),
             139usize,
-            60.0,
+            EXACT,
         ),
         (
             "stereo",
             include_bytes!("fixtures/celt-to-silk-stereo.bits").as_slice(),
             include_bytes!("fixtures/celt-to-silk-stereo.expected48.pcm").as_slice(),
             138,
-            45.0,
+            EXACT,
         ),
     ] {
         let ours = decode(&capture(bits));
@@ -133,18 +136,17 @@ fn celt_to_silk_switch_fill_matches_the_reference() {
         let switch = window_snr(&ours, &want, first, 137..138);
         let after = window_snr(&ours, &want, first, 138..last + 1);
         eprintln!("{name}: before {before:.1} dB, switch {switch:.1} dB, after {after:.1} dB");
-        assert!(before >= 90.0, "{name}: before the switch {before:.1} dB");
+        assert!(before >= EXACT, "{name}: before the switch {before:.1} dB");
         assert!(switch >= floor, "{name}: switch frame {switch:.1} dB");
-        assert!(after >= 90.0, "{name}: after the switch {after:.1} dB");
+        assert!(after >= EXACT, "{name}: after the switch {after:.1} dB");
     }
 }
 
 #[test]
 fn celt_loss_follows_the_reference_concealment() {
     // 20 ms mono speech: packet 12 lost, then 15..=20 (four
-    // pitch-extended frames, then two noise frames). Measured: single
-    // 70.7 dB, run 73.9 dB, the frames after them 75.3 / 85.8 dB. The
-    // output-history extrapolation this replaced: 2–11 dB.
+    // pitch-extended frames, then two noise frames). Bit-exact (the
+    // output-history extrapolation this replaced: 2–11 dB).
     let ours = decode(&capture(include_bytes!("fixtures/loss-celt-burst.bits")));
     let want = pcm_i16(include_bytes!("fixtures/loss-celt-burst.expected48.pcm"));
     let first = 11;
@@ -159,18 +161,17 @@ fn celt_loss_follows_the_reference_concealment() {
         "speech: single {single:.1} dB, after {after_single:.1} dB, \
          run {run:.1} dB, after {after_run:.1} dB, window {whole:.1} dB"
     );
-    assert!(single >= 60.0, "single loss {single:.1} dB");
+    assert!(single >= EXACT, "single loss {single:.1} dB");
     assert!(
-        after_single >= 65.0,
+        after_single >= EXACT,
         "after the single loss {after_single:.1} dB"
     );
-    assert!(run >= 60.0, "loss run {run:.1} dB");
-    assert!(after_run >= 70.0, "after the loss run {after_run:.1} dB");
-    assert!(whole >= 60.0, "window {whole:.1} dB");
+    assert!(run >= EXACT, "loss run {run:.1} dB");
+    assert!(after_run >= EXACT, "after the loss run {after_run:.1} dB");
+    assert!(whole >= EXACT, "window {whole:.1} dB");
 
     // 5 ms stereo low-delay CELT: packet 30 lost, then 34..=39.
-    // Measured: single 71.5 dB, run 53.6 dB, after 90.0 dB (previously
-    // 22.3 / 0.1 / 7.4 dB).
+    // Bit-exact (previously 22.3 / 0.1 / 7.4 dB).
     let mut packets = capture(include_bytes!(
         "fixtures/conformance/cv12-lowdelay-cvbr.bit"
     ));
@@ -191,8 +192,8 @@ fn celt_loss_follows_the_reference_concealment() {
         "5 ms stereo: single {single:.1} dB, run {run:.1} dB, \
          after {after_run:.1} dB, window {whole:.1} dB"
     );
-    assert!(single >= 60.0, "5 ms single loss {single:.1} dB");
-    assert!(run >= 45.0, "5 ms loss run {run:.1} dB");
-    assert!(after_run >= 75.0, "5 ms after the run {after_run:.1} dB");
-    assert!(whole >= 50.0, "5 ms window {whole:.1} dB");
+    assert!(single >= EXACT, "5 ms single loss {single:.1} dB");
+    assert!(run >= EXACT, "5 ms loss run {run:.1} dB");
+    assert!(after_run >= EXACT, "5 ms after the run {after_run:.1} dB");
+    assert!(whole >= EXACT, "5 ms window {whole:.1} dB");
 }

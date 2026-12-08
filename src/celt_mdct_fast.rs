@@ -220,6 +220,11 @@ fn plan(n: usize) -> Option<&'static Plan> {
 /// Inverse kernel: `out[t] = Σ_k spec[k]·cos[(π/N)(t+1/2+N/2)(k+1/2)]`
 /// for `t < 2N`, `N = spec.len()` (unit scale). Returns `false`
 /// (leaving `out` untouched) when `N` is not an Opus block size.
+///
+/// The decoder synthesizes through the single-precision kernel of
+/// [`crate::celt_synth_f32`]; this double-precision inverse remains as
+/// the reference the forward transform is checked against.
+#[cfg(test)]
 pub(crate) fn imdct_unscaled(spec: &[f64], out: &mut [f64]) -> bool {
     let n = spec.len();
     let Some(plan) = plan(n) else {

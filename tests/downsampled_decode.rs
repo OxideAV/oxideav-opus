@@ -13,14 +13,18 @@
 //!   matrix (pass-through, fractional upsampling, and the AR2 +
 //!   decimating-FIR downsampling chains) reproduce the reference
 //!   sample-for-sample;
-//! * **CELT-only** streams at the float-noise floor — the reduced-rate
-//!   structure (spectrum zeroed above the output Nyquist before the
-//!   inverse MDCT, de-emphasis decimation at phase 0) matches the
-//!   reference construction, so only f64-vs-f32 arithmetic noise
-//!   remains;
+//! * **CELT-only** streams: the reduced-rate structure (spectrum
+//!   zeroed above the output Nyquist before the inverse MDCT,
+//!   de-emphasis decimation at phase 0) matches the reference
+//!   construction;
 //! * **Hybrid** streams and the **mode-switching** stream (§4.5
-//!   transitions, redundant-frame cross-laps) at the float-noise floor
-//!   on the reduced-rate timeline.
+//!   transitions, redundant-frame cross-laps) on the reduced-rate
+//!   timeline.
+//!
+//! The CELT path follows the listing's float build bit for bit; these
+//! reference decodes come from a build whose float rounding differs in
+//! isolated samples, which sets the floors of the CELT-bearing gates
+//! (110-122 dB measured; `mode-switching` at 8 kHz is bit-exact).
 //!
 //! The Ogg page walker mirrors `silk_fixture_decode.rs` — test-only
 //! fixture-loading scaffolding, not crate surface.
@@ -206,7 +210,7 @@ fn celt_low_latency_at_12k_hits_the_float_floor() {
         include_bytes!("fixtures/celt-2.5ms-low-latency.expected12000.pcm"),
         12_000,
         2,
-        80.0,
+        110.0,
     );
 }
 
@@ -219,7 +223,7 @@ fn celt_fb_stereo_at_24k_hits_the_float_floor() {
         include_bytes!("fixtures/celt-fb-stereo-128kbps.expected24000.pcm"),
         24_000,
         2,
-        95.0,
+        105.0,
     );
 }
 
@@ -235,7 +239,7 @@ fn hybrid_fb_mono_at_16k_keeps_the_reference_timeline() {
         include_bytes!("fixtures/hybrid-fb-mono-28kbps.expected16000.pcm"),
         16_000,
         1,
-        65.0,
+        115.0,
     );
 }
 
@@ -248,7 +252,7 @@ fn hybrid_fb_mono_at_24k_hits_the_float_floor() {
         include_bytes!("fixtures/hybrid-fb-mono-28kbps.expected24000.pcm"),
         24_000,
         1,
-        65.0,
+        115.0,
     );
 }
 
@@ -261,7 +265,7 @@ fn mode_switching_at_24k_hits_the_float_floor() {
         include_bytes!("fixtures/mode-switching.expected24000.pcm"),
         24_000,
         1,
-        95.0,
+        105.0,
     );
 }
 
@@ -274,7 +278,7 @@ fn mode_switching_at_8k_stays_coherent() {
         include_bytes!("fixtures/mode-switching.expected8000.pcm"),
         8_000,
         1,
-        95.0,
+        f64::INFINITY,
     );
 }
 

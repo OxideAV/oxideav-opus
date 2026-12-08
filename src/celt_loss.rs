@@ -24,7 +24,7 @@
 //!   from the fifth concealed frame on: unit-norm LCG noise per band,
 //!   scaled to decaying (or, later, background) band energies and run
 //!   through the inverse MDCT. That branch lives in the decoder;
-//!   [`noise_band`] draws one band.
+//!   [`noise_band`] draws one band at unit norm.
 //!
 //! All arithmetic is on the decoder's signal scale (±32768 full
 //! scale), as in the listing's floating-point build.
@@ -363,14 +363,20 @@ pub fn extend_channel(
 }
 
 /// One band of the noise branch: `out.len()` LCG draws advancing
-/// `seed` (the top 12 bits, signed). Returns their energy; the caller
-/// scales the band to unit norm times its gain.
-pub fn noise_band(seed: &mut u32, out: &mut [f64]) -> f64 {
-    let mut energy = 0.0f64;
+/// `seed` (the top 12 bits, signed), renormalised to unit L2 norm in
+/// single precision the way the listing's float build does it (the
+/// energy summed from a tiny floor, then one reciprocal square root).
+/// Returns the energy of the raw draws.
+pub fn noise_band(seed: &mut u32, out: &mut [f32]) -> f32 {
+    let mut energy = 1e-15f32;
     for v in out.iter_mut() {
         *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        *v = f64::from((*seed as i32) >> 20);
+        *v = ((*seed as i32) >> 20) as f32;
         energy += *v * *v;
+    }
+    let g = 1.0f32 / energy.sqrt();
+    for v in out.iter_mut() {
+        *v *= g;
     }
     energy
 }
@@ -425,10 +431,11 @@ mod tests {
     #[test]
     fn noise_band_reports_its_energy() {
         let mut seed = 12345u32;
-        let mut band = [0.0f64; 16];
+        let mut band = [0.0f32; 16];
         let energy = noise_band(&mut seed, &mut band);
-        let e: f64 = band.iter().map(|v| v * v).sum();
-        assert!(e > 0.0 && (e - energy).abs() < 1e-9 * e);
+        assert!(energy > 1.0);
+        let e: f32 = band.iter().map(|v| v * v).sum();
+        assert!((e - 1.0).abs() < 1e-5, "unit norm, got {e}");
         assert_ne!(seed, 12345);
     }
 }

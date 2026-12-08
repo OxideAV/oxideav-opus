@@ -253,10 +253,17 @@ fn snr_db(reference: &[i16], got: &[i16]) -> f64 {
 ///   difference sitting in the first SILK / Hybrid frame after CELT.
 #[test]
 fn waveform_matches_the_rfc8251_reference() {
-    const SILK_ONLY: [&str; 5] = [
+    // The decode follows the listing's float build bit for bit; these
+    // `.dec` files come from a build of the listing whose float
+    // rounding differs in a few dozen isolated samples of the CELT
+    // vectors (the canonical x86-64 build's decodes match ours
+    // exactly), hence the floor for those.
+    const EXACT: [&str; 7] = [
         "cv03-silk-nb-modes",
         "cv04-silk-mb-modes",
         "cv05-silk-wb-modes",
+        "cv06-hybrid-swb-modes",
+        "cv08-voip-sweep",
         "cv10-voip-mono-fec-dtx",
         "cv11-audio-cbr-lowrate",
     ];
@@ -269,10 +276,10 @@ fn waveform_matches_the_rfc8251_reference() {
         let pcm = decode_hard_clipped(&parse_capture(&raw));
         let snr = snr_db(&reference, &pcm);
         eprintln!("{name}: {snr:.1} dB");
-        if SILK_ONLY.contains(&name) {
-            assert!(pcm == reference, "{name}: SILK-only decode not bit-exact");
+        if EXACT.contains(&name) {
+            assert!(pcm == reference, "{name}: decode not bit-exact");
         } else {
-            assert!(snr >= 80.0, "{name}: {snr:.1} dB against the reference");
+            assert!(snr >= 100.0, "{name}: {snr:.1} dB against the reference");
         }
     }
 
@@ -284,7 +291,7 @@ fn waveform_matches_the_rfc8251_reference() {
     let snr = snr_db(&reference, &pcm);
     eprintln!("rfc8251-stereo-switch: {snr:.1} dB");
     assert!(
-        snr >= 80.0,
+        pcm == reference,
         "stereo switch: {snr:.1} dB against the reference"
     );
 }

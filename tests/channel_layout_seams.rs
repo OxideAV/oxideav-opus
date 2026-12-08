@@ -16,13 +16,13 @@
 //!
 //! | capture, output | per packet + `into_channels` | fixed layout |
 //! | --- | --- | --- |
-//! | CELT seams, stereo | 898 LSB / 28.4 dB | 1 LSB / 101.7 dB |
+//! | CELT seams, stereo | 898 LSB / 28.4 dB | bit-exact |
 //! | Hybrid seams, stereo | 2331 LSB / 27.7 dB | bit-exact |
-//! | SILK seams, stereo | 18 LSB / 70.4 dB | 1 LSB / 85.0 dB |
-//! | CELT seams, mono | 1 LSB / 82.9 dB | 1 LSB / 103.4 dB |
+//! | SILK seams, stereo | 18 LSB / 70.6 dB | bit-exact |
+//! | CELT seams, mono | 1 LSB / 83.1 dB | bit-exact |
 //! | Hybrid seams, mono | 2 LSB / 77.7 dB | bit-exact |
-//! | SILK seams, mono | 1 LSB / 64.9 dB | 1 LSB / 82.5 dB |
-//! | `cv01` mono run lost, stereo | 464 LSB / 48.3 dB | 3 LSB / 88.6 dB |
+//! | SILK seams, mono | 1 LSB / 65.0 dB | bit-exact |
+//! | `cv01` mono run lost, stereo | 464 LSB / 48.3 dB | bit-exact |
 //!
 //! With a mono output a stereo packet folds down the way the reference
 //! mono decoder folds it (CELT: the averaged spectrum through the one
@@ -153,8 +153,7 @@ fn stereo_output_matches_the_reference_across_mono_packets() {
             "{name}: fixed stereo {max} LSB / {snr:.1} dB; \
              per packet {old_max} LSB / {old_snr:.1} dB"
         );
-        assert!(max <= 1, "{name}: {max} LSB off the reference");
-        assert!(snr >= 80.0, "{name}: {snr:.1} dB");
+        assert_eq!(max, 0, "{name}: {max} LSB off the reference ({snr:.1} dB)");
 
         // Before the first seam the two decodes are the same stream.
         assert_eq!(window(&fixed, 0..6), window(&old, 0..6), "{name}");
@@ -178,8 +177,7 @@ fn mono_output_matches_the_reference_across_stereo_packets() {
             "{name}: fixed mono {max} LSB / {snr:.1} dB; \
              per packet averaged {old_max} LSB / {old_snr:.1} dB"
         );
-        assert!(max <= 1, "{name}: {max} LSB off the reference");
-        assert!(snr >= 75.0, "{name}: {snr:.1} dB");
+        assert_eq!(max, 0, "{name}: {max} LSB off the reference ({snr:.1} dB)");
     }
 }
 
@@ -206,10 +204,8 @@ fn stereo_output_conceals_mono_runs_like_the_reference() {
         "cv01 loss: fixed stereo {max} LSB / {snr:.1} dB (lost run {run_max} LSB / \
          {run_snr:.1} dB); per packet {old_max} LSB / {old_snr:.1} dB"
     );
-    assert!(snr >= 80.0, "window {snr:.1} dB");
-    assert!(max <= 4, "window {max} LSB");
-    // The concealment fades out, hence the lower SNR at the same error.
-    assert!(run_snr >= 60.0, "lost run {run_snr:.1} dB");
+    assert_eq!(max, 0, "window {max} LSB ({snr:.1} dB)");
+    assert_eq!(run_max, 0, "lost run {run_max} LSB ({run_snr:.1} dB)");
 }
 
 /// A stream whose packets all match the fixed layout decodes exactly as

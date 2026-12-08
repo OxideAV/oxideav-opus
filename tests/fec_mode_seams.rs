@@ -23,9 +23,9 @@
 //! | `fec-lbrr-stereo-side` | Hybrid stereo → SILK stereo, mid-only LBRR, stereo output | the side channel the previous frame coded is concealed, not muted |
 //!
 //! Before, all but `fec-hybrid-bandwidth` (50 dB) and `fec-lbrr-hybrid`
-//! (47 dB) scored 3-12 dB over these windows. The SILK-only parts are
-//! bit-exact; what is left is the CELT agreement floor (the reference
-//! decoder is the float build).
+//! (47 dB) scored 3-12 dB over these windows. With the CELT layer, the
+//! layer sum and the §4.5 cross-fades in the reference's single
+//! precision, every window is bit-exact.
 
 use oxideav_opus::{ChannelMapping, FecDecodeStatus, OpusDecoder};
 
@@ -143,14 +143,14 @@ fn celt_to_stereo_silk_carrier_without_lbrr() {
         7,
     );
     assert_eq!(st, [FecDecodeStatus::NoLbrr]);
-    // Measured 87.2 dB / 1 LSB (2.9 dB before: the gap was concealed as
-    // CELT, and the SILK decode started without the loss bookkeeping).
+    // 2.9 dB before: the gap was concealed as CELT, and the SILK
+    // decode started without the loss bookkeeping.
     check(
         "CELT -> SILK stereo, no LBRR",
         include_bytes!("fixtures/fec-celt-to-silk-stereo.expected24.pcm"),
         &got,
-        80.0,
-        2,
+        f64::INFINITY,
+        0,
     );
 }
 
@@ -165,17 +165,15 @@ fn hybrid_to_celt_carrier() {
         7,
     );
     assert_eq!(st, [FecDecodeStatus::NotSilk]);
-    // Measured 72.2 dB / 4 LSB (4.6 dB before; 83.8 dB with the CELT
-    // concealment's LPC fit in double precision). The listing fits the
-    // full 24th order in single precision here, an ill-conditioned
-    // solve whose rounding follows the (double precision) history
-    // differences rather than the listing's own rounding.
+    // 4.6 dB before. The listing fits the full 24th order in single
+    // precision here, an ill-conditioned solve: it follows the
+    // listing only on the listing's own (single precision) history.
     check(
         "Hybrid -> CELT",
         include_bytes!("fixtures/fec-hybrid-to-celt.expected24.pcm"),
         &got,
-        68.0,
-        6,
+        f64::INFINITY,
+        0,
     );
 }
 
@@ -190,13 +188,13 @@ fn celt_to_hybrid_carrier_without_lbrr() {
         7,
     );
     assert_eq!(st, [FecDecodeStatus::NoLbrr]);
-    // Measured 87.1 dB / 1 LSB (4.8 dB before).
+    // 4.8 dB before.
     check(
         "CELT -> Hybrid, no LBRR",
         include_bytes!("fixtures/fec-celt-to-hybrid.expected48.pcm"),
         &got,
-        80.0,
-        2,
+        f64::INFINITY,
+        0,
     );
 }
 
@@ -232,14 +230,14 @@ fn hybrid_carrier_of_another_bandwidth_without_lbrr() {
         7,
     );
     assert_eq!(st, [FecDecodeStatus::NoLbrr]);
-    // Measured 102.1 dB / 1 LSB (49.6 dB before: the CELT layer
-    // concealed the last decoded frame's bands).
+    // 49.6 dB before: the CELT layer concealed the last decoded
+    // frame's bands.
     check(
         "Hybrid FB -> SWB, no LBRR",
         include_bytes!("fixtures/fec-hybrid-bandwidth.expected48.pcm"),
         &got,
-        95.0,
-        2,
+        f64::INFINITY,
+        0,
     );
 }
 
@@ -254,13 +252,13 @@ fn recovered_hybrid_frame_carries_the_celt_concealment() {
         7,
     );
     assert_eq!(st, [FecDecodeStatus::Recovered]);
-    // Measured 105.2 dB / 1 LSB (47.3 dB before).
+    // 47.3 dB before.
     check(
         "Hybrid with LBRR",
         include_bytes!("fixtures/fec-lbrr-hybrid.expected48.pcm"),
         &got,
-        95.0,
-        2,
+        f64::INFINITY,
+        0,
     );
 }
 
@@ -275,15 +273,13 @@ fn recovery_after_celt_takes_the_transition() {
         11,
     );
     assert_eq!(st, [FecDecodeStatus::Recovered]);
-    // Measured 68.7 dB / 5 LSB, all of it in the 5 ms CELT transition
-    // fill; the SILK part is exact (11.9 dB before: no SILK reset, no
-    // fill).
+    // 11.9 dB before: no SILK reset, no fill.
     check(
         "CELT -> SILK with LBRR",
         include_bytes!("fixtures/fec-lbrr-celt-to-silk.expected16.pcm"),
         &got,
-        62.0,
-        8,
+        f64::INFINITY,
+        0,
     );
 }
 

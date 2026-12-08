@@ -387,7 +387,7 @@ pub(crate) fn decode_celt_frame_with(
         for row in state.old_band_e.iter_mut().take(c) {
             let q2 = rd.dec_bits(alloc.fine_bits[i] as u32) as f64;
             let offset = (q2 + 0.5) / f64::from(1u32 << alloc.fine_bits[i]) - 0.5;
-            row[i] += offset;
+            row[i] = f64::from(row[i] as f32 + offset as f32);
         }
     }
 
@@ -432,7 +432,7 @@ pub(crate) fn decode_celt_frame_with(
                     for row in state.old_band_e.iter_mut().take(c) {
                         let q2 = rd.dec_bits(1) as f64;
                         let offset = (q2 - 0.5) / f64::from(1u32 << (alloc.fine_bits[i] + 1));
-                        row[i] += offset;
+                        row[i] = f64::from(row[i] as f32 + offset as f32);
                         bits_left -= 1;
                     }
                 }
@@ -465,8 +465,10 @@ pub(crate) fn decode_celt_frame_with(
     let mut band_gain = [[0.0f64; CELT_NUM_BANDS]; 2];
     for (ch, row) in band_gain.iter_mut().enumerate().take(c) {
         for (i, g) in row.iter_mut().enumerate().take(end).skip(start) {
-            let lg = (state.old_band_e[ch][i] + e_mean(i).unwrap_or(0.0)).min(32.0);
-            *g = lg.exp2();
+            // The listing's float build: single-precision sum and
+            // cap, the power of two in double, rounded to single.
+            let lg = (state.old_band_e[ch][i] as f32 + e_mean(i).unwrap_or(0.0) as f32).min(32.0);
+            *g = f64::from((std::f64::consts::LN_2 * f64::from(lg)).exp() as f32);
         }
     }
 
@@ -498,12 +500,12 @@ fn unquant_coarse_energy(
 ) {
     let mode = EnergyPredictionMode::from_intra_flag(intra);
     let (coef, beta) = if intra {
-        (0.0, BETA_INTRA)
+        (0.0f32, BETA_INTRA as f32)
     } else {
-        (PRED_COEF[lm as usize], BETA_COEF[lm as usize])
+        (PRED_COEF[lm as usize] as f32, BETA_COEF[lm as usize] as f32)
     };
     let budget = (frame_bytes as u32) * 8;
-    let mut prev = [0.0f64; 2];
+    let mut prev = [0.0f32; 2];
 
     for i in start..end {
         for (row, prev_c) in state
@@ -525,10 +527,12 @@ fn unquant_coarse_energy(
             } else {
                 -1
             };
-            let q = f64::from(qi);
-            let old = row[i].max(crate::celt_coarse_energy::PREV_ENERGY_FLOOR);
-            row[i] = coef * old + *prev_c + q;
-            *prev_c += q - beta * q;
+            // Single precision in the listing's float-build order (the
+            // state holds single-precision values).
+            let q = qi as f32;
+            let old = (row[i] as f32).max(crate::celt_coarse_energy::PREV_ENERGY_FLOOR as f32);
+            row[i] = f64::from(coef * old + *prev_c + q);
+            *prev_c = *prev_c + q - beta * q;
         }
     }
 }

@@ -829,7 +829,12 @@ impl OpusDecoder {
     /// [`Error::MalformedPacket`] for any §3.2 framing violation.
     pub fn decode_packet(&mut self, packet: &[u8]) -> Result<DecodedAudio, Error> {
         let parsed = OpusPacket::parse(packet)?;
-        self.decode_parsed_packet(parsed)
+        let own = self.own_twin();
+        let out = self.decode_parsed_packet(parsed);
+        if own {
+            self.flt = None;
+        }
+        out
     }
 
     /// Decode one complete Opus packet that uses RFC 6716 Appendix-B
@@ -839,7 +844,12 @@ impl OpusDecoder {
     /// frame slices are recovered from the packet bytes.
     pub fn decode_self_delimited_packet(&mut self, packet: &[u8]) -> Result<DecodedAudio, Error> {
         let parsed = crate::framing_self_delim::parse_self_delimited(packet)?.packet;
-        self.decode_parsed_packet(parsed)
+        let own = self.own_twin();
+        let out = self.decode_parsed_packet(parsed);
+        if own {
+            self.flt = None;
+        }
+        out
     }
 
     /// [`Self::decode_packet`] with floating-point output: the same
@@ -1125,6 +1135,15 @@ impl OpusDecoder {
     /// fully received stream must not route through PLC (they either
     /// need no treatment or carry §4.5.1 redundancy).
     pub fn conceal_loss(&mut self) -> DecodedAudio {
+        let own = self.own_twin();
+        let out = self.conceal_loss_inner();
+        if own {
+            self.flt = None;
+        }
+        out
+    }
+
+    fn conceal_loss_inner(&mut self) -> DecodedAudio {
         self.final_range = 0;
         if let Some((carrier, frames)) = self.fec_carrier.take() {
             let mut pcm = Vec::new();
@@ -1290,6 +1309,38 @@ impl OpusDecoder {
         apply_transition_fill(&mut pcm[start..], &fill.pcm, channels, ds);
         if let (Some(flt), Some(fill)) = (self.flt.as_mut(), fill.flt.as_ref()) {
             apply_transition_fill(&mut flt[start..], fill, channels, ds);
+            let span = (2 * (crate::celt_mdct_window::CELT_OVERLAP_48K / ds) * channels)
+                .min(pcm.len() - start);
+            self.pcm_from_twin(pcm, start, span);
+        }
+    }
+
+    /// Whether the float twin runs alongside an i16 decode: with hard
+    /// clipping the i16 output is the listing's (round half up after
+    /// saturation, no soft clip), so the §4.5 stitching stages, which
+    /// the listing computes on the unquantised signals, re-derive their
+    /// i16 samples from the twin.
+    fn own_twin(&mut self) -> bool {
+        let own = self.flt.is_none() && self.hard_clip;
+        if own {
+            self.flt = Some(Vec::new());
+        }
+        own
+    }
+
+    /// Re-derive `pcm[start..start + len]` from the float twin (hard
+    /// clipping only), as the listing rounds its float output.
+    fn pcm_from_twin(&self, pcm: &mut [i16], start: usize, len: usize) {
+        if !self.hard_clip {
+            return;
+        }
+        if let Some(flt) = self.flt.as_ref() {
+            for (o, &f) in pcm[start..start + len]
+                .iter_mut()
+                .zip(&flt[start..start + len])
+            {
+                *o = crate::celt_synth_f32::to_i16_round(f);
+            }
         }
     }
 
@@ -1306,7 +1357,7 @@ impl OpusDecoder {
         let synth = self.celt_synth.as_mut()?;
         let n = output_samples_per_channel(25);
         synth.set_geometry(channels, n);
-        let freq = vec![0.0f64; channels * n];
+        let freq = vec![0.0f32; channels * n];
         let mut out48 = vec![0i32; channels * n];
         let mut flt48 = want_float.then(|| vec![0f32; channels * n]);
         synth.synthesize_frame_dual(&freq, 1, None, &mut out48, flt48.as_deref_mut());
@@ -1358,6 +1409,8 @@ impl OpusDecoder {
                     add_into_head(&mut flt[start..], &f);
                 }
             }
+            let span = flush.pcm.len().min(pcm.len() - start);
+            self.pcm_from_twin(pcm, start, span);
         }
     }
 
@@ -1383,6 +1436,18 @@ impl OpusDecoder {
                 }
             };
             apply_redundancy_cross_lap(&mut flt[start..], red_f, channels, position, ds);
+            let half = (crate::celt_mdct_window::CELT_OVERLAP_48K / ds) * channels;
+            let region = pcm.len() - start;
+            if red.pcm.len() >= 2 * half && region >= 2 * half && channels > 0 {
+                match position {
+                    crate::celt_redundancy::RedundancyPosition::Beginning => {
+                        self.pcm_from_twin(pcm, start, 2 * half);
+                    }
+                    crate::celt_redundancy::RedundancyPosition::End => {
+                        self.pcm_from_twin(pcm, pcm.len() - half, half);
+                    }
+                }
+            }
         }
     }
 
@@ -2297,12 +2362,12 @@ impl OpusDecoder {
         }
         synth.set_geometry(channels, n);
         let mut celt_pcm = vec![0i32; channels * n];
-        let mut celt_flt = flt.as_ref().map(|_| vec![0f32; channels * n]);
+        let mut celt_flt = vec![0f32; channels * n];
         if start == 0 && self.celt_loss_count < 5 {
             synth.conceal_pitch_dual(
                 self.celt_loss_count == 0,
                 &mut celt_pcm,
-                celt_flt.as_deref_mut(),
+                Some(&mut celt_flt),
             );
         } else {
             let all = crate::celt_band_layout::CELT_NUM_BANDS;
@@ -2310,11 +2375,15 @@ impl OpusDecoder {
             // From the fifth concealed frame on the level is the
             // background estimate and the energy memory stands still.
             let settled = self.celt_loss_count >= 5;
-            let decay = if self.celt_loss_count == 0 { 1.5 } else { 0.5 };
+            let decay = if self.celt_loss_count == 0 {
+                1.5f32
+            } else {
+                0.5
+            };
             // Bins above the output Nyquist stay silent at a reduced
             // output rate.
             let bound = n / ds;
-            let mut freq = vec![0.0f64; channels * n];
+            let mut freq = vec![0.0f32; channels * n];
             let mut seed = energy.rng;
             for c in 0..channels {
                 // The noise generator runs over every band up to the
@@ -2326,40 +2395,41 @@ impl OpusDecoder {
                         let level = if settled {
                             self.celt_background[c][band]
                         } else {
-                            energy.old_band_e[c][band] -= decay;
+                            energy.old_band_e[c][band] =
+                                f64::from(energy.old_band_e[c][band] as f32 - decay);
                             energy.old_band_e[c][band]
                         };
-                        (level + crate::celt_coarse_energy::e_mean(band).unwrap_or(0.0))
-                            .min(32.0)
-                            .exp2()
+                        celt_band_amp(level, band)
                     };
                     let off = m * crate::celt_rate_alloc::band_edge(band) as usize;
                     let len = m * crate::celt_rate_alloc::band_width(band) as usize;
                     let slot = &mut freq[c * n + off..c * n + off + len];
-                    let norm = crate::celt_loss::noise_band(&mut seed, slot);
-                    let scale = if norm > 0.0 { gain / norm.sqrt() } else { 0.0 };
+                    crate::celt_loss::noise_band(&mut seed, slot);
                     for (j, v) in slot.iter_mut().enumerate() {
-                        *v = if off + j < bound { *v * scale } else { 0.0 };
+                        *v = if off + j < bound { *v * gain } else { 0.0 };
                     }
                 }
             }
             energy.rng = seed;
-            synth.synthesize_noise_dual(&freq, &mut celt_pcm, celt_flt.as_deref_mut());
+            synth.synthesize_noise_dual(&freq, &mut celt_pcm, Some(&mut celt_flt));
         }
         self.celt_loss_count += 1;
         let per_channel = out.len() / channels.max(1);
-        if let (Some(flt), Some(celt_flt)) = (flt, celt_flt.as_ref()) {
+        if let Some(flt) = flt {
             for i in 0..per_channel {
                 for c in 0..channels {
                     flt[i * channels + c] += celt_flt[i * ds * channels + c];
                 }
             }
         }
+        // As in the listing's float build, the layers sum in single
+        // precision before the rounding.
         let mut sum = vec![0i32; out.len()];
         for i in 0..per_channel {
             for c in 0..channels {
                 let k = i * channels + c;
-                sum[k] = i32::from(out[k]) + celt_pcm[i * ds * channels + c];
+                let v = celt_flt[i * ds * channels + c] + f32::from(out[k]);
+                sum[k] = crate::celt_synth_f32::to_i32_round(v);
             }
         }
         self.clip_into(&sum, out, channels);
@@ -2541,6 +2611,34 @@ impl OpusDecoder {
     /// of the carrier's bands (on the reset state when the mode change
     /// reset it); the transition `fill` joins the head.
     fn fec_finish_frame(
+        &mut self,
+        routing: &OpusFrameRouting,
+        fill: Option<DualPcm>,
+        out: &mut [i16],
+        flt: Option<&mut Vec<f32>>,
+    ) {
+        // With hard clipping the i16 output is the listing's rounding of
+        // its single-precision signal: stitch on the float twin (a local
+        // one of `out` when none runs) and re-derive `out` from it.
+        if !self.hard_clip {
+            self.fec_finish_frame_with(routing, fill, out, flt);
+            return;
+        }
+        let mut local = Vec::new();
+        let twin = match flt {
+            Some(f) => f,
+            None => {
+                local.extend(out.iter().map(|&v| f32::from(v)));
+                &mut local
+            }
+        };
+        self.fec_finish_frame_with(routing, fill, out, Some(&mut *twin));
+        for (o, &f) in out.iter_mut().zip(twin.iter()) {
+            *o = crate::celt_synth_f32::to_i16_round(f);
+        }
+    }
+
+    fn fec_finish_frame_with(
         &mut self,
         routing: &OpusFrameRouting,
         fill: Option<DualPcm>,
@@ -2739,13 +2837,13 @@ impl OpusDecoder {
             self.phase_inversion_disabled,
         );
         if !rd.has_error() {
-            let rise = 0.001 * f64::from(1u32 << lm);
+            let rise = (1u32 << lm) as f32 * 0.001f32;
             let mono = stream_channels == 1;
             for (c, row) in self.celt_background.iter_mut().enumerate() {
                 let src = if mono { 0 } else { c };
                 for (bg, &e) in row.iter_mut().zip(energy.old_band_e[src].iter()) {
                     if !out.transient {
-                        *bg = (*bg + rise).min(e);
+                        *bg = f64::from((*bg as f32 + rise).min(e as f32));
                     }
                 }
             }
@@ -2762,7 +2860,7 @@ impl OpusDecoder {
         // inverse MDCT: `bound = min(coded end, N/downsample)` bins.
         let m = 1usize << lm;
         let bound = n / self.downsample();
-        let mut freq = vec![0.0f64; stream_channels * n];
+        let mut freq = vec![0.0f32; stream_channels * n];
         for c in 0..stream_channels {
             for band in 0..end {
                 let gain = out.band_gain[c][band];
@@ -2770,7 +2868,7 @@ impl OpusDecoder {
                 let len = (m * crate::celt_rate_alloc::band_width(band) as usize)
                     .min(bound.saturating_sub(off));
                 for j in 0..len {
-                    freq[c * n + off + j] = gain * out.x[c * out.plane + off + j];
+                    freq[c * n + off + j] = (gain as f32) * (out.x[c * out.plane + off + j] as f32);
                 }
             }
         }
@@ -2860,6 +2958,15 @@ impl OpusDecoder {
     /// [`Error::MalformedPacket`] for a §3.2 framing violation in the
     /// carrier packet.
     pub fn decode_packet_fec(&mut self, packet: &[u8]) -> Result<FecRecovered, Error> {
+        let own = self.own_twin();
+        let out = self.decode_packet_fec_inner(packet);
+        if own {
+            self.flt = None;
+        }
+        out
+    }
+
+    fn decode_packet_fec_inner(&mut self, packet: &[u8]) -> Result<FecRecovered, Error> {
         self.fec_carrier = None;
         let parsed = OpusPacket::parse(packet)?;
         let routing = OpusFrameRouting::from_toc(parsed.toc);
@@ -3511,13 +3618,13 @@ impl OpusDecoder {
             self.phase_inversion_disabled,
         );
         if !rd.has_error() {
-            let rise = 0.001 * f64::from(1u32 << lm);
+            let rise = (1u32 << lm) as f32 * 0.001f32;
             let mono = stream_channels == 1;
             for (c, row) in self.celt_background.iter_mut().enumerate() {
                 let src = if mono { 0 } else { c };
                 for (bg, &e) in row.iter_mut().zip(energy.old_band_e[src].iter()) {
                     if !out.transient {
-                        *bg = (*bg + rise).min(e);
+                        *bg = f64::from((*bg as f32 + rise).min(e as f32));
                     }
                 }
             }
@@ -3548,7 +3655,7 @@ impl OpusDecoder {
 
         let m = 1usize << lm;
         let bound = n / self.downsample();
-        let mut freq = vec![0.0f64; stream_channels * n];
+        let mut freq = vec![0.0f32; stream_channels * n];
         for c in 0..stream_channels {
             for band in crate::celt_band_layout::HYBRID_FIRST_CODED_BAND..end {
                 let gain = out.band_gain[c][band];
@@ -3556,7 +3663,7 @@ impl OpusDecoder {
                 let len = (m * crate::celt_rate_alloc::band_width(band) as usize)
                     .min(bound.saturating_sub(off));
                 for j in 0..len {
-                    freq[c * n + off + j] = gain * out.x[c * out.plane + off + j];
+                    freq[c * n + off + j] = (gain as f32) * (out.x[c * out.plane + off + j] as f32);
                 }
             }
         }
@@ -3564,19 +3671,20 @@ impl OpusDecoder {
         let blocks = if out.transient { m } else { 1 };
         let synth = self.celt_synth.as_mut().expect("state built above");
         let mut celt_pcm = vec![0i32; channels * n];
-        let mut celt_flt = self.flt.as_ref().map(|_| vec![0f32; channels * n]);
+        let mut celt_flt = vec![0f32; channels * n];
         synth.synthesize_frame_dual(
             &freq,
             blocks,
             out.post_filter,
             &mut celt_pcm,
-            celt_flt.as_deref_mut(),
+            Some(&mut celt_flt),
         );
 
         // §4.4: the layer outputs sum on the output-rate timeline, then
         // convert to 16 bits through the soft clipper (saturating when
         // it is off); at a reduced rate the CELT layer contributes its
-        // decimated samples.
+        // decimated samples. As in the listing's float build, the sum
+        // is taken in single precision before the rounding.
         {
             let ds = self.downsample();
             let region = &mut pcm[pcm_start..pcm_start + per_channel * channels];
@@ -3584,13 +3692,14 @@ impl OpusDecoder {
             for i in 0..per_channel {
                 for c in 0..channels {
                     let k = i * channels + c;
-                    sum[k] = i32::from(region[k]) + celt_pcm[i * ds * channels + c];
+                    let v = celt_flt[i * ds * channels + c] + f32::from(region[k]);
+                    sum[k] = crate::celt_synth_f32::to_i32_round(v);
                 }
             }
             self.clip_into(&sum, region, channels);
             // The float twin sums the unquantised CELT layer onto the
             // (exact) SILK layer, with no rounding or clipping.
-            if let (Some(flt), Some(celt_flt)) = (self.flt.as_mut(), celt_flt.as_ref()) {
+            if let Some(flt) = self.flt.as_mut() {
                 for i in 0..per_channel {
                     for c in 0..channels {
                         flt[pcm_start + i * channels + c] += celt_flt[i * ds * channels + c];
@@ -3687,13 +3796,13 @@ impl OpusDecoder {
             self.phase_inversion_disabled,
         );
         if !rd.has_error() {
-            let rise = 0.001 * f64::from(1u32 << lm);
+            let rise = (1u32 << lm) as f32 * 0.001f32;
             let mono = stream_channels == 1;
             for (c, row) in self.celt_background.iter_mut().enumerate() {
                 let src = if mono { 0 } else { c };
                 for (bg, &e) in row.iter_mut().zip(energy.old_band_e[src].iter()) {
                     if !out.transient {
-                        *bg = (*bg + rise).min(e);
+                        *bg = f64::from((*bg as f32 + rise).min(e as f32));
                     }
                 }
             }
@@ -3706,7 +3815,7 @@ impl OpusDecoder {
 
         let m = 1usize << lm;
         let bound = n / self.downsample();
-        let mut freq = vec![0.0f64; stream_channels * n];
+        let mut freq = vec![0.0f32; stream_channels * n];
         for c in 0..stream_channels {
             for band in 0..end {
                 let gain = out.band_gain[c][band];
@@ -3714,7 +3823,7 @@ impl OpusDecoder {
                 let len = (m * crate::celt_rate_alloc::band_width(band) as usize)
                     .min(bound.saturating_sub(off));
                 for j in 0..len {
-                    freq[c * n + off + j] = gain * out.x[c * out.plane + off + j];
+                    freq[c * n + off + j] = (gain as f32) * (out.x[c * out.plane + off + j] as f32);
                 }
             }
         }
@@ -3782,7 +3891,7 @@ fn apply_redundancy_cross_lap<T: OutSample>(
     position: crate::celt_redundancy::RedundancyPosition,
     downsample: usize,
 ) {
-    use crate::celt_mdct_window::{CELT_OVERLAP_48K, celt_overlap_window};
+    use crate::celt_mdct_window::CELT_OVERLAP_48K;
 
     // 2.5 ms at the output rate; the power-complementary window is
     // sampled on the 48 kHz grid at stride `downsample` (the
@@ -3792,7 +3901,7 @@ fn apply_redundancy_cross_lap<T: OutSample>(
     if red.len() < 2 * half || region.len() < 2 * half || channels == 0 {
         return;
     }
-    let window = celt_overlap_window();
+    let window = &crate::celt_synth_f32::WINDOW120;
     // a fades in under f, b fades out under 1 - f.
     let mix = T::mix;
     match position {
@@ -3838,13 +3947,14 @@ fn add_into_head<T: OutSample>(region: &mut [T], add: &[T]) {
 /// amplitude scale, never rounded or clamped).
 trait OutSample: Copy {
     /// `fade_in · f + fade_out · (1 − f)`.
-    fn mix(fade_in: Self, fade_out: Self, f: f64) -> Self;
+    fn mix(fade_in: Self, fade_out: Self, f: f32) -> Self;
     /// `a + b`.
     fn add(a: Self, b: Self) -> Self;
 }
 
 impl OutSample for i16 {
-    fn mix(fade_in: i16, fade_out: i16, f: f64) -> i16 {
+    fn mix(fade_in: i16, fade_out: i16, f: f32) -> i16 {
+        let f = f64::from(f);
         (f64::from(fade_in) * f + f64::from(fade_out) * (1.0 - f))
             .round()
             .clamp(-32768.0, 32767.0) as i16
@@ -3855,8 +3965,9 @@ impl OutSample for i16 {
 }
 
 impl OutSample for f32 {
-    fn mix(fade_in: f32, fade_out: f32, f: f64) -> f32 {
-        (f64::from(fade_in) * f + f64::from(fade_out) * (1.0 - f)) as f32
+    /// The listing's `smooth_fade` arithmetic (single precision).
+    fn mix(fade_in: f32, fade_out: f32, f: f32) -> f32 {
+        f * fade_in + (1.0 - f) * fade_out
     }
     fn add(a: f32, b: f32) -> f32 {
         a + b
@@ -3894,7 +4005,7 @@ fn apply_transition_fill<T: OutSample>(
     channels: usize,
     downsample: usize,
 ) {
-    use crate::celt_mdct_window::{CELT_OVERLAP_48K, celt_overlap_window};
+    use crate::celt_mdct_window::CELT_OVERLAP_48K;
     if channels == 0 {
         return;
     }
@@ -3904,7 +4015,7 @@ fn apply_transition_fill<T: OutSample>(
     if fill.len() < 2 * half || per_channel < lap {
         return;
     }
-    let window = celt_overlap_window();
+    let window = &crate::celt_synth_f32::WINDOW120;
     let mix = T::mix;
     if per_channel >= 2 * lap {
         region[..half].copy_from_slice(&fill[..half]);
@@ -3952,7 +4063,17 @@ fn silk_unmix(
 /// to the synthesis channel count `to`, as the Appendix A decoder does
 /// right before its inverse MDCT: a mono spectrum feeds both channels
 /// of a stereo synthesis, a stereo one is averaged for a mono one.
-fn fold_spectrum_channels(freq: Vec<f64>, from: usize, to: usize, n: usize) -> Vec<f64> {
+/// §4.3.6 linear band amplitude of the base-2 log energy `level`
+/// (relative to the band's mean) in the listing's float build: the
+/// single-precision sum with the mean, capped at 32 (RFC 8251 §8),
+/// raised to a power of two in double precision and rounded to single.
+fn celt_band_amp(level: f64, band: usize) -> f32 {
+    let mean = crate::celt_coarse_energy::e_mean(band).unwrap_or(0.0) as f32;
+    let lg = (level as f32 + mean).min(32.0);
+    (std::f64::consts::LN_2 * f64::from(lg)).exp() as f32
+}
+
+fn fold_spectrum_channels(freq: Vec<f32>, from: usize, to: usize, n: usize) -> Vec<f32> {
     match (from, to) {
         (1, 2) => freq.repeat(2),
         (2, 1) => (0..n).map(|i| 0.5 * (freq[i] + freq[n + i])).collect(),

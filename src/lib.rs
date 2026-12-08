@@ -213,6 +213,7 @@ pub mod celt_reservations;
 pub mod celt_spreading;
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
 pub mod celt_static_alloc;
+mod celt_synth_f32;
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API
 pub mod celt_synthesis;
 #[doc(hidden)] // internal — exposed for tests/fuzz; not part of the stable API

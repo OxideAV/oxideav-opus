@@ -12,7 +12,10 @@
 //! stream), identical in shape at every output rate.
 //!
 //! Measured (min over gated arms): SILK and Hybrid bit-exact from
-//! `loss_end + 3` on, CELT 97.9 dB there and 101.8 dB in the tail.
+//! `loss_end + 3` on, CELT bit-exact there and 110.8 dB in the tail
+//! (the CELT decode follows the listing's float build bit for bit;
+//! these reference decodes come from a build whose float rounding
+//! differs in isolated samples).
 //! The CELT and Hybrid-CELT concealment follow the listing's
 //! (`celt_loss_concealment.rs` gates the concealed frames themselves).
 
@@ -151,9 +154,9 @@ fn celt_loss_reconverges_on_the_reduced_timeline() {
         16_000,
         21,
         false,
-        90.0,
-        85.0,
-        90.0,
+        100.0,
+        100.0,
+        105.0,
     );
 }
 

@@ -196,10 +196,10 @@ fn loss_right_before_celt_switch_takes_the_transition() {
         &got,
     );
     eprintln!("SILK -> CELT, first CELT lost: max |d| {max}, {snr:.1} dB");
-    // Measured 83.0 dB / 1 LSB (5 dB before: the concealed frame kept
-    // the last decoded frame's end-position redundancy, so the switch
-    // skipped the transition fill and the CELT reset).
-    assert!(snr >= 75.0 && max <= 4, "{snr:.1} dB, max |d| {max}");
+    // Bit-exact (5 dB before: the concealed frame kept the last decoded
+    // frame's end-position redundancy, so the switch skipped the
+    // transition fill and the CELT reset).
+    assert_eq!(max, 0, "{snr:.1} dB, max |d| {max}");
 }
 
 /// The `opus_demo -inbandfec` decode loop: one packet of delay; a lost

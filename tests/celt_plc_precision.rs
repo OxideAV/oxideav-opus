@@ -8,10 +8,9 @@
 //! | `celt-plc-burst` | four lost CELT SWB packets in a row in music (the last before a switch to FB), 8 kHz output: the pitch extension in single precision | 24.2 dB |
 //! | `hybrid-to-celt-fill` | a loss-free Hybrid SWB → CELT WB switch without redundancy (the listing conceals the Hybrid frame for the 5 ms transition fill): the fill's CELT layer codes the NEW packet's bands | 55.5 dB / 94 LSB |
 //!
-//! The remaining differences are the CELT float floor: the listing's
-//! synthesis history is itself single precision, ours double, so a
-//! prediction gain landing within rounding of the threshold can still
-//! pick another order.
+//! With the whole CELT decode in the listing's single precision (band
+//! shapes, energies, synthesis history) every capture is bit-exact: the
+//! threshold decisions see the listing's own rounding.
 
 use oxideav_opus::{ChannelMapping, OpusDecoder};
 
@@ -82,40 +81,40 @@ fn check(name: &str, want: &[u8], got: &[i16], min_snr: f64, max_diff: i32) {
 #[test]
 fn lpc_fit_stops_where_the_listing_does() {
     let got = decode(include_bytes!("fixtures/celt-plc-lpc-order.bits"), 16_000);
-    // Measured 88.1 dB / 1 LSB.
+    // Bit-exact.
     check(
         "CELT loss, LPC order",
         include_bytes!("fixtures/celt-plc-lpc-order.expected16.pcm"),
         &got,
-        84.0,
-        2,
+        f64::INFINITY,
+        0,
     );
 }
 
 #[test]
 fn burst_extension_in_single_precision() {
     let got = decode(include_bytes!("fixtures/celt-plc-burst.bits"), 8_000);
-    // Measured 39.2 dB / 773 LSB: a four-packet run in music, where
-    // the extension's decay and the resynthesis amplify any history
-    // difference.
+    // A four-packet run in music, where the extension's decay and the
+    // resynthesis amplify any history difference (39.2 dB / 773 LSB
+    // with the double-precision synthesis): bit-exact.
     check(
         "CELT burst loss",
         include_bytes!("fixtures/celt-plc-burst.expected8.pcm"),
         &got,
-        35.0,
-        1200,
+        f64::INFINITY,
+        0,
     );
 }
 
 #[test]
 fn hybrid_to_celt_fill_codes_the_new_bands() {
     let got = decode(include_bytes!("fixtures/hybrid-to-celt-fill.bits"), 48_000);
-    // Measured 87.1 dB / 1 LSB.
+    // Bit-exact.
     check(
         "Hybrid SWB -> CELT fill",
         include_bytes!("fixtures/hybrid-to-celt-fill.expected48.pcm"),
         &got,
-        82.0,
-        2,
+        f64::INFINITY,
+        0,
     );
 }

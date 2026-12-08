@@ -47,8 +47,11 @@
 //! No external library source was consulted.
 
 use crate::celt_frame_decode::CeltPostFilterOut;
-use crate::celt_mdct_window::{CELT_OVERLAP_48K, celt_overlap_window};
-use crate::celt_post_filter::POST_FILTER_TAPS;
+use crate::celt_mdct_window::CELT_OVERLAP_48K;
+use crate::celt_synth_f32::{
+    COMB_TAPS, DEEMPH_COEF, MdctScratch, WINDOW120, comb_filter, mdct_backward, to_i16_round,
+    to_i32_round,
+};
 
 /// The §4.3.7.1 minimum comb-filter period.
 const COMB_MIN_PERIOD: usize = 15;
@@ -56,28 +59,30 @@ const COMB_MIN_PERIOD: usize = 15;
 /// most 1026 samples, the §4.4 concealment's pitch search the full
 /// buffer.
 const HIST_LEN: usize = crate::celt_loss::DECODE_BUFFER;
-/// The §4.3.7.2 de-emphasis coefficient (the exact Q15 value
-/// `27853/32768`).
-const DEEMPH_COEF: f64 = 27853.0 / 32768.0;
 
 /// Cross-frame CELT synthesis state (one stream, 1–2 channels, fixed
 /// frame size).
+///
+/// The signal path runs in single precision in the Appendix A
+/// reference decoder's operation order
+/// ([`crate::celt_synth_f32`]), so the carried state follows the
+/// reference's bit for bit whenever the decoded spectra do.
 #[derive(Debug, Clone)]
 pub struct CeltSynthesis {
     channels: usize,
     /// Frame length per channel (120/240/480/960).
     n: usize,
     /// §4.3.7 overlap memory, `channels * overlap`.
-    overlap_mem: Vec<f64>,
+    overlap_mem: Vec<f32>,
     /// Signal history for the comb filter and the loss concealment
     /// (post-filtered, pre-de-emphasis), `channels * HIST_LEN`.
-    hist: Vec<f64>,
+    hist: Vec<f32>,
     /// §4.3.7.2 de-emphasis memory per channel.
-    deemph_mem: Vec<f64>,
+    deemph_mem: Vec<f32>,
     pf_period: usize,
     pf_period_old: usize,
-    pf_gain: f64,
-    pf_gain_old: f64,
+    pf_gain: f32,
+    pf_gain_old: f32,
     pf_tapset: usize,
     pf_tapset_old: usize,
     /// §4.4 concealment: the pitch lag of the current loss run.
@@ -95,15 +100,13 @@ pub struct CeltSynthesis {
 #[derive(Debug, Clone, Default)]
 struct SynthScratch {
     /// Overlap-added, post-filtered signal, `channels * n`.
-    planar: Vec<f64>,
+    planar: Vec<f32>,
     /// One channel's overlap-add accumulator, `n + overlap`.
-    acc: Vec<f64>,
-    /// One block's coefficients, `n / blocks`.
-    spec: Vec<f64>,
-    /// One block's inverse transform, `2 * n / blocks`.
-    time: Vec<f64>,
+    acc: Vec<f32>,
     /// `[history | frame]` for the comb filter.
-    ext: Vec<f64>,
+    ext: Vec<f32>,
+    /// The inverse MDCT's working buffers.
+    mdct: MdctScratch,
 }
 
 impl CeltSynthesis {
@@ -159,7 +162,7 @@ impl CeltSynthesis {
         if channels != self.channels {
             let overlap = CELT_OVERLAP_48K.min(self.n);
             let hist_len = HIST_LEN;
-            let pick = |per_len: usize, buf: &[f64], c: usize| -> Vec<f64> {
+            let pick = |per_len: usize, buf: &[f32], c: usize| -> Vec<f32> {
                 buf[c * per_len..(c + 1) * per_len].to_vec()
             };
             let (om, hi, de) = if self.channels == 1 {
@@ -174,10 +177,10 @@ impl CeltSynthesis {
                 )
             } else {
                 // Average the old channels into one, then spread.
-                let old_c = self.channels as f64;
-                let mut om0 = vec![0.0f64; overlap];
-                let mut hi0 = vec![0.0f64; hist_len];
-                let mut de0 = 0.0f64;
+                let old_c = self.channels as f32;
+                let mut om0 = vec![0.0f32; overlap];
+                let mut hi0 = vec![0.0f32; hist_len];
+                let mut de0 = 0.0f32;
                 for c in 0..self.channels {
                     for (j, v) in om0.iter_mut().enumerate() {
                         *v += self.overlap_mem[c * overlap + j] / old_c;
@@ -208,7 +211,7 @@ impl CeltSynthesis {
             let old_overlap = CELT_OVERLAP_48K.min(self.n);
             let new_overlap = CELT_OVERLAP_48K.min(n);
             if new_overlap != old_overlap {
-                let mut om = vec![0.0f64; self.channels * new_overlap];
+                let mut om = vec![0.0f32; self.channels * new_overlap];
                 for c in 0..self.channels {
                     let keep = new_overlap.min(old_overlap);
                     om[c * new_overlap..c * new_overlap + keep].copy_from_slice(
@@ -252,8 +255,9 @@ impl CeltSynthesis {
     ) {
         debug_assert_eq!(out.len(), self.channels * self.n);
         let channels = self.channels;
-        self.synthesize_frame_with(freq, blocks, pf, |j, c, v| {
-            out[j * channels + c] = sig_to_i16(v);
+        let spec = Self::narrow(freq);
+        self.synthesize_frame_with(&spec, blocks, pf, |j, c, v| {
+            out[j * channels + c] = to_i16_round(v);
         });
     }
 
@@ -271,19 +275,25 @@ impl CeltSynthesis {
     ) {
         debug_assert_eq!(out.len(), self.channels * self.n);
         let channels = self.channels;
-        self.synthesize_frame_with(freq, blocks, pf, |j, c, v| {
-            out[j * channels + c] = sig_to_i32(v);
+        let spec = Self::narrow(freq);
+        self.synthesize_frame_with(&spec, blocks, pf, |j, c, v| {
+            out[j * channels + c] = to_i32_round(v);
         });
     }
 
-    /// [`Self::synthesize_frame_wide`] that can also emit the same
-    /// samples unquantised: when `float` is given it receives every
-    /// de-emphasized sample before the 16-bit rounding (still on the
-    /// 16-bit amplitude scale, no clamp), the source of the decoder's
-    /// float output. `wide` is bit-identical either way.
+    fn narrow(freq: &[f64]) -> Vec<f32> {
+        freq.iter().map(|&v| v as f32).collect()
+    }
+
+    /// [`Self::synthesize_frame_wide`] on a single-precision spectrum
+    /// that can also emit the same samples unquantised: when `float`
+    /// is given it receives every de-emphasized sample before the
+    /// 16-bit rounding (still on the 16-bit amplitude scale, no
+    /// clamp), the source of the decoder's float output. `wide` is
+    /// bit-identical either way.
     pub(crate) fn synthesize_frame_dual(
         &mut self,
-        freq: &[f64],
+        freq: &[f32],
         blocks: usize,
         pf: Option<CeltPostFilterOut>,
         wide: &mut [i32],
@@ -295,31 +305,30 @@ impl CeltSynthesis {
             Some(float) => {
                 debug_assert_eq!(float.len(), wide.len());
                 self.synthesize_frame_with(freq, blocks, pf, |j, c, v| {
-                    wide[j * channels + c] = sig_to_i32(v);
-                    float[j * channels + c] = v as f32;
+                    wide[j * channels + c] = to_i32_round(v);
+                    float[j * channels + c] = v;
                 });
             }
             None => self.synthesize_frame_with(freq, blocks, pf, |j, c, v| {
-                wide[j * channels + c] = sig_to_i32(v);
+                wide[j * channels + c] = to_i32_round(v);
             }),
         }
     }
 
     fn synthesize_frame_with(
         &mut self,
-        freq: &[f64],
+        freq: &[f32],
         blocks: usize,
         pf: Option<CeltPostFilterOut>,
-        mut emit: impl FnMut(usize, usize, f64),
+        mut emit: impl FnMut(usize, usize, f32),
     ) {
         debug_assert_eq!(freq.len(), self.channels * self.n);
         let n = self.n;
         let overlap = CELT_OVERLAP_48K.min(n);
-        let window = celt_overlap_window();
         let hist_len = HIST_LEN;
 
         let (pf_period_new, pf_gain_new, pf_tapset_new) = match pf {
-            Some(p) => (p.period, p.gain, p.tapset),
+            Some(p) => (p.period, p.gain as f32, p.tapset),
             None => (0, 0.0, 0),
         };
 
@@ -346,7 +355,6 @@ impl CeltSynthesis {
                 self.pf_gain,
                 self.pf_tapset_old,
                 self.pf_tapset,
-                &window,
                 overlap,
             );
             if n > short_len {
@@ -360,7 +368,6 @@ impl CeltSynthesis {
                     pf_gain_new,
                     self.pf_tapset,
                     pf_tapset_new,
-                    &window,
                     overlap,
                 );
             }
@@ -389,7 +396,7 @@ impl CeltSynthesis {
             self.pf_tapset_old = self.pf_tapset;
         }
 
-        // §4.3.7.2 de-emphasis + interleaved i16 output.
+        // §4.3.7.2 de-emphasis + interleaved output.
         for c in 0..self.channels {
             let mut mem = self.deemph_mem[c];
             for j in 0..n {
@@ -407,52 +414,21 @@ impl CeltSynthesis {
     /// overlap memory, which takes the new trailing overlap. Leaves the
     /// frame's `channels * n` samples (before the post-filter) in
     /// `scratch.planar`.
-    fn inverse_mdct(&mut self, freq: &[f64], blocks: usize, scratch: &mut SynthScratch) {
+    fn inverse_mdct(&mut self, freq: &[f32], blocks: usize, scratch: &mut SynthScratch) {
         let n = self.n;
         let overlap = CELT_OVERLAP_48K.min(n);
-        let window = celt_overlap_window();
         let n2 = n / blocks;
         scratch.planar.clear();
         scratch.planar.resize(self.channels * n, 0.0);
-        scratch.spec.resize(n2, 0.0);
-        scratch.time.resize(2 * n2, 0.0);
         let SynthScratch {
-            planar,
-            acc,
-            spec,
-            time,
-            ..
+            planar, acc, mdct, ..
         } = scratch;
         for c in 0..self.channels {
-            // §4.3.7 inverse MDCT + windowed overlap-add.
+            let spec = &freq[c * n..(c + 1) * n];
             acc.clear();
             acc.resize(n + overlap, 0.0);
-            let pad = (n2 - overlap.min(n2)) / 2;
-            let block_overlap = overlap.min(n2);
             for b in 0..blocks {
-                for (k, slot) in spec.iter_mut().enumerate() {
-                    *slot = freq[c * n + b + k * blocks];
-                }
-                // The O(N log N) kernel covers every Opus block size;
-                // the direct evaluation remains for any other length.
-                if !crate::celt_mdct_fast::imdct_unscaled(spec, time) {
-                    imdct_via_rotation(spec, time);
-                }
-                // The low-overlap window: zero pad, rising taper, flat
-                // middle, falling taper, zero pad. Only the nonzero
-                // span [pad, 2*n2 - pad) contributes.
-                let base = b * n2;
-                for s in 0..n2 + block_overlap {
-                    let t = pad + s;
-                    let w = if s < block_overlap {
-                        window[s]
-                    } else if s < n2 {
-                        1.0
-                    } else {
-                        window[n2 + block_overlap - 1 - s]
-                    };
-                    acc[base + s] += w * time[t];
-                }
+                mdct_backward(&spec[b..], blocks, acc, n2 * b, n2, overlap, mdct);
             }
 
             // Emit N samples, thread the trailing overlap forward.
@@ -460,7 +436,7 @@ impl CeltSynthesis {
             let dst = &mut planar[c * n..(c + 1) * n];
             dst.copy_from_slice(&acc[..n]);
             for (j, o) in om.iter_mut().enumerate() {
-                dst[j] += *o;
+                dst[j] = acc[j] + *o;
                 *o = acc[n + j];
             }
         }
@@ -471,7 +447,7 @@ impl CeltSynthesis {
     /// given, its unrounded `float` twin.
     fn deemphasize_dual(
         &mut self,
-        planar: &[f64],
+        planar: &[f32],
         wide: &mut [i32],
         mut float: Option<&mut [f32]>,
     ) {
@@ -481,9 +457,9 @@ impl CeltSynthesis {
             for j in 0..self.n {
                 let tmp = planar[c * self.n + j] + mem;
                 mem = DEEMPH_COEF * tmp;
-                wide[j * channels + c] = sig_to_i32(tmp);
+                wide[j * channels + c] = to_i32_round(tmp);
                 if let Some(f) = float.as_deref_mut() {
-                    f[j * channels + c] = tmp as f32;
+                    f[j * channels + c] = tmp;
                 }
             }
             self.deemph_mem[c] = mem;
@@ -498,7 +474,7 @@ impl CeltSynthesis {
     /// `n` samples of the signal history instead of extending it.
     pub(crate) fn synthesize_noise_dual(
         &mut self,
-        freq: &[f64],
+        freq: &[f32],
         wide: &mut [i32],
         float: Option<&mut [f32]>,
     ) {
@@ -540,13 +516,13 @@ impl CeltSynthesis {
         let n = self.n;
         let channels = self.channels;
         let overlap = CELT_OVERLAP_48K.min(n);
-        let window = celt_overlap_window();
+        let window = &WINDOW120;
         // A run that reaches this branch without a pitch (its earlier
         // frames concealed elsewhere) starts here.
         let first = first || self.plc_pitch == 0;
         if first {
-            let hists: Vec<&[f64]> = self
-                .hist
+            let wide_hist: Vec<f64> = self.hist.iter().map(|&v| f64::from(v)).collect();
+            let hists: Vec<&[f64]> = wide_hist
                 .as_chunks::<HIST_LEN>()
                 .0
                 .iter()
@@ -556,28 +532,29 @@ impl CeltSynthesis {
         }
         let fade = if first { 1.0 } else { 0.8 };
         let pitch = self.plc_pitch;
-        let taps = POST_FILTER_TAPS[self.pf_tapset];
+        let taps = COMB_TAPS[self.pf_tapset];
         let gain = -self.pf_gain;
+        let (g0, g1, g2) = (gain * taps[0], gain * taps[1], gain * taps[2]);
         let period = self.pf_period;
-        let mut planar = vec![0.0f64; channels * n];
+        let window64: Vec<f64> = window.iter().map(|&w| f64::from(w)).collect();
+        let mut planar = vec![0.0f32; channels * n];
         for c in 0..channels {
             let hist = &mut self.hist[c * HIST_LEN..(c + 1) * HIST_LEN];
             let recent_at = HIST_LEN - MAX_PERIOD;
+            let recent: Vec<f64> = hist[recent_at..].iter().map(|&v| f64::from(v)).collect();
             if first {
-                self.plc_lpc[c] = lpc_from_history(&hist[recent_at..], &window);
+                self.plc_lpc[c] = lpc_from_history(&recent, &window64);
             }
-            let e = extend_channel(
-                &hist[recent_at..],
-                &self.plc_lpc[c],
-                pitch,
-                fade,
-                n + 2 * overlap,
-            );
+            let e: Vec<f32> =
+                extend_channel(&recent, &self.plc_lpc[c], pitch, fade, n + 2 * overlap)
+                    .into_iter()
+                    .map(|v| v as f32)
+                    .collect();
             hist.copy_within(recent_at + n.., recent_at);
             hist[HIST_LEN - n..].copy_from_slice(&e[..n]);
 
             // Fold the extension's tail with the window (TDAC).
-            let mut tail = vec![0.0f64; overlap];
+            let mut tail = vec![0.0f32; overlap];
             for i in 0..overlap / 2 {
                 let tmp = window[i] * e[n + overlap - 1 - i] + window[overlap - 1 - i] * e[n + i];
                 tail[i] = window[overlap - 1 - i] * tmp;
@@ -588,7 +565,7 @@ impl CeltSynthesis {
             if gain == 0.0 {
                 om.copy_from_slice(&tail);
             } else {
-                let x = |k: isize| -> f64 {
+                let x = |k: isize| -> f32 {
                     if k < 0 {
                         hist[(HIST_LEN as isize + k) as usize]
                     } else {
@@ -598,9 +575,11 @@ impl CeltSynthesis {
                 for (i, o) in om.iter_mut().enumerate() {
                     let at = i as isize - period as isize;
                     *o = tail[i]
-                        + gain * taps[0] * x(at)
-                        + gain * taps[1] * (x(at - 1) + x(at + 1))
-                        + gain * taps[2] * (x(at - 2) + x(at + 2));
+                        + g0 * x(at)
+                        + g1 * x(at - 1)
+                        + g1 * x(at + 1)
+                        + g2 * x(at - 2)
+                        + g2 * x(at + 2);
                 }
             }
             planar[c * n..(c + 1) * n].copy_from_slice(&e[..n]);
@@ -609,111 +588,9 @@ impl CeltSynthesis {
     }
 }
 
-/// §4.3.7.1 comb filter over `buf[base..base + n]`, in place, with
-/// feedback taps reaching back through the (already filtered) earlier
-/// samples. The first `overlap` samples crossfade from the
-/// `(t0, g0, tapset0)` filter to `(t1, g1, tapset1)`; the remainder
-/// runs the target filter alone.
-#[allow(clippy::too_many_arguments)]
-fn comb_filter(
-    buf: &mut [f64],
-    base: usize,
-    t0: usize,
-    t1: usize,
-    n: usize,
-    g0: f64,
-    g1: f64,
-    tapset0: usize,
-    tapset1: usize,
-    window: &[f64],
-    overlap: usize,
-) {
-    let g00 = g0 * POST_FILTER_TAPS[tapset0][0];
-    let g01 = g0 * POST_FILTER_TAPS[tapset0][1];
-    let g02 = g0 * POST_FILTER_TAPS[tapset0][2];
-    let g10 = g1 * POST_FILTER_TAPS[tapset1][0];
-    let g11 = g1 * POST_FILTER_TAPS[tapset1][1];
-    let g12 = g1 * POST_FILTER_TAPS[tapset1][2];
-    let ov = overlap.min(n);
-    for (i, &w) in window.iter().enumerate().take(ov) {
-        let f = w * w;
-        let p = base + i;
-        let x0 = |d: isize| buf[(p as isize - t0 as isize + d) as usize];
-        let x1 = |d: isize| buf[(p as isize - t1 as isize + d) as usize];
-        buf[p] += (1.0 - f) * (g00 * x0(0) + g01 * (x0(-1) + x0(1)) + g02 * (x0(-2) + x0(2)))
-            + f * (g10 * x1(0) + g11 * (x1(-1) + x1(1)) + g12 * (x1(-2) + x1(2)));
-    }
-    for i in ov..n {
-        let p = base + i;
-        let x1 = |d: isize| buf[(p as isize - t1 as isize + d) as usize];
-        buf[p] += g10 * x1(0) + g11 * (x1(-1) + x1(1)) + g12 * (x1(-2) + x1(2));
-    }
-}
-
-/// §4.3.7 inverse MDCT: `y(t) = Σ_k X(k) cos[(π/N)(t + 1/2 +
-/// N/2)(k + 1/2)]` — the §4.3.7 "scaling by 1/2" combined with the
-/// doubling the reference transform folds into the window mixing
-/// nets to the plain unnormalized cosine sum, with no N-dependent
-/// factor (the encoder's matching forward transform carries the 2/N;
-/// validated to unit scale against the reference decode of the
-/// fixture corpus). The kernel is evaluated with a complex rotation
-/// recurrence per output sample instead of one `cos` call per
-/// `(t, k)` pair (identical math, drift-free at these lengths in
-/// `f64`).
-fn imdct_via_rotation(spec: &[f64], out: &mut [f64]) {
-    let n = spec.len();
-    let nf = n as f64;
-    let scale = 1.0;
-    for (t, slot) in out.iter_mut().enumerate() {
-        let base = (std::f64::consts::PI / nf) * (t as f64 + 0.5 + nf / 2.0);
-        // phase(k) = base * (k + 1/2): start at base/2, step by base.
-        let (step_c, step_s) = (base.cos(), base.sin());
-        let (mut re, mut im) = ((base * 0.5).cos(), (base * 0.5).sin());
-        let mut acc = 0.0f64;
-        for &xk in spec {
-            acc += xk * re;
-            let nre = re * step_c - im * step_s;
-            im = re * step_s + im * step_c;
-            re = nre;
-        }
-        *slot = scale * acc;
-    }
-}
-
-/// Sig-scale (±32768) float sample → clamped i16, round-to-nearest.
-#[inline]
-fn sig_to_i16(v: f64) -> i16 {
-    v.round().clamp(-32768.0, 32767.0) as i16
-}
-
-/// [`sig_to_i16`] without the 16-bit saturation (bounded far beyond
-/// anything a valid stream reaches, so the later arithmetic cannot
-/// overflow).
-fn sig_to_i32(v: f64) -> i32 {
-    v.round().clamp(-1_073_741_824.0, 1_073_741_823.0) as i32
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::celt_imdct::imdct;
-
-    #[test]
-    fn rotation_imdct_matches_reference_kernel_shape() {
-        // Same cosine kernel as celt_imdct::imdct (which scales by
-        // 1/N); this synthesis uses the flat unit scale, so the two
-        // agree up to the constant N.
-        for n in [4usize, 60, 120] {
-            let spec: Vec<f64> = (0..n).map(|k| ((k * 37 + 11) % 23) as f64 - 11.0).collect();
-            let direct = imdct(&spec).unwrap();
-            let mut fast = vec![0.0f64; 2 * n];
-            imdct_via_rotation(&spec, &mut fast);
-            let factor = n as f64;
-            for (a, b) in direct.iter().zip(fast.iter()) {
-                assert!((a * factor - b).abs() < 1e-7, "n={n}");
-            }
-        }
-    }
 
     #[test]
     fn silent_frames_stay_silent_and_state_advances() {
