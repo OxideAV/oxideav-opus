@@ -120,7 +120,7 @@ signals × mono / stereo), each encoded at four input gains (×0.992 to
 
 | kb/s | segmental SNR (dB) ours / libopus | log-spectral distortion (dB) ours / libopus | noise-to-mask (dB) ours / libopus |
 | --- | --- | --- | --- |
-| 8 | 6.1 / 6.3 | 9.8 / 13.7 | 12.7 / 12.1 |
+| 8 | 6.2 / 6.3 | 9.7 / 13.7 | 12.6 / 12.1 |
 | 16 | 12.0 / 8.1 | 3.2 / 5.0 | 10.5 / 11.5 |
 | 32 | 16.4 / 13.4 | 2.1 / 3.9 | 6.4 / 8.8 |
 | 64 | 20.4 / 16.4 | 1.3 / 2.8 | 1.3 / 4.5 |
@@ -129,12 +129,14 @@ signals × mono / stereo), each encoded at four input gains (×0.992 to
 These are objective measures, not listening tests. `libopus` is
 perceptually tuned, so a better number here does not mean better sound.
 This crate is behind at 8 kb/s on segmental SNR and on noise-to-mask
-(12.7 against 12.1 dB), and on noise-to-mask for stereo music at
+(12.6 against 12.1 dB), and on noise-to-mask for stereo music at
 12–16 kb/s (11.4 / 10.2 dB against 10.9 / 7.6 dB). Per signal it is
-also behind on one-channel speech at 8–12 kb/s, which it codes in SILK
-(segmental SNR 8.0 / 10.5 dB against 11.7 / 13.9 dB, log-spectral
-distortion 9.5 / 6.9 dB against 9.3 / 5.1 dB), and on the one-channel
-click signal at 8 kb/s (segmental SNR 14.2 against 15.9 dB). From
+also behind on segmental SNR for one-channel speech at 8–12 kb/s,
+which it codes in SILK (8.6 / 11.1 dB against 11.7 / 13.9 dB; its
+noise-to-mask there is lower, 9.5 / 7.1 dB against 10.8 / 9.6 dB, and
+its log-spectral distortion 9.0 / 5.2 dB against 9.3 / 5.1 dB), and
+on the one-channel click signal at 8 kb/s (segmental SNR 14.2 against
+15.9 dB). From
 16 kb/s both encoders code one-channel speech in CELT; there this crate
 leads on segmental SNR (16.3–20.2 against 11.2–13.5 dB at 16–24 kb/s)
 and on log-spectral distortion.
@@ -147,11 +149,11 @@ SNR per clip, ours / libopus:
 
 | kb/s | seg-SNR, all ten | LSD, all ten | NMR, all ten | speech 1 ch | speech 2 ch | music 1 ch | music 2 ch |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 8 | 5.6 / 3.6 | 11.4 / 13.6 | 12.2 / 12.0 | 7.8 / 9.5 | 3.4 / 4.5 | 7.7 / 0.0 | 7.2 / 0.1 |
-| 12 | 8.3 / 4.6 | 8.5 / 9.0 | 11.1 / 12.5 | 9.9 / 10.9 | 5.4 / 5.3 | 11.1 / 1.8 | 8.5 / 1.6 |
-| 16 | 10.4 / 4.4 | 7.6 / 5.5 | 9.9 / 13.0 | 12.5 / 10.8 | 7.6 / 5.4 | 13.8 / 2.1 | 12.1 / 1.9 |
-| 20 | 11.2 / 4.9 | 6.2 / 5.1 | 9.1 / 13.0 | 12.9 / 11.2 | 7.5 / 6.3 | 15.3 / 2.5 | 14.0 / 2.3 |
-| 24 | 12.1 / 5.0 | 4.8 / 4.9 | 8.5 / 12.8 | 13.6 / 11.4 | 8.5 / 7.4 | 16.7 / 2.7 | 15.1 / 0.3 |
+| 8 | 5.9 / 3.6 | 11.2 / 13.6 | 12.1 / 12.0 | 8.5 / 9.5 | 3.8 / 4.5 | 7.9 / 0.0 | 7.3 / 0.1 |
+| 12 | 8.5 / 4.6 | 7.8 / 9.0 | 10.8 / 12.5 | 10.4 / 10.9 | 6.0 / 5.3 | 11.1 / 1.8 | 8.7 / 1.6 |
+| 16 | 10.6 / 4.4 | 6.9 / 5.5 | 9.6 / 13.0 | 12.8 / 10.8 | 7.9 / 5.4 | 13.7 / 2.1 | 12.3 / 1.9 |
+| 20 | 11.5 / 4.9 | 5.9 / 5.1 | 8.8 / 13.0 | 14.1 / 11.2 | 7.8 / 6.3 | 15.4 / 2.5 | 14.0 / 2.3 |
+| 24 | 12.3 / 5.0 | 4.6 / 4.9 | 8.2 / 12.8 | 14.4 / 11.4 | 8.7 / 7.4 | 16.7 / 2.7 | 15.2 / 0.3 |
 
 The packet TOCs differ. `libopus` codes NB SILK at 8 kb/s, WB SILK at
 12 kb/s and FB Hybrid at 16–24 kb/s (SWB Hybrid for most of the
@@ -161,37 +163,47 @@ at every rate (WB at 8 kb/s, SWB at 12 kb/s, FB from 16 kb/s); here
 that is the music, noise and click clips, each from about 1.5 s in,
 once the analyser has its verdict (the first 1.5 s go on the SILK
 ladder). Speech stays on the SILK / Hybrid ladder: one channel NB at
-8 kb/s, MB at 12–16 kb/s, WB at 20 kb/s and FB Hybrid at 24 kb/s (SWB
-once the analyser finds no content above 12 kHz); two coded channels
-NB at 12–16 kb/s and MB at 20–24 kb/s. This crate leads on segmental
-SNR from 8 kb/s and on noise-to-mask from 12 kb/s (8.5–11.1 against
-12.5–13.0 dB), and on log-spectral distortion at 8–12 kb/s. It is
-behind on log-spectral distortion at 16–20 kb/s, on noise-to-mask at
-8 kb/s, on one-channel speech at 8–12 kb/s (segmental SNR 7.8 / 9.9
-against 9.5 / 10.9 dB, log-spectral distortion 10.1 / 7.5 against
-9.2 / 4.8 dB) and on two-channel speech at 8 kb/s (3.4 against 4.5 dB);
-from 12 kb/s it leads on two-channel speech. Its SILK band is narrower
-than `libopus`'s. On the balanced score (segmental SNR minus
-log-spectral distortion minus noise-to-mask) WB SILK now scores
-0.5–0.8 dB above MB over the one-channel clips at 12–20 kb/s, where it
-used to score below, but only level with it on one-channel speech; two
-coded channels of speech would gain 0.8–0.9 dB of it in WB at
-20–24 kb/s but lose on the low-level clip, whose noise-to-mask rises,
-so the ladder stays as it is. Forced CELT would score far higher than
+8 kb/s, WB at 12–20 kb/s and FB Hybrid at 24 kb/s (SWB once the
+analyser finds no content above 12 kHz); two coded channels NB at
+12–16 kb/s and MB at 20–24 kb/s. This crate leads on segmental SNR
+from 8 kb/s and on noise-to-mask from 12 kb/s (8.2–10.8 against
+12.5–13.0 dB), and on log-spectral distortion at 8–12 and 24 kb/s. It
+is behind on log-spectral distortion at 16–20 kb/s, on noise-to-mask
+at 8 kb/s (12.1 against 12.0 dB), on segmental SNR for one-channel
+speech at 8–12 kb/s (8.5 / 10.4 against 9.5 / 10.9 dB; log-spectral
+distortion 9.5 / 5.4 against 9.2 / 4.8 dB, noise-to-mask 9.0 / 6.4
+against 11.7 / 11.6 dB) and on two-channel speech at 8 kb/s (3.8
+against 4.5 dB); from 12 kb/s it leads on two-channel speech.
+One-channel speech decodes 1.5 dB quiet at 8 kb/s (`libopus` 0.2 dB):
+the rate-penalised pulse decisions shrink every coded pulse and zero
+the small ones, and coding more of them costs more than the level buys on
+these measures. On the balanced score (segmental SNR minus
+log-spectral distortion minus noise-to-mask) WB SILK scores 1.4–1.9 dB
+above MB over the one-channel clips at 12–16 kb/s, and 2.8–3.8 dB on
+one-channel speech, so one channel goes WB from 12 kb/s; two coded
+channels of speech would gain 0.8–2.6 dB of it in WB at 16–24 kb/s
+but the low-level clip's noise-to-mask rises 0.2–0.6 dB, so that
+ladder stays. Forced CELT would score far higher than
 Hybrid on these objective measures for speech at 24–32 kb/s; `Voip`
 keeps speech on SILK / Hybrid anyway, as `libopus` does, since the
 measures here are not listening tests.
 
 Speed (`cargo bench --bench codec_speed`, single thread, × real time;
-x86-64 Linux, median of three runs on a heavily shared machine, which
-spread by up to 10 %):
+x86-64 Linux, median of five runs on a heavily shared machine whose
+speed switched between two levels about 25 % apart):
 
 | mode | channels | kb/s | encode | decode |
 | --- | --- | --- | --- | --- |
-| SILK | 1 | 16 | 57 | 1 887 |
-| Hybrid | 1 | 32 | 27 | 473 |
-| CELT | 1 | 64 | 247 | 553 |
-| CELT | 2 | 128 | 167 | 321 |
+| SILK | 1 | 16 | 20 | 1 620 |
+| Hybrid | 1 | 32 | 22 | 571 |
+| CELT | 1 | 64 | 206 | 607 |
+| CELT | 2 | 128 | 135 | 261 |
+
+SILK encoding runs a 2-state §5.2.3.8 delayed-decision quantizer at
+the default complexity (about 40 % more instructions than one state;
+complexity 0–3 restores the single state) and codes one channel at
+16 kb/s in WB (about 65 % more instructions than MB). The CELT rows
+run code this round left untouched; they moved with the machine.
 
 Not covered: the official `testvector01..12` set (not among the staged
 documents), decoding under simulated loss compared against a tool, and
