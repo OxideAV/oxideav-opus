@@ -1533,11 +1533,26 @@ impl ChannelAnalyzer {
             // §5.2.3.7 prefilter: Wana applied to the input (FIR over
             // the frame with the real input history in `buf`), then
             // the §5.2.3.8 compensation gain.
+            // Four outputs per pass, each accumulated in tap order.
+            const PRE_LANES: usize = 4;
+            let a_ana64: Vec<f64> = a_ana.iter().map(|&af| af as f64).collect();
             let mut xpre = Vec::with_capacity(frame_len);
-            for i in 0..frame_len {
+            let mut i = 0usize;
+            while i + PRE_LANES <= frame_len {
+                let mut v: [f64; PRE_LANES] = core::array::from_fn(|l| buf[hist_len + i + l]);
+                for (k, &af) in a_ana64.iter().enumerate() {
+                    let past = &buf[hist_len + i - k - 1..hist_len + i - k - 1 + PRE_LANES];
+                    for (vl, &p) in v.iter_mut().zip(past) {
+                        *vl -= af * p;
+                    }
+                }
+                xpre.extend(v.iter().map(|&vl| (vl * comp_gain) as f32));
+                i += PRE_LANES;
+            }
+            for i in i..frame_len {
                 let mut v = buf[hist_len + i];
-                for (k, &af) in a_ana.iter().enumerate() {
-                    v -= af as f64 * buf[hist_len + i - k - 1];
+                for (k, &af) in a_ana64.iter().enumerate() {
+                    v -= af * buf[hist_len + i - k - 1];
                 }
                 xpre.push((v * comp_gain) as f32);
             }

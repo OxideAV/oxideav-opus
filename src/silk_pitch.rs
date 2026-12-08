@@ -154,6 +154,7 @@ pub fn pitch_analysis(
     let half = d as i32 + 2;
     for &centre in &cands {
         for primary in (centre - half).max(lag_min)..=(centre + half).min(lag_max) {
+            let primary_bias = bias(f64::from(primary));
             for (idx, offs) in contours.iter().enumerate() {
                 let (mut num, mut den) = (0.0, 0.0);
                 for (s, &o) in offs.iter().enumerate().take(num_subframes) {
@@ -166,7 +167,7 @@ pub fn pitch_analysis(
                     continue;
                 }
                 let score = num / (xx_total * den).sqrt();
-                let biased = score * bias(f64::from(primary));
+                let biased = score * primary_bias;
                 if best.is_none_or(|b| biased > b.0) {
                     best = Some((biased, score, primary, idx as u8));
                 }

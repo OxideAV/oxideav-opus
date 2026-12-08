@@ -169,7 +169,8 @@ pub fn lpc_synthesis_subframe(
     // current subframe's `n` unclamped `lpc[i]` values. Indexing into
     // `work` uses the SILK convention of `j = d_LPC` (the first sample
     // of the current subframe).
-    let mut work = vec![0.0f32; d_lpc + n];
+    let mut work = [0.0f32; LPC_SYNTH_MAX_ORDER + LPC_SYNTH_MAX_SUBFRAME_SAMPLES];
+    let work = &mut work[..d_lpc + n];
     work[..d_lpc].copy_from_slice(&state.history[..d_lpc]);
 
     let gain_scale = (gain_q16 as f32) / 65536.0;
@@ -179,15 +180,14 @@ pub fn lpc_synthesis_subframe(
         a_f[k] = (a_q12[k] as f32) / 4096.0;
     }
 
+    let a_f = &a_f[..d_lpc];
     for i in 0..n {
-        // sum = Σ_{k=0..d_LPC-1} lpc[i-k-1] * a_Q12[k] / 4096.0
+        // sum = Σ_{k=0..d_LPC-1} lpc[i-k-1] * a_Q12[k] / 4096.0, in k
+        // order; lpc[i - k - 1] lives at work[d_lpc + i - k - 1] under
+        // the d_LPC-shift indexing convention.
         let mut sum = 0.0f32;
-        for k in 0..d_lpc {
-            // lpc[i - k - 1] lives at work[d_lpc + i - k - 1] under the
-            // d_LPC-shift indexing convention.
-            // (d_lpc + i).wrapping_sub(k + 1) is always >= 0 because
-            // k+1 ≤ d_lpc and d_lpc + i - k - 1 ≥ i ≥ 0.
-            sum += work[d_lpc + i - k - 1] * a_f[k];
+        for (&past, &af) in work[i..d_lpc + i].iter().rev().zip(a_f) {
+            sum += past * af;
         }
         let value = gain_scale * res[i] + sum;
         work[d_lpc + i] = value;
