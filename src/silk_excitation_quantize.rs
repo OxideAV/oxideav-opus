@@ -45,7 +45,6 @@
 //! No external library source is consulted.
 
 use crate::Error;
-use crate::range_encoder::RangeEncoder;
 use crate::silk_excitation::{
     Excitation, ExcitationConfig, ExcitationSymbols, SHELL_BLOCK_SAMPLES, SilkFrameSize,
     quantization_offset_q23, shell_block_count,
@@ -412,21 +411,15 @@ pub(crate) fn finish_excitation_symbols(
         qoff_type,
         lcg_seed,
     };
-    let mut best = (0u8, usize::MAX);
-    for rl in 0..=8u8 {
-        let mut re = RangeEncoder::new();
-        let symbols = ExcitationSymbols {
-            rate_level: rl,
+    let rate_level = Excitation::smallest_rate_level(
+        ex_cfg,
+        &ExcitationSymbols {
+            rate_level: 0,
             lsb_counts: &lsb_counts,
             e_raw: e_raw_all,
-        };
-        Excitation::encode(&mut re, ex_cfg, &symbols)?;
-        let len = re.finish().len();
-        if len < best.1 {
-            best = (rl, len);
-        }
-    }
-    Ok((lsb_counts, best.0))
+        },
+    )?;
+    Ok((lsb_counts, rate_level))
 }
 
 /// Pick the `e_raw` minimizing the rate-penalized cost
@@ -444,11 +437,11 @@ pub(crate) fn finish_excitation_symbols(
 /// optimum.
 fn choose_pulse(want: f32, offset_q23: i32, lambda_pulses: f32) -> i32 {
     let est = (want - offset_q23 as f32) / 256.0;
-    let lo = est.floor() as i32;
+    let lo = floor_i32(est);
     let lambda = 256.0 * 256.0 * lambda_pulses.max(0.0);
     // λ shifts the optimum toward zero by λ/(2·256²) pulses.
     let shift = 0.5 * lambda_pulses.max(0.0) * if est >= 0.0 { 1.0 } else { -1.0 };
-    let lo_s = (est - shift).floor() as i32;
+    let lo_s = floor_i32(est - shift);
     let mut best = (0i32, pulse_cost(0, want, offset_q23, lambda));
     for cand in [lo, lo + 1, lo_s, lo_s + 1] {
         let c = cand.clamp(-MAX_PULSE_MAGNITUDE, MAX_PULSE_MAGNITUDE);
@@ -466,12 +459,13 @@ fn choose_pulse(want: f32, offset_q23: i32, lambda_pulses: f32) -> i32 {
 /// (the reference listing's `q1` / `q2` pair, generalized to the
 /// λ-shifted candidate set). Returns `[(e_raw, cost); 2]` with
 /// distinct values, best first.
+#[inline]
 pub(crate) fn choose_pulse_pair(want: f32, offset_q23: i32, lambda_pulses: f32) -> [(i32, f32); 2] {
     let est = (want - offset_q23 as f32) / 256.0;
-    let lo = est.floor() as i32;
+    let lo = floor_i32(est);
     let lambda = 256.0 * 256.0 * lambda_pulses.max(0.0);
     let shift = 0.5 * lambda_pulses.max(0.0) * if est >= 0.0 { 1.0 } else { -1.0 };
-    let lo_s = (est - shift).floor() as i32;
+    let lo_s = floor_i32(est - shift);
     let mut best = (0i32, pulse_cost(0, want, offset_q23, lambda));
     let mut second: Option<(i32, f32)> = None;
     for cand in [lo, lo + 1, lo_s, lo_s + 1, lo - 1, lo + 2] {
@@ -493,6 +487,18 @@ pub(crate) fn choose_pulse_pair(want: f32, offset_q23: i32, lambda_pulses: f32) 
     [best, second]
 }
 
+/// `x.floor() as i32` (saturating, NaN to 0) without the libm call:
+/// truncate, then step down when the truncation rounded up.
+#[inline]
+fn floor_i32(x: f32) -> i32 {
+    let t = x as i32;
+    if (t as f32) > x {
+        t.saturating_sub(1)
+    } else {
+        t
+    }
+}
+
 #[inline]
 pub(crate) fn pulse_cost(e_raw: i32, want: f32, offset_q23: i32, lambda: f32) -> f32 {
     let sign_e = match e_raw.cmp(&0) {
@@ -509,10 +515,45 @@ pub(crate) fn pulse_cost(e_raw: i32, want: f32, offset_q23: i32, lambda: f32) ->
 mod tests {
     use super::*;
     use crate::range_decoder::RangeDecoder;
+    use crate::range_encoder::RangeEncoder;
     use crate::silk_lsf_recon::cb1_q8;
     use crate::silk_lsf_to_lpc::LpcQ17;
     use crate::silk_ltp::ltp_filter_taps_q7;
     use crate::silk_ltp_synth::ltp_synthesis_subframe;
+
+    #[test]
+    fn floor_i32_matches_floor_cast() {
+        let mut probes = vec![
+            0.0f32,
+            -0.0,
+            0.5,
+            -0.5,
+            1.0,
+            -1.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+            f32::MIN,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            2_147_483_648.0,
+            -2_147_483_648.0,
+            -2_147_483_904.0,
+            16_777_217.0,
+            -8_388_607.5,
+        ];
+        let mut x = 0x1234_5678u32;
+        for _ in 0..200_000 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let v = f32::from_bits(x);
+            probes.push(v);
+            probes.push((x as i32) as f32 / 4096.0);
+        }
+        for v in probes {
+            assert_eq!(floor_i32(v), v.floor() as i32, "{v}");
+        }
+    }
 
     fn snr_db(reference: &[f32], test: &[f32]) -> f64 {
         let mut sig = 0.0f64;

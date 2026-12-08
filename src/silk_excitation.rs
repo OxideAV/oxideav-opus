@@ -826,6 +826,145 @@ impl Excitation {
         })
     }
 
+    /// The §4.2.7.8.1 rate level whose [`Self::encode`] of `symbols`
+    /// (their own `rate_level` ignored) finishes into the fewest bytes
+    /// on a fresh range coder, the lowest level on a tie. Equivalent to
+    /// encoding all nine levels and comparing, with the level-free
+    /// part of the symbol stream derived once and replayed.
+    pub(crate) fn smallest_rate_level(
+        cfg: ExcitationConfig,
+        symbols: &ExcitationSymbols<'_>,
+    ) -> Result<u8, Error> {
+        if cfg.lcg_seed > 3 {
+            return Err(Error::MalformedPacket);
+        }
+        let shell_blocks = shell_block_count(cfg.bandwidth, cfg.frame_size)?;
+        let total_samples = shell_blocks * SHELL_BLOCK_SAMPLES;
+        if symbols.lsb_counts.len() != shell_blocks
+            || symbols.e_raw.len() != total_samples
+            || symbols.lsb_counts.iter().any(|&l| l > 10)
+        {
+            return Err(Error::MalformedPacket);
+        }
+        let rate_level_icdf = match cfg.signal_type {
+            SignalType::Inactive | SignalType::Unvoiced => RATE_LEVEL_ICDF_INACTIVE_UNVOICED,
+            SignalType::Voiced => RATE_LEVEL_ICDF_VOICED,
+        };
+        // Pre-LSB magnitudes and per-block pulse counts (as `encode`).
+        let mut top = vec![0u32; total_samples];
+        let mut pulses_per_block = vec![0u8; shell_blocks];
+        for (block, slot) in pulses_per_block.iter_mut().enumerate() {
+            let lsbs = symbols.lsb_counts[block] as u32;
+            let base = block * SHELL_BLOCK_SAMPLES;
+            let mut p: u32 = 0;
+            for i in base..base + SHELL_BLOCK_SAMPLES {
+                let t = symbols.e_raw[i].unsigned_abs() >> lsbs;
+                top[i] = t;
+                p += t;
+            }
+            if p > 16 {
+                return Err(Error::MalformedPacket);
+            }
+            *slot = p as u8;
+        }
+        // The level-free tail, in coding order: §4.2.7.8.3 locations,
+        // §4.2.7.8.4 LSBs, §4.2.7.8.5 signs.
+        let mut tail: Vec<(u8, &'static [u8])> = Vec::with_capacity(4 * total_samples);
+        for (block, &pb) in pulses_per_block.iter().enumerate() {
+            if pb == 0 {
+                continue;
+            }
+            let base = block * SHELL_BLOCK_SAMPLES;
+            Self::pulse_location_symbols(&mut tail, &top[base..base + SHELL_BLOCK_SAMPLES], 16)?;
+        }
+        for (block, &lc) in symbols.lsb_counts.iter().enumerate() {
+            let lsbs = lc as u32;
+            if lsbs == 0 {
+                continue;
+            }
+            let base = block * SHELL_BLOCK_SAMPLES;
+            for &raw in &symbols.e_raw[base..base + SHELL_BLOCK_SAMPLES] {
+                let mag = raw.unsigned_abs();
+                for j in (0..lsbs).rev() {
+                    tail.push((((mag >> j) & 1) as u8, LSB_ICDF));
+                }
+            }
+        }
+        for (block, &pb) in pulses_per_block.iter().enumerate() {
+            let icdf = sign_icdf(cfg.signal_type, cfg.qoff_type, pb as u32);
+            let base = block * SHELL_BLOCK_SAMPLES;
+            for &raw in &symbols.e_raw[base..base + SHELL_BLOCK_SAMPLES] {
+                if raw != 0 {
+                    tail.push((u8::from(raw >= 0), icdf));
+                }
+            }
+        }
+        let mut best = (0u8, usize::MAX);
+        for rl in 0..=8u8 {
+            let mut re = RangeEncoder::new();
+            re.enc_icdf(rl as usize, rate_level_icdf, 8);
+            for (block, &pb) in pulses_per_block.iter().enumerate() {
+                let lsbs = symbols.lsb_counts[block] as u32;
+                let p = pb as usize;
+                if lsbs == 0 {
+                    re.enc_icdf(p, PULSE_COUNT_ICDFS[rl as usize], 8);
+                } else {
+                    re.enc_icdf(17, PULSE_COUNT_ICDFS[rl as usize], 8);
+                    for _ in 1..lsbs {
+                        re.enc_icdf(17, PULSE_COUNT_ICDFS[9], 8);
+                    }
+                    if lsbs < 10 {
+                        re.enc_icdf(p, PULSE_COUNT_ICDFS[9], 8);
+                    } else {
+                        re.enc_icdf(p, PULSE_COUNT_ICDFS[10], 8);
+                    }
+                }
+            }
+            for &(k, icdf) in &tail {
+                re.enc_icdf(usize::from(k), icdf, 8);
+            }
+            let len = re.finish().len();
+            if len < best.1 {
+                best = (rl, len);
+            }
+        }
+        Ok(best.0)
+    }
+
+    /// [`Self::encode_pulse_locations`]'s symbols, appended to `out`
+    /// instead of coded.
+    fn pulse_location_symbols(
+        out: &mut Vec<(u8, &'static [u8])>,
+        top: &[u32],
+        partition_size: usize,
+    ) -> Result<(), Error> {
+        if partition_size == 1 {
+            return Ok(());
+        }
+        let pulses: u32 = top.iter().sum();
+        let half = partition_size / 2;
+        let left: u32 = top[..half].iter().sum();
+        let right = pulses - left;
+        let icdf = split_icdf(partition_size, pulses as u8);
+        let k = left as usize;
+        let width = if k == 0 {
+            256 - icdf[0] as u32
+        } else {
+            icdf[k - 1] as u32 - icdf[k] as u32
+        };
+        if width == 0 {
+            return Err(Error::MalformedPacket);
+        }
+        out.push((k as u8, icdf));
+        if left > 0 {
+            Self::pulse_location_symbols(out, &top[..half], half)?;
+        }
+        if right > 0 {
+            Self::pulse_location_symbols(out, &top[half..], half)?;
+        }
+        Ok(())
+    }
+
     /// Recursive helper mirroring [`Self::decode_pulse_locations`]:
     /// write the §4.2.7.8.3 left-half counts, preorder, for a
     /// partition whose per-sample pre-LSB magnitudes are `top`.
