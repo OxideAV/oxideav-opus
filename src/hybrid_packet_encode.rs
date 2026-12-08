@@ -14,7 +14,7 @@
 //! allpass stage delays 33.9 samples at 100 Hz and 36.9 at 7.5 kHz)
 //! and the §4.2.8 one-sample internal-rate delay (3 samples). The
 //! decimator is designed against the resampler's measured response
-//! so the sum is 120 samples across its pass band (within 0.1
+//! so the sum is 120 samples across its pass band (within 0.2
 //! sample); both layers therefore land 120 samples late together, and
 //! the encoder feeds the same input frame to both.
 //!
@@ -102,12 +102,18 @@ pub(crate) const SILK_CHAIN_DELAY_48K: f64 = 120.0;
 const DECIM_DESIGN_GRID: usize = 1024;
 
 /// Pass-band edge of the decimator design, as a fraction of the
-/// internal Nyquist frequency.
-const DECIM_PASS_FRACTION: f64 = 0.8;
+/// internal Nyquist frequency. An edge at 0.8 lost the top fifth of
+/// every SILK band (NB −8 dB at 3.5 kHz, WB from 6.4 kHz) and, in
+/// Hybrid, left a 6.4–8 kHz hole below the CELT bands (17.., 8 kHz
+/// up): on the Voip clips the balanced score was 0.2–0.5 dB lower
+/// and the noise-to-mask 0.05–0.27 dB higher at 8–32 kb/s.
+const DECIM_PASS_FRACTION: f64 = 0.92;
 
 /// Stop-band edge of the decimator design, as a fraction of the
-/// internal Nyquist frequency.
-const DECIM_STOP_FRACTION: f64 = 1.0;
+/// internal Nyquist frequency. The transition band straddles Nyquist
+/// symmetrically: what folds back lands in the top 8 % of the band,
+/// already in the decimator's own roll-off.
+const DECIM_STOP_FRACTION: f64 = 1.08;
 
 /// Stop-band weight of the least-squares design (pass band 1).
 const DECIM_STOP_WEIGHT: f64 = 20.0;
@@ -2087,9 +2093,11 @@ mod tests {
 
     /// The decimators equalise the decoder resampler's frequency-
     /// dependent delay: encoder decimator + §4.2.8 delay + §4.2.9
-    /// resampler lands within 0.1 samples (2 µs) of the 120-sample
-    /// timeline across 80% of every internal band (the linear-phase
-    /// design missed by up to 4.3 samples at the NB band edge).
+    /// resampler lands within 0.2 samples (4 µs) of the 120-sample
+    /// timeline across the 92% pass band of every internal band (the
+    /// linear-phase design missed by up to 4.3 samples at the NB band
+    /// edge). The widest miss, 0.15 samples, is at 100 Hz on the NB
+    /// designs; from 350 Hz up every design is within 0.05.
     #[test]
     fn decimator_chain_lands_on_the_120_sample_timeline() {
         for (ratio, taps, extra) in [
@@ -2099,12 +2107,12 @@ mod tests {
             (6, 165, 2),
             (3, 159, 2),
         ] {
-            let edge = 0.8 * 24_000.0 / ratio as f64;
+            let edge = DECIM_PASS_FRACTION * 24_000.0 / ratio as f64;
             let mut f = 100.0;
             while f <= edge {
                 let d = chain_phase_delay(ratio, taps, extra, f);
                 assert!(
-                    (d - SILK_CHAIN_DELAY_48K).abs() <= 0.1,
+                    (d - SILK_CHAIN_DELAY_48K).abs() <= 0.2,
                     "ratio {ratio} taps {taps}: {f} Hz delay {d:.3}"
                 );
                 f += 250.0;

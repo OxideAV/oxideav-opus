@@ -88,17 +88,18 @@ fn run(signal: &str, seconds: f64, channels: usize, mode: Mode, kbps: u32, vbr: 
 /// shapes for its own share of the bits, and at 48 kb/s the mid of
 /// this clip carries enough of them to pass the knee. All six were
 /// re-taken when the default complexity rung moved to the 2-state
-/// §5.2.3.8 trellis, checked equal to the same encoder with the chirp
-/// spread forced to the §5.2.3.3 pair at every rate.
+/// §5.2.3.8 trellis, and again when the 48 kHz → SILK decimator's
+/// pass band widened, each time checked equal to the same encoder
+/// with the chirp spread forced to the §5.2.3.3 pair at every rate.
 #[test]
 fn low_rate_streams_keep_the_rfc_chirps() {
     let cases: [(&str, usize, Mode, u32, bool, u64); 6] = [
-        ("speech", 1, Mode::SilkOnly, 16, true, 0x4356_0e08_d705_3a3b),
-        ("music", 1, Mode::SilkOnly, 12, false, 0x3dc7_93e8_50a5_2d90),
-        ("speech", 2, Mode::SilkOnly, 32, true, 0x484d_0cff_ff5b_09e6),
-        ("speech", 1, Mode::Hybrid, 24, true, 0x8570_453d_2108_d7e0),
-        ("music", 1, Mode::Hybrid, 16, false, 0x49f4_f364_b46c_99ee),
-        ("music", 2, Mode::Hybrid, 32, true, 0x6d9b_7ad6_21f5_9a41),
+        ("speech", 1, Mode::SilkOnly, 16, true, 0xe5ee_7161_7295_d9d7),
+        ("music", 1, Mode::SilkOnly, 12, false, 0xa715_4dfc_1eb0_9c58),
+        ("speech", 2, Mode::SilkOnly, 32, true, 0x8084_087e_89a8_2d2a),
+        ("speech", 1, Mode::Hybrid, 24, true, 0x2b5b_1507_3371_053f),
+        ("music", 1, Mode::Hybrid, 16, false, 0x9608_9b98_a222_58bb),
+        ("music", 2, Mode::Hybrid, 32, true, 0x7759_b225_5545_5dd7),
     ];
     let mut bad = Vec::new();
     for (signal, ch, mode, kbps, vbr, want) in cases {
