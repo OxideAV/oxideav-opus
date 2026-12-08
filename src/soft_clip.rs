@@ -17,6 +17,13 @@
 //! runs past the end of a frame continues into the next one. One that
 //! would start before the frame cannot reach output already delivered,
 //! so it is cut there.
+//!
+//! The decoder runs it as a final pass over its finished, saturated
+//! 16-bit output ([`SoftClip::process_output`]): the whole decode, the
+//! Hybrid layer sums and the §4.5 cross-fades included, is the same
+//! single-precision signal and rounding with soft clipping on or off,
+//! and the clipper only consults the unrounded signal where the
+//! saturated output sits on a rail, for the size of the over.
 
 /// Half-width of each gain dip, in milliseconds.
 pub(crate) const HALF_WIDTH_MS: usize = 2;
@@ -72,6 +79,44 @@ impl SoftClip {
                 (f64::from(x) * (1.0 - r)).round().clamp(-32768.0, 32767.0) as i16
             };
         });
+    }
+
+    /// Soft-clip finished decoder output in place: `pcm` is the
+    /// saturated 16-bit rounding of `signal` (the unrounded output on
+    /// the same 16-bit scale, index-aligned). A sample of `pcm` on a
+    /// rail takes its unsaturated rounding from `signal` (an over when
+    /// that lies beyond full scale); every other sample is its own
+    /// unsaturated value. Without any over or carried dip `pcm` is left
+    /// as it is. A `signal` of another length is ignored (no over is
+    /// detected; carried dips still complete).
+    pub(crate) fn process_output(
+        &mut self,
+        pcm: &mut [i16],
+        signal: &[f32],
+        channels: usize,
+        rate_hz: u32,
+    ) {
+        let signal = (signal.len() == pcm.len()).then_some(signal);
+        let wide_at = |k: usize, s: i16| -> i32 {
+            match (s, signal) {
+                (i16::MAX, Some(f)) => crate::celt_synth_f32::to_i32_round(f[k]).max(32767),
+                (i16::MIN, Some(f)) => crate::celt_synth_f32::to_i32_round(f[k]).min(-32768),
+                _ => i32::from(s),
+            }
+        };
+        let any_over = pcm
+            .iter()
+            .enumerate()
+            .any(|(k, &s)| needed_reduction(wide_at(k, s)) != 0.0);
+        if !any_over && self.carry.iter().all(Vec::is_empty) {
+            return;
+        }
+        let wide: Vec<i32> = pcm
+            .iter()
+            .enumerate()
+            .map(|(k, &s)| wide_at(k, s))
+            .collect();
+        self.process(&wide, pcm, channels, rate_hz);
     }
 
     /// Soft-clip interleaved float samples (full scale ±1.0) in place:
@@ -239,6 +284,30 @@ mod tests {
         assert_eq!(&pcm[..2], &quiet[..2]);
         assert_eq!(&pcm[250..], &quiet[250..]);
         assert!(pcm[99] < 0.25);
+    }
+
+    #[test]
+    fn output_pass_reads_overs_from_the_signal_on_the_rails_only() {
+        let mut signal: Vec<f32> = (0..400).map(|i| (i % 50) as f32 * 300.5).collect();
+        signal[200] = 50_000.0;
+        signal[300] = 32_767.4; // rounds to full scale: no over
+        let pcm: Vec<i16> = signal
+            .iter()
+            .map(|&v| crate::celt_synth_f32::to_i16_round(v))
+            .collect();
+        let mut out = pcm.clone();
+        let mut clip = SoftClip::default();
+        clip.process_output(&mut out, &signal, 1, 48_000);
+        assert_eq!(out[200], 32767);
+        assert!(out[199] < pcm[199]);
+        // Beyond the half-width (96 samples) nothing changes.
+        assert_eq!(&out[..104], &pcm[..104]);
+        assert_eq!(&out[297..], &pcm[297..]);
+        // In-range output with no carried dip is left as it is, whatever
+        // the unrounded signal says off the rails.
+        let mut quiet = pcm[..100].to_vec();
+        clip.process_output(&mut quiet, &[1.0e9; 100], 1, 48_000);
+        assert_eq!(quiet, &pcm[..100]);
     }
 
     #[test]

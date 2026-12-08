@@ -807,17 +807,45 @@ impl OpusDecoder {
         self.phase_inversion_disabled
     }
 
-    /// Convert unsaturated interleaved samples to the 16-bit output,
-    /// through the soft clipper unless it is off.
-    fn clip_into(&mut self, wide: &[i32], out: &mut [i16], channels: usize) {
-        if self.hard_clip {
-            for (o, &x) in out.iter_mut().zip(wide) {
-                *o = x.clamp(-32768, 32767) as i16;
-            }
-        } else {
-            let rate = self.output_rate_hz();
-            self.soft_clip.process(wide, out, channels, rate);
+    /// Convert unsaturated interleaved samples to the 16-bit output by
+    /// saturation, as the RFC 6716 reference listing does. The output
+    /// soft clipper does not run here: it is a final pass over the
+    /// finished output ([`Self::finish_output`]), so every stage up to
+    /// it computes the same signal with soft clipping on or off.
+    fn saturate_into(wide: &[i32], out: &mut [i16]) {
+        for (o, &x) in out.iter_mut().zip(wide) {
+            *o = x.clamp(-32768, 32767) as i16;
         }
+    }
+
+    /// End a public 16-bit decode: drop the float twin the call set up
+    /// (`own`) and run the output soft clipper (when on) over the
+    /// finished output, with the twin giving the size of each over.
+    fn finish_output(
+        &mut self,
+        own: bool,
+        out: Result<DecodedAudio, Error>,
+    ) -> Result<DecodedAudio, Error> {
+        let twin = if own { self.flt.take() } else { None };
+        let mut out = out?;
+        if !self.hard_clip {
+            let pcm = std::mem::take(&mut out.pcm);
+            out.pcm = self.soft_clip_pass(pcm, twin.as_deref().unwrap_or(&[]), out.channels);
+        }
+        Ok(out)
+    }
+
+    /// The output soft clipper (when on) over finished, saturated
+    /// 16-bit output `pcm` whose unrounded twin (16-bit scale,
+    /// index-aligned) is `twin`.
+    fn soft_clip_pass(&mut self, mut pcm: Vec<i16>, twin: &[f32], channels: u8) -> Vec<i16> {
+        if self.hard_clip {
+            return pcm;
+        }
+        let rate = self.output_rate_hz();
+        self.soft_clip
+            .process_output(&mut pcm, twin, channels as usize, rate);
+        pcm
     }
 
     /// Decode one complete Opus packet into interleaved 48 kHz PCM.
@@ -831,10 +859,7 @@ impl OpusDecoder {
         let parsed = OpusPacket::parse(packet)?;
         let own = self.own_twin();
         let out = self.decode_parsed_packet(parsed);
-        if own {
-            self.flt = None;
-        }
-        out
+        self.finish_output(own, out)
     }
 
     /// Decode one complete Opus packet that uses RFC 6716 Appendix-B
@@ -846,10 +871,7 @@ impl OpusDecoder {
         let parsed = crate::framing_self_delim::parse_self_delimited(packet)?.packet;
         let own = self.own_twin();
         let out = self.decode_parsed_packet(parsed);
-        if own {
-            self.flt = None;
-        }
-        out
+        self.finish_output(own, out)
     }
 
     /// [`Self::decode_packet`] with floating-point output: the same
@@ -891,8 +913,11 @@ impl OpusDecoder {
     /// before 16-bit rounding.
     pub fn conceal_loss_f32(&mut self) -> DecodedAudioF32 {
         self.flt = Some(Vec::new());
-        let audio = self.conceal_loss();
+        let mut audio = self.conceal_loss_inner();
         let flt = self.flt.take().unwrap_or_default();
+        // The 16-bit output is not delivered, but it keeps the soft
+        // clipper's timeline continuous.
+        audio.pcm = self.soft_clip_pass(std::mem::take(&mut audio.pcm), &flt, audio.channels);
         DecodedAudioF32::from_twin(flt, &audio)
     }
 
@@ -904,7 +929,13 @@ impl OpusDecoder {
         let audio = self.decode_parsed_packet(parsed);
         let flt = self.flt.take().unwrap_or_default();
         match audio {
-            Ok(audio) => DecodedAudioF32::from_twin(flt, &audio),
+            Ok(mut audio) => {
+                // The 16-bit output is not delivered, but it keeps the
+                // soft clipper's timeline continuous.
+                let pcm = std::mem::take(&mut audio.pcm);
+                audio.pcm = self.soft_clip_pass(pcm, &flt, audio.channels);
+                DecodedAudioF32::from_twin(flt, &audio)
+            }
             Err(_) => DecodedAudioF32::new(
                 Vec::new(),
                 self.out_ch(1),
@@ -1137,10 +1168,10 @@ impl OpusDecoder {
     pub fn conceal_loss(&mut self) -> DecodedAudio {
         let own = self.own_twin();
         let out = self.conceal_loss_inner();
-        if own {
-            self.flt = None;
+        match self.finish_output(own, Ok(out)) {
+            Ok(out) => out,
+            Err(_) => unreachable!("concealment does not fail"),
         }
-        out
     }
 
     fn conceal_loss_inner(&mut self) -> DecodedAudio {
@@ -1245,11 +1276,6 @@ impl OpusDecoder {
         let fill = self.take_transition_fill(channels as usize);
 
         let start = pcm.len();
-        if routing.operating_mode == OperatingMode::SilkOnly {
-            // SILK-only output is integer and never exceeds full scale;
-            // a dip carried from a clipped CELT frame ends here.
-            self.soft_clip.reset();
-        }
         let outcome = match routing.operating_mode {
             OperatingMode::SilkOnly => self.decode_silk_only_frame(frame, routing, pcm),
             OperatingMode::CeltOnly => self.decode_celt_only_frame(frame, routing, pcm),
@@ -1315,25 +1341,23 @@ impl OpusDecoder {
         }
     }
 
-    /// Whether the float twin runs alongside an i16 decode: with hard
-    /// clipping the i16 output is the listing's (round half up after
-    /// saturation, no soft clip), so the §4.5 stitching stages, which
-    /// the listing computes on the unquantised signals, re-derive their
-    /// i16 samples from the twin.
+    /// Set up the float twin for an i16 decode unless one runs: the i16
+    /// output is the listing's (round half up after saturation), so
+    /// the §4.5 stitching stages, which the listing computes on the
+    /// unquantised signals, re-derive their i16 samples from the twin,
+    /// and the output soft clipper reads the size of each over from
+    /// it. Returns whether this call set it up.
     fn own_twin(&mut self) -> bool {
-        let own = self.flt.is_none() && self.hard_clip;
+        let own = self.flt.is_none();
         if own {
             self.flt = Some(Vec::new());
         }
         own
     }
 
-    /// Re-derive `pcm[start..start + len]` from the float twin (hard
-    /// clipping only), as the listing rounds its float output.
+    /// Re-derive `pcm[start..start + len]` from the float twin, as the
+    /// listing rounds its float output.
     fn pcm_from_twin(&self, pcm: &mut [i16], start: usize, len: usize) {
-        if !self.hard_clip {
-            return;
-        }
         if let Some(flt) = self.flt.as_ref() {
             for (o, &f) in pcm[start..start + len]
                 .iter_mut()
@@ -1369,7 +1393,7 @@ impl OpusDecoder {
             f
         });
         let mut out = vec![0i16; wide.len()];
-        self.clip_into(&wide, &mut out, channels);
+        Self::saturate_into(&wide, &mut out);
         Some(DualPcm { pcm: out, flt })
     }
 
@@ -2432,7 +2456,7 @@ impl OpusDecoder {
                 sum[k] = crate::celt_synth_f32::to_i32_round(v);
             }
         }
-        self.clip_into(&sum, out, channels);
+        Self::saturate_into(&sum, out);
         true
     }
 
@@ -2481,15 +2505,9 @@ impl OpusDecoder {
             self.celt_synth.clone(),
             self.celt_energy.clone(),
             self.celt_loss_count,
-            self.soft_clip.clone(),
         );
         let fill = self.conceal_celt_only(50, channels, end);
-        (
-            self.celt_synth,
-            self.celt_energy,
-            self.celt_loss_count,
-            self.soft_clip,
-        ) = saved;
+        (self.celt_synth, self.celt_energy, self.celt_loss_count) = saved;
         fill
     }
 
@@ -2525,12 +2543,8 @@ impl OpusDecoder {
             .is_some()
             .then(|| out.iter().map(|&s| f32::from(s)).collect::<Vec<_>>());
         if prev == OperatingMode::Hybrid {
-            // The fill is not part of the output timeline the soft
-            // clipper tracks: leave its carried state untouched.
-            let soft_clip = self.soft_clip.clone();
             let start = crate::celt_band_layout::HYBRID_FIRST_CODED_BAND;
             self.conceal_celt_layer(start, end, tenths, ch, &mut out, flt.as_deref_mut());
-            self.soft_clip = soft_clip;
         }
         Some(DualPcm { pcm: out, flt })
     }
@@ -2568,9 +2582,6 @@ impl OpusDecoder {
         let fill = self.take_transition_fill(ch);
 
         let mut out = vec![0i16; self.out_samples(tenths) * ch];
-        if mode == OperatingMode::SilkOnly {
-            self.soft_clip.reset();
-        }
         if mode != OperatingMode::CeltOnly {
             // Nothing to conceal from (no SILK state, or one just reset
             // after CELT-only) leaves the SILK layer silent, as the
@@ -2617,13 +2628,9 @@ impl OpusDecoder {
         out: &mut [i16],
         flt: Option<&mut Vec<f32>>,
     ) {
-        // With hard clipping the i16 output is the listing's rounding of
-        // its single-precision signal: stitch on the float twin (a local
-        // one of `out` when none runs) and re-derive `out` from it.
-        if !self.hard_clip {
-            self.fec_finish_frame_with(routing, fill, out, flt);
-            return;
-        }
+        // The i16 output is the listing's rounding of its
+        // single-precision signal: stitch on the float twin (a local one
+        // of `out` when none runs) and re-derive `out` from it.
         let mut local = Vec::new();
         let twin = match flt {
             Some(f) => f,
@@ -2712,8 +2719,7 @@ impl OpusDecoder {
         let ch = channels as usize;
         let want_float = self.flt.is_some();
         if mode == OperatingMode::CeltOnly {
-            // The CELT decoder's own concealment, on its carried state
-            // (it passes the soft clipper like a decoded CELT frame).
+            // The CELT decoder's own concealment, on its carried state.
             let end = self.celt_last_end;
             if let Some(chunk) = self.conceal_celt_only(frame_tenths_ms, ch, end) {
                 // Keep the output-rate history continuous for a later
@@ -2721,11 +2727,6 @@ impl OpusDecoder {
                 self.plc.feed_decoded(&chunk.pcm, ch);
                 return chunk;
             }
-        }
-        if mode != OperatingMode::Hybrid {
-            // Only the CELT layer passes the soft clipper here; any dip
-            // it carried ends with this frame.
-            self.soft_clip.reset();
         }
         if mode != OperatingMode::CeltOnly {
             let mut out = vec![0i16; per_channel * ch];
@@ -2892,7 +2893,7 @@ impl OpusDecoder {
         let mut wide = vec![0i32; per_channel * channels];
         decimate_interleaved(&frame_pcm, &mut wide, channels, ds);
         let region = &mut pcm[pcm_start..pcm_start + per_channel * channels];
-        self.clip_into(&wide, region, channels);
+        Self::saturate_into(&wide, region);
         if let (Some(flt), Some(frame_flt)) = (self.flt.as_mut(), frame_flt.as_ref()) {
             let dst = &mut flt[pcm_start..pcm_start + per_channel * channels];
             decimate_interleaved(frame_flt, dst, channels, ds);
@@ -2960,13 +2961,22 @@ impl OpusDecoder {
     pub fn decode_packet_fec(&mut self, packet: &[u8]) -> Result<FecRecovered, Error> {
         let own = self.own_twin();
         let out = self.decode_packet_fec_inner(packet);
-        if own {
-            self.flt = None;
+        let twin = if own { self.flt.take() } else { None };
+        let (mut out, decoded) = out?;
+        // The output soft clipper runs over audio the decoder produced
+        // (not over the silence of a carrier it could not use).
+        if decoded {
+            let pcm = std::mem::take(&mut out.pcm);
+            out.pcm = self.soft_clip_pass(pcm, twin.as_deref().unwrap_or(&[]), out.channels);
         }
-        out
+        Ok(out)
     }
 
-    fn decode_packet_fec_inner(&mut self, packet: &[u8]) -> Result<FecRecovered, Error> {
+    /// [`Self::decode_packet_fec`] before the output soft clipper; also
+    /// returns whether any audio was decoded (`false` for the silence
+    /// of an unusable carrier). The float twin, when one runs, stays
+    /// index-aligned with the returned output.
+    fn decode_packet_fec_inner(&mut self, packet: &[u8]) -> Result<(FecRecovered, bool), Error> {
         self.fec_carrier = None;
         let parsed = OpusPacket::parse(packet)?;
         let routing = OpusFrameRouting::from_toc(parsed.toc);
@@ -2997,13 +3007,13 @@ impl OpusDecoder {
             if frames.first().is_some_and(|f| f.len() > 1) {
                 self.fec_carrier = Some((routing, frames.len()));
             }
-            return Ok(silence(self, FecDecodeStatus::NotSilk));
+            return Ok((silence(self, FecDecodeStatus::NotSilk), false));
         }
         let Some(head) = frames.first() else {
-            return Ok(silence(self, FecDecodeStatus::DecodeError));
+            return Ok((silence(self, FecDecodeStatus::DecodeError), false));
         };
         if head.len() <= 1 {
-            return Ok(silence(self, FecDecodeStatus::NoLbrr));
+            return Ok((silence(self, FecDecodeStatus::NoLbrr), false));
         }
 
         // Which frames carry LBRR data (probed without touching the
@@ -3016,7 +3026,7 @@ impl OpusDecoder {
             // No LBRR in the carrier: the fallback concealment is the
             // carrier's FEC decode (see `fec_carrier`).
             self.fec_carrier = Some((routing, frames.len()));
-            return Ok(silence(self, FecDecodeStatus::NoLbrr));
+            return Ok((silence(self, FecDecodeStatus::NoLbrr), false));
         }
 
         let mut pcm: Vec<i16> = Vec::with_capacity(per_frame * frames.len());
@@ -3032,22 +3042,27 @@ impl OpusDecoder {
             } else if lbrr {
                 let (out, ok) = self.fec_recover_frame(frame, &routing);
                 recovered |= ok;
-                pcm.extend_from_slice(&out);
+                pcm.extend_from_slice(&out.pcm);
+                self.flt_extend(&out);
             } else {
                 let chunk = self.conceal_fec_carrier(&routing);
                 pcm.extend_from_slice(&chunk.pcm);
+                self.flt_extend(&chunk);
             }
         }
-        Ok(FecRecovered {
-            pcm,
-            channels,
-            sample_rate_hz: self.output_rate_hz(),
-            status: if recovered {
-                FecDecodeStatus::Recovered
-            } else {
-                FecDecodeStatus::DecodeError
+        Ok((
+            FecRecovered {
+                pcm,
+                channels,
+                sample_rate_hz: self.output_rate_hz(),
+                status: if recovered {
+                    FecDecodeStatus::Recovered
+                } else {
+                    FecDecodeStatus::DecodeError
+                },
             },
-        })
+            true,
+        ))
     }
 
     /// Whether a SILK-bearing Opus `frame` of `routing` carries §4.2.5
@@ -3067,9 +3082,10 @@ impl OpusDecoder {
     /// carrier that has LBRR data: its §4.2.5 LBRR frames recovered
     /// (intervals without one concealed), as a frame of the carrier's
     /// mode with the §4.5 seam handling and (for Hybrid) the CELT
-    /// layer concealed. Returns the frame's output and whether the
-    /// recovery succeeded (silence of the frame's length otherwise).
-    fn fec_recover_frame(&mut self, frame: &[u8], routing: &OpusFrameRouting) -> (Vec<i16>, bool) {
+    /// layer concealed. Returns the frame's output (with its float
+    /// twin) and whether the recovery succeeded (silence of the frame's
+    /// length otherwise).
+    fn fec_recover_frame(&mut self, frame: &[u8], routing: &OpusFrameRouting) -> (DualPcm, bool) {
         let stream_channels = routing.channel_count();
         let channels = self.out_ch(stream_channels);
         let per_channel = self.out_samples(routing.frame_size_tenths_ms);
@@ -3102,21 +3118,29 @@ impl OpusDecoder {
                 _ => false,
             }
         };
+        let mut twin: Vec<f32> = pcm.iter().map(|&s| f32::from(s)).collect();
         if !ok {
-            return (pcm, false);
+            return (
+                DualPcm {
+                    pcm,
+                    flt: Some(twin),
+                },
+                false,
+            );
         }
 
         // The Appendix A decoder's FEC decode conceals the carrier's
         // CELT layer (and joins the seam) around the recovered SILK
         // layer; that concealment counts in the CELT layer's loss run
         // (the next FEC frame of a multi-frame carrier continues it).
-        self.fec_finish_frame(routing, fill, &mut pcm, None);
+        self.fec_finish_frame(routing, fill, &mut pcm, Some(&mut twin));
         // A real recovery is stream audio: a pending concealment tail
         // joins the recovered frame (the first real audio after the
         // concealment run), as it would a decoded one, and the frame
         // is recorded as §4.4 concealment history so a further loss
         // extrapolates from the recovered signal, not from before it.
-        self.plc.apply_tail(&mut pcm, channels as usize);
+        self.plc
+            .apply_tail_dual(&mut pcm, Some(&mut twin), channels as usize);
         self.plc.feed_decoded(&pcm, channels as usize);
         // The recovered frame is now the previous frame: the carrier's
         // own decode continues from it with no further transition
@@ -3125,9 +3149,14 @@ impl OpusDecoder {
         self.last_redundancy = crate::celt_redundancy::RedundancyDecision::NotPresent;
         self.last_channels = Some(stream_channels);
         self.last_frame_tenths_ms = Some(routing.frame_size_tenths_ms);
-        self.soft_clip.reset();
         self.final_range = 0;
-        (pcm, true)
+        (
+            DualPcm {
+                pcm,
+                flt: Some(twin),
+            },
+            true,
+        )
     }
 
     /// Decode and synthesize the §4.2.5 mono LBRR frame(s) of one
@@ -3696,7 +3725,7 @@ impl OpusDecoder {
                     sum[k] = crate::celt_synth_f32::to_i32_round(v);
                 }
             }
-            self.clip_into(&sum, region, channels);
+            Self::saturate_into(&sum, region);
             // The float twin sums the unquantised CELT layer onto the
             // (exact) SILK layer, with no rounding or clipping.
             if let Some(flt) = self.flt.as_mut() {
@@ -3847,21 +3876,8 @@ impl OpusDecoder {
             decimate_interleaved(&f48, &mut f, channels, ds);
             f
         });
-        // The redundant frame is a separate signal cross-lapped into the
-        // main output: clip it on its own, without the carried state.
         let mut red_out = vec![0i16; wide.len()];
-        if self.hard_clip {
-            for (o, &x) in red_out.iter_mut().zip(&wide) {
-                *o = x.clamp(-32768, 32767) as i16;
-            }
-        } else {
-            crate::soft_clip::SoftClip::default().process(
-                &wide,
-                &mut red_out,
-                channels,
-                self.output_rate_hz(),
-            );
-        }
+        Self::saturate_into(&wide, &mut red_out);
         Some(DualPcm {
             pcm: red_out,
             flt: red_flt,
