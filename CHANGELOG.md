@@ -112,6 +112,11 @@ All notable changes to `oxideav-opus` are recorded here.
   the default complexity (1 at 0–3, 4 at 8–10). One-channel speech at
   12 kb/s gains about 4 dB on the balanced score; SILK encoding at the
   default complexity is about 40% slower per frame.
+- SILK encoding is about 1.5× faster (Hybrid about 1.4×) with
+  bit-identical output: LTP rewhitening computes only the lookback the
+  convolution reads, the trellis runs its states side by side, and the
+  excitation rate level is chosen by replaying its level-free symbols
+  through a counting range coder.
 - SILK input decimators are phase-equalised against the decoder's
   resampler, so SILK-only streams land within 0.5 samples of the
   declared 120-sample delay (was up to 1.5).

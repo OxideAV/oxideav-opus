@@ -204,8 +204,9 @@ apart; the one-channel SILK decode sat at 1 240 or 1 760 run to run):
 SILK encoding runs a 2-state §5.2.3.8 delayed-decision quantizer at
 the default complexity (about 40 % more instructions than one state;
 complexity 0–3 restores the single state) and codes one channel at
-16 kb/s in WB (about 65 % more instructions than MB). The CELT rows
-run code this round left untouched; they moved with the machine.
+16 kb/s in WB (about 65 % more instructions than MB). CELT decoding
+follows the reference listing's single-precision arithmetic, which is
+also about 1.4× faster than the earlier double-precision path.
 
 Not covered: the official `testvector01..12` set (not among the staged
 documents), decoding under simulated loss compared against a tool, and
