@@ -119,7 +119,7 @@ fn unrelated_payloads_do_not_resolve() {
 // the direct `make_decoder` / `make_encoder` calls construct the same
 // implementation.
 
-use oxideav_core::{CodecParameters, Frame, Packet, Rational, TimeBase};
+use oxideav_core::{CodecOptions, CodecParameters, Frame, Packet, Rational, TimeBase};
 
 /// Recover the raw Opus packets from an Ogg-Opus byte stream (RFC 3533
 /// page walk; packets end at every lacing value < 255). Test-only
@@ -198,7 +198,8 @@ fn core_packet(bytes: &[u8]) -> Packet {
 
 /// Decode one Ogg-Opus fixture through a registry-RESOLVED decoder
 /// (extradata = the stream's OpusHead packet, so the adapter owns the
-/// §5.1 pre-skip and output gain) and return `(interleaved pcm,
+/// §5.1 pre-skip and output gain) with the `soft-clip` option off (the
+/// reference decodes saturate) and return `(interleaved pcm,
 /// channels)`.
 fn registry_decode_fixture(stream: &[u8]) -> (Vec<i16>, usize) {
     let ctx = registered_context();
@@ -208,6 +209,7 @@ fn registry_decode_fixture(stream: &[u8]) -> (Vec<i16>, usize) {
     assert!(packets.len() > 2, "fixture must have headers + audio");
     let mut params = CodecParameters::audio(CodecId::new("opus"));
     params.extradata = packets[0].clone();
+    params.options = CodecOptions::new().set("soft-clip", "false");
     let mut dec = ctx.codecs.first_decoder(&params).expect("resolve decoder");
 
     let mut pcm: Vec<i16> = Vec::new();
@@ -236,6 +238,22 @@ fn registry_decode_fixture(stream: &[u8]) -> (Vec<i16>, usize) {
     (pcm, channels)
 }
 
+/// Require the registry decode to equal the reference decode bit for
+/// bit (the adapter trims the pre-skip; the reference is trimmed to the
+/// granule length).
+fn assert_registry_exact(name: &str, stream: &[u8], expected_wav: &[u8], channels: usize) {
+    let expected = wav_pcm_payload(expected_wav);
+    let (pcm, ch) = registry_decode_fixture(stream);
+    assert_eq!(ch, channels, "{name}");
+    assert!(pcm.len() >= expected.len(), "{name}: decode too short");
+    let got = &pcm[..expected.len()];
+    assert!(
+        got == expected.as_slice(),
+        "{name}: registry decode not bit-exact ({:.1} dB)",
+        snr_db(&expected, got)
+    );
+}
+
 #[test]
 fn registry_resolved_decoder_reproduces_the_silk_reference_decode() {
     // The NB mono SILK fixture decodes bit-exactly against its shipped
@@ -243,39 +261,30 @@ fn registry_resolved_decoder_reproduces_the_silk_reference_decode() {
     // (tests/silk_reference_waveform.rs); the registry-resolved path
     // must reproduce the same waveform, with the RFC 7845 §5.1
     // pre-skip applied by the adapter itself.
-    let stream = include_bytes!("fixtures/silk-nb-mono-16kbps.opus");
-    let expected = wav_pcm_payload(include_bytes!("fixtures/silk-nb-mono-16kbps.expected.wav"));
-    let (pcm, channels) = registry_decode_fixture(stream);
-    assert_eq!(channels, 1);
-    let snr = snr_db(&expected, &pcm);
-    assert!(
-        snr >= 100.0,
-        "registry-resolved decode must sit at the reference floor, got {snr:.1} dB"
+    assert_registry_exact(
+        "NB mono SILK",
+        include_bytes!("fixtures/silk-nb-mono-16kbps.opus"),
+        include_bytes!("fixtures/silk-nb-mono-16kbps.expected.wav"),
+        1,
     );
 }
 
 #[test]
 fn registry_resolved_decoder_handles_stereo_and_celt_streams() {
-    // WB stereo SILK (bit-exact reference agreement) and FB stereo
-    // CELT (float-noise floor ~88 dB direct) both decode through the
-    // registry-resolved adapter at their established gates.
-    let silk = include_bytes!("fixtures/silk-wb-stereo-20kbps.opus");
-    let silk_ref = wav_pcm_payload(include_bytes!(
-        "fixtures/silk-wb-stereo-20kbps.expected.wav"
-    ));
-    let (pcm, channels) = registry_decode_fixture(silk);
-    assert_eq!(channels, 2);
-    let snr = snr_db(&silk_ref, &pcm);
-    assert!(snr >= 100.0, "stereo SILK registry decode: {snr:.1} dB");
-
-    let celt = include_bytes!("fixtures/celt-fb-stereo-128kbps.opus");
-    let celt_ref = wav_pcm_payload(include_bytes!(
-        "fixtures/celt-fb-stereo-128kbps.expected.wav"
-    ));
-    let (pcm, channels) = registry_decode_fixture(celt);
-    assert_eq!(channels, 2);
-    let snr = snr_db(&celt_ref, &pcm);
-    assert!(snr >= 60.0, "CELT registry decode: {snr:.1} dB");
+    // WB stereo SILK and FB stereo CELT both decode through the
+    // registry-resolved adapter exactly as the direct decoder does.
+    assert_registry_exact(
+        "WB stereo SILK",
+        include_bytes!("fixtures/silk-wb-stereo-20kbps.opus"),
+        include_bytes!("fixtures/silk-wb-stereo-20kbps.expected.wav"),
+        2,
+    );
+    assert_registry_exact(
+        "FB stereo CELT",
+        include_bytes!("fixtures/celt-fb-stereo-128kbps.opus"),
+        include_bytes!("fixtures/celt-fb-stereo-128kbps.expected.wav"),
+        2,
+    );
 }
 
 #[test]
@@ -283,12 +292,12 @@ fn registry_resolved_decoder_assembles_multistream_51() {
     // The 5.1 fixture's OpusHead (mapping family 1, 4 streams / 2
     // coupled) routes the registry decoder through the multistream
     // assembly; the output must match the shipped reference decode.
-    let stream = include_bytes!("fixtures/multistream-5.1.opus");
-    let expected = wav_pcm_payload(include_bytes!("fixtures/multistream-5.1.expected.wav"));
-    let (pcm, channels) = registry_decode_fixture(stream);
-    assert_eq!(channels, 6);
-    let snr = snr_db(&expected, &pcm);
-    assert!(snr >= 60.0, "5.1 registry decode: {snr:.1} dB");
+    assert_registry_exact(
+        "5.1",
+        include_bytes!("fixtures/multistream-5.1.opus"),
+        include_bytes!("fixtures/multistream-5.1.expected.wav"),
+        6,
+    );
 }
 
 #[test]

@@ -10,12 +10,10 @@
 //! state carries into the first CELT-only frames — a wrong placement
 //! desynchronizes the inter-coded energy of the whole CELT segment).
 //!
-//! The comparison is segment-aware (Hybrid segment / transition
-//! window / CELT-only segment) plus a whole-stream waveform gate: the
-//! §4.2.9 upsampler's calibrated group delay lands the Hybrid SILK
-//! band on the CELT layer's timeline, so the whole stream measures
-//! ~82 dB against the reference decode. The tiny Ogg walker mirrors
-//! `celt_fixture_decode.rs`.
+//! The decode, with hard clipping as in the listing's demo program,
+//! must match the reference decode bit for bit; a mismatch is reported
+//! per segment (Hybrid / transition window / CELT-only). The tiny Ogg
+//! walker mirrors `celt_fixture_decode.rs`.
 
 use oxideav_opus::{FrameDecodeStatus, OpusDecoder};
 
@@ -87,13 +85,9 @@ fn snr_db(want: &[i16], got: &[i16]) -> f64 {
 }
 
 /// The stream decodes end-to-end (both modes report real-audio
-/// statuses) and every segment matches the reference decode at
-/// waveform level: the Hybrid segment (~80+ dB through the
-/// delay-calibrated §4.2.9 upsampler), the transition window and the
-/// CELT-only segment (reference-exact at ~107–109 dB), and the whole
-/// stream (~82 dB). The thresholds leave margin while still being
-/// unreachable by a structurally wrong transition or a one-sample
-/// SILK↔CELT misalignment.
+/// statuses) and matches the reference decode bit for bit: the Hybrid
+/// segment (the bit-exact SILK band through the §4.2.9 upsampler plus
+/// the CELT layer), the transition window and the CELT-only segment.
 #[test]
 fn hybrid_to_celt_switch_with_redundancy_matches_reference() {
     let mut packets = ogg_packets(FIXTURE);
@@ -101,6 +95,7 @@ fn hybrid_to_celt_switch_with_redundancy_matches_reference() {
     packets.drain(..2);
 
     let mut dec = OpusDecoder::new();
+    dec.set_soft_clip(false);
     let mut pcm: Vec<i16> = Vec::new();
     let mut hybrid_frames = 0usize;
     let mut celt_frames = 0usize;
@@ -122,46 +117,21 @@ fn hybrid_to_celt_switch_with_redundancy_matches_reference() {
     assert!(celt_frames > 0, "fixture must exercise the CELT-only mode");
 
     let expected = wav_pcm_payload(EXPECTED);
-    let got = &pcm[pre_skip..];
-    let n = expected.len().min(got.len());
+    let got = &pcm[pre_skip..pre_skip + expected.len()];
 
     // Segment map (from the fixture's generation recipe): tone →
-    // Hybrid for the first 0.7 s, full-band content → CELT after.
+    // Hybrid for the first 0.7 s, full-band content → CELT after; the
+    // transition window holds the §4.5.1.4 redundant-frame cross-lap
+    // and the first CELT-only frames running on the redundant frame's
+    // warmed state.
     let switch = 33_600usize; // 0.7 s at 48 kHz
-    assert!(n > switch + 10_000, "decoded stream too short: {n}");
-
-    // Hybrid segment: waveform-level agreement. The reference §4.2.9
-    // resampler puts the (bit-exact) SILK band on the reference
-    // timeline, so only the CELT layer's float arithmetic separates the
-    // decodes (measured ~100 dB; 50 dB fails on one sample of
-    // SILK↔CELT misalignment).
-    let hybrid_seg = snr_db(&expected[..switch], &got[..switch]);
+    let trans_end = switch + 6_400;
+    assert!(expected.len() > trans_end, "reference too short");
     assert!(
-        hybrid_seg > 80.0,
-        "hybrid-segment SNR {hybrid_seg:.1} dB below threshold"
-    );
-
-    // Transition window (contains the §4.5.1.4 redundant-frame
-    // cross-lap and the first CELT-only frames running on the
-    // redundant frame's warmed state).
-    let trans = snr_db(
-        &expected[switch..switch + 6_400],
-        &got[switch..switch + 6_400],
-    );
-    assert!(
-        trans > 80.0,
-        "transition window SNR {trans:.1} dB below threshold"
-    );
-
-    // CELT-only segment: reference-exact decode.
-    let celt = snr_db(&expected[switch + 6_400..n], &got[switch + 6_400..n]);
-    assert!(celt > 90.0, "CELT segment SNR {celt:.1} dB below threshold");
-
-    // Whole-stream gate (measured ~82 dB): every segment, every
-    // transition, one number.
-    let whole = snr_db(&expected, got);
-    assert!(
-        whole > 90.0,
-        "whole-stream SNR {whole:.1} dB below threshold"
+        got == expected.as_slice(),
+        "not bit-exact: hybrid {:.1} dB, transition {:.1} dB, CELT {:.1} dB",
+        snr_db(&expected[..switch], &got[..switch]),
+        snr_db(&expected[switch..trans_end], &got[switch..trans_end]),
+        snr_db(&expected[trans_end..], &got[trans_end..])
     );
 }

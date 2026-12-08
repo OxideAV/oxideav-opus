@@ -6,25 +6,19 @@
 //! Every `*.expected<rate>.pcm` fixture is the raw s16le interleaved
 //! output of the reference listing's demo program (opaque invocation
 //! of the hash-verified, RFC 8251-patched build) decoding the SAME
-//! `.opus` stream at that output rate. The gates pin:
+//! `.opus` stream at that output rate. Every gate is **bit-exact**
+//! (decoded with hard clipping, as the demo program saturates):
 //!
-//! * **SILK-only** streams **bit-exactly** at every rate — the §4.2.7.9
-//!   fixed-point core and the full decoder-side §4.2.9 resampler
-//!   matrix (pass-through, fractional upsampling, and the AR2 +
-//!   decimating-FIR downsampling chains) reproduce the reference
-//!   sample-for-sample;
-//! * **CELT-only** streams: the reduced-rate structure (spectrum
+//! * **SILK-only** streams — the §4.2.7.9 fixed-point core and the
+//!   full decoder-side §4.2.9 resampler matrix (pass-through,
+//!   fractional upsampling, and the AR2 + decimating-FIR downsampling
+//!   chains);
+//! * **CELT-only** streams — the reduced-rate structure (spectrum
 //!   zeroed above the output Nyquist before the inverse MDCT,
-//!   de-emphasis decimation at phase 0) matches the reference
-//!   construction;
+//!   de-emphasis decimation at phase 0) on the listing's float path;
 //! * **Hybrid** streams and the **mode-switching** stream (§4.5
 //!   transitions, redundant-frame cross-laps) on the reduced-rate
 //!   timeline.
-//!
-//! The CELT path follows the listing's float build bit for bit; these
-//! reference decodes come from a build whose float rounding differs in
-//! isolated samples, which sets the floors of the CELT-bearing gates
-//! (110-122 dB measured; `mode-switching` at 8 kHz is bit-exact).
 //!
 //! The Ogg page walker mirrors `silk_fixture_decode.rs` — test-only
 //! fixture-loading scaffolding, not crate surface.
@@ -118,10 +112,9 @@ fn decode_at(stream: &[u8], rate: u32) -> (Vec<i16>, usize) {
     (pcm, channels)
 }
 
-/// Run one fixture gate: decode at `rate`, compare against the
-/// reference listing's reduced-rate decode, require `min_db` (and
-/// bit-exactness when `min_db` is infinite).
-fn gate(stream: &[u8], expected_raw: &[u8], rate: u32, channels: usize, min_db: f64) {
+/// Run one fixture gate: decode at `rate` and require the reference
+/// listing's reduced-rate decode bit for bit.
+fn gate(stream: &[u8], expected_raw: &[u8], rate: u32, channels: usize) {
     let expected = pcm_from_bytes(expected_raw);
     let (pcm, ch) = decode_at(stream, rate);
     assert_eq!(ch, channels);
@@ -130,20 +123,12 @@ fn gate(stream: &[u8], expected_raw: &[u8], rate: u32, channels: usize, min_db: 
         expected.len(),
         "sample-count mismatch at {rate} Hz"
     );
-    let snr = snr_db(&expected, &pcm);
-    eprintln!("reduced-rate gate: {rate} Hz, {channels} ch, snr {snr:.1} dB");
-    if min_db.is_infinite() {
-        assert_eq!(
-            max_abs_diff(&expected, &pcm),
-            0,
-            "expected a bit-exact reduced-rate SILK decode at {rate} Hz (snr {snr:.1} dB)"
-        );
-    } else {
-        assert!(
-            snr >= min_db,
-            "reduced-rate decode at {rate} Hz: {snr:.1} dB < {min_db} dB floor"
-        );
-    }
+    assert_eq!(
+        max_abs_diff(&expected, &pcm),
+        0,
+        "reduced-rate decode at {rate} Hz not bit-exact ({:.1} dB)",
+        snr_db(&expected, &pcm)
+    );
 }
 
 // ───────────────────────── SILK-only ─────────────────────────
@@ -157,7 +142,6 @@ fn silk_nb_mono_at_8k_is_bit_exact() {
         include_bytes!("fixtures/silk-nb-mono-16kbps.expected8000.pcm"),
         8_000,
         1,
-        f64::INFINITY,
     );
 }
 
@@ -170,7 +154,6 @@ fn silk_nb_mono_at_24k_is_bit_exact() {
         include_bytes!("fixtures/silk-nb-mono-16kbps.expected24000.pcm"),
         24_000,
         1,
-        f64::INFINITY,
     );
 }
 
@@ -182,7 +165,6 @@ fn silk_mb_60ms_mono_at_8k_is_bit_exact() {
         include_bytes!("fixtures/silk-mb-60ms-mono-20kbps.expected8000.pcm"),
         8_000,
         1,
-        f64::INFINITY,
     );
 }
 
@@ -195,14 +177,13 @@ fn silk_wb_stereo_at_8k_is_bit_exact() {
         include_bytes!("fixtures/silk-wb-stereo-20kbps.expected8000.pcm"),
         8_000,
         2,
-        f64::INFINITY,
     );
 }
 
 // ───────────────────────── CELT-only ─────────────────────────
 
 #[test]
-fn celt_low_latency_at_12k_hits_the_float_floor() {
+fn celt_low_latency_at_12k_is_bit_exact() {
     // 2.5 ms CELT frames at a ÷4 decimation: WB coded spectrum capped
     // at the 6 kHz output Nyquist, per-frame decimation phase 0.
     gate(
@@ -210,12 +191,11 @@ fn celt_low_latency_at_12k_hits_the_float_floor() {
         include_bytes!("fixtures/celt-2.5ms-low-latency.expected12000.pcm"),
         12_000,
         2,
-        110.0,
     );
 }
 
 #[test]
-fn celt_fb_stereo_at_24k_hits_the_float_floor() {
+fn celt_fb_stereo_at_24k_is_bit_exact() {
     // 20 ms FB stereo CELT at ÷2: the coded FB spectrum is bounded at
     // N/2 bins before the inverse MDCT.
     gate(
@@ -223,14 +203,13 @@ fn celt_fb_stereo_at_24k_hits_the_float_floor() {
         include_bytes!("fixtures/celt-fb-stereo-128kbps.expected24000.pcm"),
         24_000,
         2,
-        105.0,
     );
 }
 
 // ───────────────────────── Hybrid + transitions ─────────────────────────
 
 #[test]
-fn hybrid_fb_mono_at_16k_keeps_the_reference_timeline() {
+fn hybrid_fb_mono_at_16k_is_bit_exact() {
     // Hybrid at 16 kHz output: WB SILK passes through (copy path)
     // while the CELT bands land above the 8 kHz Nyquist and vanish —
     // the summed timeline must still match the reference decode.
@@ -239,12 +218,11 @@ fn hybrid_fb_mono_at_16k_keeps_the_reference_timeline() {
         include_bytes!("fixtures/hybrid-fb-mono-28kbps.expected16000.pcm"),
         16_000,
         1,
-        115.0,
     );
 }
 
 #[test]
-fn hybrid_fb_mono_at_24k_hits_the_float_floor() {
+fn hybrid_fb_mono_at_24k_is_bit_exact() {
     // Hybrid at 24 kHz: WB SILK through the fractional upsampler plus
     // the CELT layer's ÷2 decimation, summed per §4.4.
     gate(
@@ -252,12 +230,11 @@ fn hybrid_fb_mono_at_24k_hits_the_float_floor() {
         include_bytes!("fixtures/hybrid-fb-mono-28kbps.expected24000.pcm"),
         24_000,
         1,
-        115.0,
     );
 }
 
 #[test]
-fn mode_switching_at_24k_hits_the_float_floor() {
+fn mode_switching_at_24k_is_bit_exact() {
     // The §4.5 transition machinery (redundant 5 ms CELT frames, both
     // cross-lap placements, deferred resets) on the ÷2 timeline.
     gate(
@@ -265,12 +242,11 @@ fn mode_switching_at_24k_hits_the_float_floor() {
         include_bytes!("fixtures/mode-switching.expected24000.pcm"),
         24_000,
         1,
-        105.0,
     );
 }
 
 #[test]
-fn mode_switching_at_8k_stays_coherent() {
+fn mode_switching_at_8k_is_bit_exact() {
     // ÷6 decimation across SILK→Hybrid→CELT switches: every layer of
     // the stream collapses onto the 4 kHz band.
     gate(
@@ -278,7 +254,6 @@ fn mode_switching_at_8k_stays_coherent() {
         include_bytes!("fixtures/mode-switching.expected8000.pcm"),
         8_000,
         1,
-        f64::INFINITY,
     );
 }
 

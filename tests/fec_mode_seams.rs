@@ -121,15 +121,10 @@ fn decode_fec(
     )
 }
 
-/// Check a window against the reference: `min_snr` / `max_diff` bound
-/// the CELT float floor (`f64::INFINITY` / 0: bit-exact).
-fn check(name: &str, want: &[u8], got: &[i16], min_snr: f64, max_diff: i32) {
+/// Require a window to match the reference bit for bit.
+fn check(name: &str, want: &[u8], got: &[i16]) {
     let (max, snr) = compare(&pcm_i16(want), got);
-    eprintln!("{name}: max |d| {max}, {snr:.1} dB");
-    assert!(
-        snr >= min_snr && max <= max_diff,
-        "{name}: {snr:.1} dB, max |d| {max}"
-    );
+    assert_eq!(max, 0, "{name}: not bit-exact ({snr:.1} dB)");
 }
 
 #[test]
@@ -149,8 +144,6 @@ fn celt_to_stereo_silk_carrier_without_lbrr() {
         "CELT -> SILK stereo, no LBRR",
         include_bytes!("fixtures/fec-celt-to-silk-stereo.expected24.pcm"),
         &got,
-        f64::INFINITY,
-        0,
     );
 }
 
@@ -172,8 +165,6 @@ fn hybrid_to_celt_carrier() {
         "Hybrid -> CELT",
         include_bytes!("fixtures/fec-hybrid-to-celt.expected24.pcm"),
         &got,
-        f64::INFINITY,
-        0,
     );
 }
 
@@ -193,8 +184,6 @@ fn celt_to_hybrid_carrier_without_lbrr() {
         "CELT -> Hybrid, no LBRR",
         include_bytes!("fixtures/fec-celt-to-hybrid.expected48.pcm"),
         &got,
-        f64::INFINITY,
-        0,
     );
 }
 
@@ -214,8 +203,6 @@ fn silk_to_stereo_hybrid_carrier_without_lbrr() {
         "SILK NB -> Hybrid FB stereo, no LBRR",
         include_bytes!("fixtures/fec-silk-to-hybrid-stereo.expected16.pcm"),
         &got,
-        f64::INFINITY,
-        0,
     );
 }
 
@@ -236,8 +223,6 @@ fn hybrid_carrier_of_another_bandwidth_without_lbrr() {
         "Hybrid FB -> SWB, no LBRR",
         include_bytes!("fixtures/fec-hybrid-bandwidth.expected48.pcm"),
         &got,
-        f64::INFINITY,
-        0,
     );
 }
 
@@ -257,8 +242,6 @@ fn recovered_hybrid_frame_carries_the_celt_concealment() {
         "Hybrid with LBRR",
         include_bytes!("fixtures/fec-lbrr-hybrid.expected48.pcm"),
         &got,
-        f64::INFINITY,
-        0,
     );
 }
 
@@ -278,8 +261,6 @@ fn recovery_after_celt_takes_the_transition() {
         "CELT -> SILK with LBRR",
         include_bytes!("fixtures/fec-lbrr-celt-to-silk.expected16.pcm"),
         &got,
-        f64::INFINITY,
-        0,
     );
 }
 
@@ -300,7 +281,5 @@ fn mid_only_lbrr_conceals_the_side_channel() {
         "Hybrid stereo -> SILK stereo, mid-only LBRR",
         include_bytes!("fixtures/fec-lbrr-stereo-side.expected16.pcm"),
         &got,
-        f64::INFINITY,
-        0,
     );
 }

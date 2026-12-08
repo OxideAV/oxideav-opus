@@ -13,9 +13,10 @@
 //! Gates: the stream's shape (markers only inside the DTX runs, one
 //! §2.1.9 refresh cadence), exact per-packet sample counts, BIT-EXACT
 //! agreement with the reference decode up to the first suppression,
-//! near-silence across the DTX run (the §4.4 hold decays where the
-//! reference generates its own comfort floor — both at the noise
-//! floor), and steady re-convergence after resume.
+//! near-silence across the DTX run, and BIT-EXACT agreement again one
+//! refresh period after the resume (the §4.4 concealment across the
+//! run follows the listing's, so nothing is left to re-converge). The
+//! decodes run with hard clipping, as the reference program does.
 
 use oxideav_opus::decoder::{FrameDecodeStatus, OpusDecoder};
 
@@ -69,6 +70,7 @@ fn reference_dtx_stream_decodes_with_pinned_agreement() {
 
     // Decode the whole capture.
     let mut dec = OpusDecoder::new();
+    dec.set_soft_clip(false);
     let mut pcm: Vec<i16> = Vec::new();
     for (k, p) in packets.iter().enumerate() {
         let out = dec.decode_packet(p).expect("decode");
@@ -91,30 +93,17 @@ fn reference_dtx_stream_decodes_with_pinned_agreement() {
     assert_eq!(&pcm[..pre.len()], &pre[..], "pre-DTX region not bit-exact");
 
     // Gate 2: the DTX run sits at the silence floor (the §4.4 hold
-    // decays to silence; the reference decoder's own comfort floor is
-    // a few LSB — both are perceptual silence).
+    // decays to silence).
     let deep = 80 * 960..120 * 960;
     let peak = pcm[deep].iter().map(|&s| i32::from(s).abs()).max().unwrap();
     assert!(peak <= 64, "DTX region not at the silence floor: {peak}");
 
-    // Gate 3: steady re-convergence after the resume — the residual
-    // gap is only the reference decoder's non-normative
-    // post-concealment smoothing propagated through LTP, and it has
-    // died down by one refresh period into the second voice segment.
+    // Gate 3: BIT-EXACT one refresh period into the second voice
+    // segment — the concealment across the DTX run and the resume
+    // leave the decoder state exactly where the reference's is.
     let tail = pcm_i16(TAIL_EXPECTED);
     let ours = &pcm[TAIL_START_PACKET * 960..TAIL_START_PACKET * 960 + tail.len()];
-    let mut sig = 0.0f64;
-    let mut err = 0.0f64;
-    let mut maxdiff = 0i32;
-    for (&a, &b) in ours.iter().zip(&tail) {
-        sig += f64::from(b) * f64::from(b);
-        let d = i32::from(a) - i32::from(b);
-        err += f64::from(d) * f64::from(d);
-        maxdiff = maxdiff.max(d.abs());
-    }
-    let snr = 10.0 * (sig / err.max(1e-9)).log10();
-    assert!(snr >= 45.0, "post-resume SNR {snr:.1} dB below the gate");
-    assert!(maxdiff <= 256, "post-resume max |diff| {maxdiff}");
+    assert_eq!(ours, &tail[..], "post-resume window not bit-exact");
 }
 
 #[test]

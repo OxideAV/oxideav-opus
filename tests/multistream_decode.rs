@@ -346,7 +346,7 @@ const FIXTURE_MS51: &[u8] = include_bytes!("fixtures/multistream-5.1.opus");
 const FIXTURE_MS51_EXPECTED: &[u8] = include_bytes!("fixtures/multistream-5.1.expected.wav");
 
 #[test]
-fn multistream_51_fixture_decodes_at_the_float_noise_floor() {
+fn multistream_51_fixture_matches_the_reference_bit_for_bit() {
     let packets = ogg_packets(FIXTURE_MS51);
     let head = OpusHead::parse(&packets[0]).expect("OpusHead");
     assert_eq!(head.channel_count, 6);
@@ -356,6 +356,8 @@ fn multistream_51_fixture_decodes_at_the_float_noise_floor() {
     assert_eq!(head.pre_skip, 312);
 
     let mut dec = MultistreamDecoder::new(head.mapping.clone());
+    // The reference decoder saturates: compare with hard clipping.
+    dec.set_soft_clip(false);
     let mut pcm: Vec<i16> = Vec::new();
     for p in &packets[2..] {
         let out = dec.decode_packet(p).expect("multistream decode");
@@ -379,31 +381,14 @@ fn multistream_51_fixture_decodes_at_the_float_noise_floor() {
         .collect();
     assert_eq!(trimmed.len(), want.len());
 
-    // Whole-stream SNR against the reference-listing decode: the
-    // fixture is CELT-only, so our decode sits at the float-noise
-    // floor (~100 dB measured); gate with margin.
-    let mut num = 0.0f64;
-    let mut den = 0.0f64;
-    for (a, b) in trimmed.iter().zip(want.iter()) {
-        let d = f64::from(*a) - f64::from(*b);
-        num += d * d;
-        den += f64::from(*b) * f64::from(*b);
-    }
-    let snr = 10.0 * (den / num.max(1e-30)).log10();
-    assert!(snr > 90.0, "multistream-5.1 SNR {snr:.2} dB < 90");
-
-    // And per channel: every one of the six Vorbis-order channels
-    // reconstructs (no channel-order or routing slip).
+    // Per channel (Vorbis order), so a channel-order or routing slip
+    // names the channel: every sample must match the reference-listing
+    // decode.
     for c in 0..ch {
-        let mut num_c = 0.0f64;
-        let mut den_c = 0.0f64;
-        for s in 0..48_000 {
-            let d = f64::from(trimmed[s * ch + c]) - f64::from(want[s * ch + c]);
-            num_c += d * d;
-            den_c += f64::from(want[s * ch + c]) * f64::from(want[s * ch + c]);
-        }
-        let snr_c = 10.0 * (den_c / num_c.max(1e-30)).log10();
-        assert!(snr_c > 80.0, "channel {c} SNR {snr_c:.2} dB < 80");
+        let mismatches = (0..48_000)
+            .filter(|&s| trimmed[s * ch + c] != want[s * ch + c])
+            .count();
+        assert_eq!(mismatches, 0, "channel {c}: {mismatches} samples differ");
     }
 }
 
@@ -587,9 +572,15 @@ fn float_output_routes_like_i16_and_is_exact_on_silk() {
     }
 }
 
-/// The CELT 5.1 fixture through the float path: it tracks the 16-bit
-/// decode within its rounding, carries sub-LSB detail, matches the
-/// reference decode down to its 16-bit rounding, and decoding floats does
+/// The reference listing's float-to-16-bit conversion: scale, saturate,
+/// then round half up.
+fn to_i16(v: f32) -> i16 {
+    ((v * 32768.0).clamp(-32768.0, 32767.0) + 0.5).floor() as i16
+}
+
+/// The CELT 5.1 fixture through the float path: converted to 16 bits
+/// the listing's way it IS the (hard-clipped) 16-bit decode and the
+/// reference decode, it carries sub-LSB detail, and decoding floats does
 /// not disturb the 16-bit output of later packets.
 #[test]
 fn multistream_51_float_output_tracks_the_i16_decode() {
@@ -598,6 +589,8 @@ fn multistream_51_float_output_tracks_the_i16_decode() {
     let mut int_dec = MultistreamDecoder::from_head(&head);
     let mut flt_dec = MultistreamDecoder::from_head(&head);
     let mut mixed = MultistreamDecoder::from_head(&head);
+    int_dec.set_soft_clip(false);
+    mixed.set_soft_clip(false);
     let mut flt: Vec<f32> = Vec::new();
     let mut fractional = 0usize;
     for (k, p) in packets[2..].iter().enumerate() {
@@ -605,9 +598,8 @@ fn multistream_51_float_output_tracks_the_i16_decode() {
         let f = flt_dec.decode_packet_f32(p).unwrap();
         assert_eq!(f.pcm.len(), i.pcm.len());
         for (&a, &b) in i.pcm.iter().zip(&f.pcm) {
-            let v = f64::from(b) * 32768.0;
-            assert!((v - f64::from(a)).abs() <= 1.0, "{v} vs {a}");
-            if v.fract() != 0.0 {
+            assert_eq!(to_i16(b), a, "packet {k}: {b} vs {a}");
+            if (f64::from(b) * 32768.0).fract() != 0.0 {
                 fractional += 1;
             }
         }
@@ -632,17 +624,13 @@ fn multistream_51_float_output_tracks_the_i16_decode() {
         .iter()
         .map(|c| i16::from_le_bytes([c[0], c[1]]))
         .collect();
-    let (mut num, mut den) = (0.0f64, 0.0f64);
-    for (&a, &b) in trimmed.iter().zip(&want) {
-        let d = f64::from(a) * 32768.0 - f64::from(b);
-        num += d * d;
-        den += f64::from(b) * f64::from(b);
-    }
-    let snr = 10.0 * (den / num.max(1e-30)).log10();
-    // The reference decode is rounded to 16 bits and the float output
-    // is not, so the comparison bottoms out at the 16-bit rounding
-    // noise of this quiet fixture (~84 dB measured).
-    assert!(snr > 80.0, "float multistream-5.1 SNR {snr:.2} dB < 80");
+    assert_eq!(trimmed.len(), want.len());
+    let mismatches = trimmed
+        .iter()
+        .zip(&want)
+        .filter(|&(&a, &b)| to_i16(a) != b)
+        .count();
+    assert_eq!(mismatches, 0, "float multistream-5.1 vs the reference");
 }
 
 /// The float decode applies the same up-front §3 checks as the 16-bit

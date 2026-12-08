@@ -7,8 +7,9 @@
 //! * the decoder state advances identically whichever output is
 //!   requested, so the i16 output of a stream that interleaves both
 //!   calls is bit-identical to an i16-only decode;
-//! * where the 16-bit output is not clipped, float and i16 agree to
-//!   within the 16-bit rounding;
+//! * with hard clipping, the 16-bit output is exactly the float output
+//!   converted the reference listing's way (scale by 32768, saturate,
+//!   round half up), concealment and FEC included;
 //! * SILK-only audio (integer-native, RFC 6716 §4.2) converts exactly;
 //! * CELT audio carries sub-LSB detail, and loud material exceeds
 //!   ±1.0 instead of being clipped;
@@ -73,11 +74,17 @@ fn step(k: usize, lossy: bool) -> Step {
     }
 }
 
-/// Decode `packets` twice: an i16-only reference, and a decoder that
-/// takes the float path on every other packet (i16 on the rest).
-/// Asserts the interleaved decoder's i16 output is bit-identical to
-/// the reference and that every float packet tracks the reference
-/// i16 packet within the 16-bit rounding where it did not clip.
+/// The reference listing's float-to-16-bit conversion: scale, saturate,
+/// then round half up.
+fn to_i16(v: f32) -> i16 {
+    ((v * 32768.0).clamp(-32768.0, 32767.0) + 0.5).floor() as i16
+}
+
+/// Decode `packets` twice: an i16-only reference (hard clipping), and a
+/// decoder that takes the float path on every other packet (i16 on the
+/// rest). Asserts the interleaved decoder's i16 output is bit-identical
+/// to the reference and that every float packet, converted to 16 bits
+/// the listing's way, IS the reference i16 packet.
 /// Returns (largest |float·32768 − i16| over unclipped samples,
 /// count of non-integer float samples, total float samples).
 fn compare(packets: &[Vec<u8>], rate: u32, lossy: bool) -> (f64, usize, usize) {
@@ -100,6 +107,7 @@ fn compare(packets: &[Vec<u8>], rate: u32, lossy: bool) -> (f64, usize, usize) {
             if iv != i16::MAX && iv != i16::MIN {
                 worst = worst.max((scaled - f64::from(iv)).abs());
             }
+            assert_eq!(to_i16(fv), iv, "{fv} does not round to {iv}");
         }
     };
     for (k, p) in packets.iter().enumerate() {
@@ -158,12 +166,12 @@ fn float_tracks_i16_and_never_disturbs_it_across_the_corpus() {
         let packets = capture(name);
         for rate in RATES {
             for lossy in [false, true] {
+                // The i16 output is the float output's final rounding,
+                // through the §4.5 cross-laps and the §4.4 concealment
+                // and FEC paths too (checked sample by sample in
+                // `compare`).
                 let (worst, _, _) = compare(&packets, rate, lossy);
-                // 0.5 for the final rounding, plus the rounding the i16
-                // path takes at each intermediate stitching stage (the
-                // §4.5 cross-laps, the §4.4 concealment cross-lap, which
-                // also rescales by 32767/32768).
-                assert!(worst <= 1.5, "{name} @ {rate} lossy={lossy}: {worst}");
+                assert!(worst <= 0.5, "{name} @ {rate} lossy={lossy}: {worst}");
             }
         }
     }
@@ -185,7 +193,7 @@ fn celt_float_keeps_sub_lsb_detail() {
     let packets = capture("cv02-celt-hq");
     for rate in RATES {
         let (worst, fractional, total) = compare(&packets, rate, false);
-        assert!(worst <= 0.5 + 1e-3, "@ {rate}: {worst}");
+        assert!(worst <= 0.5, "@ {rate}: {worst}");
         assert!(
             fractional * 2 > total,
             "@ {rate}: only {fractional}/{total} samples carry a fraction"

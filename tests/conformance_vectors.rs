@@ -240,33 +240,21 @@ fn snr_db(reference: &[i16], got: &[i16]) -> f64 {
 }
 
 /// Waveform agreement with the reference decodes, which come from the
-/// Appendix A listing with the RFC 8251 updates applied. SILK-only
-/// vectors are bit-exact; the rest sit at the float noise floor
-/// (88 dB and up). Two RFC 8251 changes show here:
+/// Appendix A listing with the RFC 8251 updates applied (x86-64 float
+/// build; provenance in `tests/fixtures/README.md`). The listing's demo
+/// program saturates its output, so the decode runs with hard clipping
+/// and every vector must match **bit for bit**. Two RFC 8251 changes
+/// show here:
 ///
-/// * §9 (hybrid folding): the Hybrid vectors `cv06` / `cv07` agree to
-///   about 105 dB; decoded without the update they drop to 31 / 43 dB.
+/// * §9 (hybrid folding): the Hybrid vectors `cv06` / `cv07`, decoded
+///   without the update, drop to 31 / 43 dB.
 /// * §3 (SILK stereo state reset on a mode switch):
 ///   `rfc8251-stereo-switch.bits` (stereo SILK → CELT → SILK → Hybrid →
-///   CELT → Hybrid, every switch carrying §4.5.1 redundancy) agrees to
-///   about 95 dB; without the reset the decode is 30 dB away, the
-///   difference sitting in the first SILK / Hybrid frame after CELT.
+///   CELT → Hybrid, every switch carrying §4.5.1 redundancy); without
+///   the reset the decode is 30 dB away, the difference sitting in the
+///   first SILK / Hybrid frame after CELT.
 #[test]
 fn waveform_matches_the_rfc8251_reference() {
-    // The decode follows the listing's float build bit for bit; these
-    // `.dec` files come from a build of the listing whose float
-    // rounding differs in a few dozen isolated samples of the CELT
-    // vectors (the canonical x86-64 build's decodes match ours
-    // exactly), hence the floor for those.
-    const EXACT: [&str; 7] = [
-        "cv03-silk-nb-modes",
-        "cv04-silk-mb-modes",
-        "cv05-silk-wb-modes",
-        "cv06-hybrid-swb-modes",
-        "cv08-voip-sweep",
-        "cv10-voip-mono-fec-dtx",
-        "cv11-audio-cbr-lowrate",
-    ];
     for name in VECTORS {
         let (Some(raw), Some(dec)) = (fixture(name, "bit"), fixture(name, "dec")) else {
             eprintln!("skip {name}: capture or reference decode not present");
@@ -275,12 +263,7 @@ fn waveform_matches_the_rfc8251_reference() {
         let reference = pcm_from_bytes(&dec);
         let pcm = decode_hard_clipped(&parse_capture(&raw));
         let snr = snr_db(&reference, &pcm);
-        eprintln!("{name}: {snr:.1} dB");
-        if EXACT.contains(&name) {
-            assert!(pcm == reference, "{name}: decode not bit-exact");
-        } else {
-            assert!(snr >= 100.0, "{name}: {snr:.1} dB against the reference");
-        }
+        assert!(pcm == reference, "{name}: not bit-exact ({snr:.1} dB)");
     }
 
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
@@ -289,7 +272,6 @@ fn waveform_matches_the_rfc8251_reference() {
         pcm_from_bytes(&std::fs::read(dir.join("rfc8251-stereo-switch.expected48.pcm")).unwrap());
     let pcm = decode_hard_clipped(&parse_capture(&raw));
     let snr = snr_db(&reference, &pcm);
-    eprintln!("rfc8251-stereo-switch: {snr:.1} dB");
     assert!(
         pcm == reference,
         "stereo switch: {snr:.1} dB against the reference"

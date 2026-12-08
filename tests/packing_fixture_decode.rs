@@ -2,37 +2,34 @@
 //! mono/stereo-pair fixtures (RFC 6716 §3.2.2–§3.2.5, §4.3, §4.4).
 //!
 //! Each fixture stream is decoded packet-by-packet through one stateful
-//! [`oxideav_opus::OpusDecoder`], the RFC 7845 §4.2 pre-skip is
-//! trimmed, and the 48 kHz PCM is gated as an SNR floor against the
-//! shipped reference decode:
+//! [`oxideav_opus::OpusDecoder`] with hard clipping, the RFC 7845 §4.2
+//! pre-skip is trimmed, and the 48 kHz PCM must match the shipped
+//! reference decode (the RFC 6716 Appendix A listing with the RFC 8251
+//! updates, see `tests/fixtures/README.md`) **bit for bit**:
 //!
 //! * `code-0-single-frame` — Hybrid + CELT mix, one frame per packet
-//!   (the baseline §3.2.2 shape). Measured ~72.5 dB.
+//!   (the baseline §3.2.2 shape).
 //! * `code-2-two-different-frames` — CELT FB, two unequal frames with
-//!   the §3.2.4 length prefix. Measured bit-exact (∞ dB).
+//!   the §3.2.4 length prefix.
 //! * `code-3-arbitrary-frames-with-padding` — Hybrid FB, a §3.2.5
-//!   code-3 packet (VBR, padding, 4 frames). Measured ~37 dB (the
-//!   frames were repacked from a separate encode, so the carried
-//!   inter-frame SILK state is out-of-context; the §4.2.7.9
-//!   reconstruction drift grows across the packet).
+//!   code-3 packet (VBR, padding, 4 frames; the frames were repacked
+//!   from a separate encode, so the carried inter-frame SILK state is
+//!   out of context).
 //! * `pair-mono-48k-64kbps` / `pair-stereo-48k-64kbps` — the
 //!   mono/stereo CELT FB pair (the corpus's only *mono* CELT-only
-//!   stream). Measured ~104.6 / ~111.4 dB.
+//!   stream).
 //! * `code-1-two-equal-frames` — a **degenerate** §3.2.3 stream: its
 //!   two frames were cut from the middle of a separate CBR encode, so
 //!   frame 0's SILK layer legally overreads its budget into §4.1.2.1
 //!   zero-fill ("if no more input bytes remain, it uses zero bits
 //!   instead") and the CELT layer takes the exhausted-budget silence
-//!   path. Reference implementations *disagree with each other* on
-//!   this stream (the shipped `expected.wav` and a second black-box
-//!   validator decode agree to only ~7 dB), so the gate here is
-//!   structural: every frame must decode to a real-audio status (this
-//!   crate once discarded the whole frame as a budget-overrun error)
-//!   plus a loose waveform floor.
+//!   path. Other decoders disagree on this stream (a black-box
+//!   validator's decode is ~7 dB from the listing's); every frame must
+//!   also decode to a real-audio status (this crate once discarded the
+//!   whole frame as a budget-overrun error).
 //!
 //! The Ogg walker mirrors `silk_fixture_decode.rs` — test-only fixture
-//! scaffolding. No external library source is consulted; the `.wav`
-//! references are black-box decoder output shipped with the corpus.
+//! scaffolding.
 
 use oxideav_opus::{FrameDecodeStatus, OpusDecoder};
 
@@ -105,9 +102,9 @@ fn snr_db(want: &[i16], got: &[i16]) -> f64 {
 }
 
 /// Decode a whole fixture stream, asserting every frame reports a
-/// real-audio status, and return the pre-skip-trimmed SNR against the
-/// reference decode.
-fn fixture_snr(stream: &[u8], expected_wav: &[u8]) -> f64 {
+/// real-audio status, and require the pre-skip-trimmed decode to match
+/// the reference bit for bit.
+fn assert_fixture_exact(name: &str, stream: &[u8], expected_wav: &[u8]) {
     let mut packets = ogg_packets(stream);
     assert!(packets.len() > 2);
     assert_eq!(&packets[0][..8], b"OpusHead");
@@ -141,74 +138,75 @@ fn fixture_snr(stream: &[u8], expected_wav: &[u8]) -> f64 {
         pcm.extend_from_slice(&out.pcm);
     }
     let expected = wav_pcm_payload(expected_wav);
-    snr_db(&expected, &pcm[pre_skip * channels..])
+    let got = &pcm[pre_skip * channels..];
+    assert!(got.len() >= expected.len(), "{name}: decode too short");
+    let got = &got[..expected.len()];
+    assert!(
+        got == expected.as_slice(),
+        "{name}: not bit-exact ({:.2} dB)",
+        snr_db(&expected, got)
+    )
 }
 
-/// §3.2.2 code-0 Hybrid/CELT mix: measured ~72.5 dB.
+/// §3.2.2 code-0 Hybrid/CELT mix.
 #[test]
 fn code0_single_frame_matches_reference() {
-    let snr = fixture_snr(
+    assert_fixture_exact(
+        "code-0",
         include_bytes!("fixtures/code-0-single-frame.opus"),
         include_bytes!("fixtures/code-0-single-frame.expected.wav"),
     );
-    assert!(snr > 90.0, "code-0 SNR {snr:.2} dB < 90");
 }
 
-/// §3.2.4 code-2 CELT FB with an explicit first-frame length: measured
-/// bit-exact against the reference decode.
+/// §3.2.4 code-2 CELT FB with an explicit first-frame length.
 #[test]
 fn code2_two_different_frames_matches_reference() {
-    let snr = fixture_snr(
+    assert_fixture_exact(
+        "code-2",
         include_bytes!("fixtures/code-2-two-different-frames.opus"),
         include_bytes!("fixtures/code-2-two-different-frames.expected.wav"),
     );
-    assert!(snr > 90.0, "code-2 SNR {snr:.2} dB < 90");
 }
 
-/// §3.2.5 code-3 Hybrid packet (VBR + padding + 4 frames): measured
-/// ~37 dB (out-of-context repacked frames; see the module docs).
+/// §3.2.5 code-3 Hybrid packet (VBR + padding + 4 frames).
 #[test]
-fn code3_padded_vbr_packet_floor() {
-    let snr = fixture_snr(
+fn code3_padded_vbr_packet_matches_reference() {
+    assert_fixture_exact(
+        "code-3",
         include_bytes!("fixtures/code-3-arbitrary-frames-with-padding.opus"),
         include_bytes!("fixtures/code-3-arbitrary-frames-with-padding.expected.wav"),
     );
-    assert!(snr > 100.0, "code-3 SNR {snr:.2} dB < 100");
 }
 
-/// Mono CELT FB 64 kb/s (the corpus's only mono CELT-only stream):
-/// measured ~104.6 dB.
+/// Mono CELT FB 64 kb/s (the corpus's only mono CELT-only stream).
 #[test]
 fn pair_mono_celt_matches_reference() {
-    let snr = fixture_snr(
+    assert_fixture_exact(
+        "pair-mono",
         include_bytes!("fixtures/pair-mono-48k-64kbps.opus"),
         include_bytes!("fixtures/pair-mono-48k-64kbps.expected.wav"),
     );
-    assert!(snr > 90.0, "pair-mono SNR {snr:.2} dB < 90");
 }
 
-/// Stereo CELT FB 64 kb/s (same source as the mono pair): measured
-/// ~111.4 dB.
+/// Stereo CELT FB 64 kb/s (same source as the mono pair).
 #[test]
 fn pair_stereo_celt_matches_reference() {
-    let snr = fixture_snr(
+    assert_fixture_exact(
+        "pair-stereo",
         include_bytes!("fixtures/pair-stereo-48k-64kbps.opus"),
         include_bytes!("fixtures/pair-stereo-48k-64kbps.expected.wav"),
     );
-    assert!(snr > 90.0, "pair-stereo SNR {snr:.2} dB < 90");
 }
 
 /// §3.2.3 code-1 degenerate repacked stream: both Hybrid frames must
 /// decode to real audio — frame 0's SILK layer legally overreads into
 /// §4.1.2.1 zero-fill and its CELT layer yields silence, but the frame
-/// must NOT be discarded as an error. The waveform floor is loose by
-/// design: reference implementations disagree with each other on this
-/// stream at the ~7 dB level (see the module docs).
+/// must NOT be discarded as an error — and match the listing's decode.
 #[test]
 fn code1_degenerate_overread_keeps_silk_audio() {
-    let snr = fixture_snr(
+    assert_fixture_exact(
+        "code-1",
         include_bytes!("fixtures/code-1-two-equal-frames.opus"),
         include_bytes!("fixtures/code-1-two-equal-frames.expected.wav"),
     );
-    assert!(snr > 100.0, "code-1 SNR {snr:.2} dB < 100");
 }

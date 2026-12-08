@@ -31,19 +31,25 @@ per-stream notes live alongside the originals in
 The §3.2 packing fixtures (`code-*`) and the mono/stereo CELT pair
 drive `tests/packing_fixture_decode.rs`. `code-1` is a degenerate
 repacked stream whose first frame legally overreads its budget into
-§4.1.2.1 zero-fill; reference implementations disagree with each
-other on it, so its gate is structural + a loose floor.
+§4.1.2.1 zero-fill; other decoders disagree with the listing on it,
+but its gate is bit-exact against the listing's decode like the rest.
 
 The streams also ship their reference decodes
-(`<name>.expected.wav`, 48 kHz s16le, copied from
-`docs/audio/opus/fixtures/<name>/expected.wav`; produced by the
-RFC 6716 §A reference listing decoder with the RFC 8251 corrections
-applied — see the per-fixture `notes.md` in `docs/` for the exact
-extraction + patch + decode recipe). They drive the waveform-level
-SNR regression gates in `tests/silk_reference_waveform.rs`: the SILK
-fixtures decode **bit-exactly** (the §4.2.7.9 fixed-point core, the
-integer §4.2.8 unmix, and the reference §4.2.9 resampler), so those
-gates sit at 100 dB.
+(`<name>.expected.wav`, 48 kHz s16le): the decode by the RFC 6716 §A
+reference listing decoder with the RFC 8251 corrections applied, the
+OpusHead pre-skip dropped and the payload truncated to the stream's
+PCM length, wrapped in the original WAV header. The SILK-only ones
+(`silk-*`, `fec-on`, `silence-low-bitrate`) and `code-*` are verbatim
+copies of `docs/audio/opus/fixtures/<name>/expected.wav` (see the
+per-fixture `notes.md` there for the extraction + patch + decode
+recipe). The CELT-bearing ones (`celt-*`, `hybrid-fb-mono-28kbps`,
+`mode-switching`, `pair-*`, `multistream-5.1`) were regenerated with
+the build described in [Reference decoder build](#reference-decoder-build)
+below and now differ from the `docs/` copies in a few dozen isolated
+1-LSB samples (see there for why). They drive the bit-exact waveform
+gates in `tests/silk_reference_waveform.rs`,
+`tests/celt_fixture_decode.rs`, `tests/packing_fixture_decode.rs`,
+`tests/mode_switching_decode.rs` and `tests/registry_resolution.rs`.
 `silence-low-bitrate.opus` is a voice-silence-voice signal at 6 kb/s
 whose silent region produces near-DTX 6-byte packets (LCG-driven
 comfort-noise excitation).
@@ -65,11 +71,13 @@ FB 20 ms). Its `multistream-5.1.expected.wav` is the decode by the
 **reference listing's multistream decoder** (`opus_multistream.c`
 from the §A extraction, RFC 8251 patches applied): pre-skip (312)
 dropped, end-trimmed to the 48 000-sample granule length, in the
-RFC 7845 §5.1.1.2 **Vorbis channel order** (FL, FC, FR, BL, BR, LFE)
-— re-anchored 2026-07 from the old third-party lineage (which was in
-WAV channel order). It drives the whole-corpus multistream gate in
-`tests/multistream_decode.rs` (whole-stream ≥ 90 dB, per-channel
-≥ 80 dB; measured ~100 dB).
+RFC 7845 §5.1.1.2 **Vorbis channel order** (FL, FC, FR, BL, BR, LFE).
+The listing's demo program has no multistream mode, so the decode
+comes from a 30-line driver linked against the build's `libopus.a`
+(see [Reference decoder build](#reference-decoder-build)). It drives
+the bit-exact multistream gates in `tests/multistream_decode.rs`
+(16-bit output and float output rounded the listing's way) and
+`tests/registry_resolution.rs`.
 
 ## §2.1.9 DTX reference capture
 
@@ -88,10 +96,9 @@ are two windows of the same program's decoder output (48 kHz s16le
 mono): packets 0..56 (start through the last packet before the first
 suppression) and packets 215..250 (one refresh period into the second
 voice segment). They drive `tests/dtx_reference_stream.rs`: bit-exact
-agreement before the first suppression, silence-floor agreement across
-the DTX run, and a ≥45 dB steady re-convergence gate after resume
-(the residual is the reference decoder's own non-normative
-post-concealment smoothing).
+agreement before the first suppression and again in the post-resume
+window, and a silence-floor check across the DTX run (the whole
+stream is additionally pinned bit-exact by digest at 48 / 16 / 8 kHz).
 
 ## Reduced-output-rate reference decodes (round 450)
 
@@ -103,11 +110,16 @@ output of the §A reference listing's demo program (RFC 8251 patches
 applied) decoding the SAME `.opus` stream at that output sample rate
 (`-d <rate> <channels>`, Ogg packets re-framed as the demo capture
 format; no pre-skip trim — comparison starts at sample zero). They
-drive `tests/downsampled_decode.rs`: bit-exact SILK decodes at 8 and
-24 kHz, float-floor CELT / Hybrid / mode-switching decodes at 12, 16,
-24 and 8 kHz. `dtx-refenc.pre.expected16.pcm` is the DTX capture's
-16 kHz reference decode up to the first suppression
-(`tests/dtx_reference_stream.rs`).
+drive `tests/downsampled_decode.rs`, every gate bit-exact: SILK
+decodes at 8 and 24 kHz, CELT / Hybrid / mode-switching decodes at
+12, 16, 24 and 8 kHz. The CELT-bearing ones
+(`celt-2.5ms-low-latency.expected12000`,
+`celt-fb-stereo-128kbps.expected24000`,
+`hybrid-fb-mono-28kbps.expected{16000,24000}`,
+`mode-switching.expected24000`) were regenerated with the build in
+[Reference decoder build](#reference-decoder-build).
+`dtx-refenc.pre.expected16.pcm` is the DTX capture's 16 kHz reference
+decode up to the first suppression (`tests/dtx_reference_stream.rs`).
 
 ## §4.5 configuration-switch captures (round 450)
 
@@ -123,7 +135,10 @@ the §4.5 text handles without it: the Hybrid → SILK overlap flush
 (Figure 18 `c` / `+`), SILK bandwidth changes, and the recommended
 PLC fill on the non-normative CELT ↔ SILK/Hybrid switches (Figure 19
 `P`). `switch-*.expected48.pcm` are the reference listing decoder's
-48 kHz decodes; they drive `tests/mode_switch_seams.rs`.
+48 kHz mono decodes (`opus_demo -d 48000 1 switch-<a>-to-<b>.bits
+<out>`; the four with a CELT half regenerated with the build in
+[Reference decoder build](#reference-decoder-build)); they drive the
+bit-exact whole-stream gates in `tests/mode_switch_seams.rs`.
 
 `cbr-hybrid-to-celt-mono.bits` (26 packets, 16 kb/s, switch at packet
 23), `cbr-hybrid-to-celt-stereo.bits` (24 packets, 20 kb/s, switch at
@@ -186,9 +201,11 @@ packets 20–21 (SILK) or packet 20 (CELT/Hybrid) replaced by
 zero-length entries — the demo capture format's lost-packet
 convention. `loss-*.expected<rate>.pcm` are the reference listing
 decoder's decodes of those captures (its own PLC across the holes).
-They drive `tests/plc_reconvergence.rs`: bit-exact/float-floor
-agreement before the loss and pinned re-convergence floors after it,
-identical at 48 kHz and 16 kHz.
+They drive `tests/plc_reconvergence.rs`: whole-stream bit-exact
+agreement (pre-loss, the concealed frames, and the re-convergence
+after), at 48 kHz and 16 kHz. `loss-celt.expected16000.pcm` was
+regenerated (`opus_demo -d 16000 1 loss-celt.bits <out>`) with the
+build in [Reference decoder build](#reference-decoder-build).
 
 ## §6 conformance corpus (round 490)
 
@@ -199,9 +216,20 @@ final range coder state, then the payload — from short synthetic
 48 kHz stereo sources (a speech-like pulse-train / formant signal with
 pauses, a music-like chord + percussion signal, and their mix).
 `conformance/cvNN-*.dec` are that program's 48 kHz stereo decodes of
-the same captures (raw s16le interleaved); they are excluded from the
-published package and the quality gate skips a vector whose `.dec` is
-absent.
+the same captures (raw s16le interleaved, `opus_demo -d 48000 2
+cvNN-*.bit cvNN-*.dec`); they are excluded from the published package
+and the quality gate skips a vector whose `.dec` is absent.
+
+These `.dec` files are this crate's own corpus, built the way §6
+builds its vectors but not the RFC's published test vectors, so they
+are not authoritative: like any decode of a float build, they are one
+build's output (§6.1 accepts any decoder within the quality measure).
+The five with CELT content (`cv01`, `cv02`, `cv07`, `cv09`, `cv12`)
+were regenerated with the build in
+[Reference decoder build](#reference-decoder-build); the other seven
+were already identical to its output. The §6.1 quality gate is
+unaffected (it passes against either lineage), and the waveform gate
+now requires every vector bit-exact.
 
 | capture | encoder invocation (application, rate, channels, bit/s, options) |
 | --- | --- |
@@ -304,3 +332,76 @@ from the §A reference encoder's `r-mix-fec-hc` segments (`voip` SWB /
 `audio` WB coded separately, so the switch carries no redundancy).
 `*.expectedNN.pcm` are the whole §A reference listing decode (no FEC)
 at NN kHz, mono. Drives `tests/celt_plc_precision.rs`.
+
+## Reference decoder build
+
+The bit-exact gates hold against one specific build of the RFC 6716
+Appendix A listing, here called **opus-8251**:
+
+```sh
+# 1. Extract the listing from the RFC text (§A.1); the tarball's
+#    SHA-1 is 86a927223e73d2476646a1b933fcd3fffb6ecc8c, as the RFC pins.
+grep '^\ \ \ ###' rfc6716-opus.txt | sed -e 's/...###//' \
+  | base64 -d > opus.tar.gz
+tar xzf opus.tar.gz && cd opus-rfc6716
+# 2. Apply the RFC 8251 §3-§9 correction patches (verbatim diffs from
+#    rfc8251-opus-update.txt).
+# 3. Build with the listing's own Makefile, unmodified (float build,
+#    -O2 -g -DUSE_ALLOCA -Drestrict=, no -march, so no FMA):
+make opus_demo
+```
+
+Built with GCC 15.3.0 (Gentoo 15.3.0 p8) for x86-64, glibc 2.43;
+`opus_demo` SHA-256
+`ced63936bfedc241b42c47862ceccb4a599a2d23151cc912785aa4bdbcbaafd3`.
+On x86-64 the result does not depend on the compiler or the
+optimisation level: gcc 14, gcc 15 at -O0 / -O2 / -O3 and clang 22
+produce identical decodes of every fixture here.
+
+Regeneration commands (2026-12; Ogg streams re-framed into the demo
+capture format as `[u32be length][u32be 0][payload]` per audio packet,
+OpusHead / OpusTags skipped):
+
+```sh
+# <name>.expected.wav: decode, drop pre-skip x channels samples, keep
+# the original data-chunk length, keep the original WAV header.
+opus_demo -d 48000 <channels> <name>.bit <name>.raw
+# <name>.expected<rate>.pcm: whole decode at the reduced rate.
+opus_demo -d <rate> <channels> <name>.bit <name>.expected<rate>.pcm
+# switch-*.expected48.pcm, loss-celt.expected16000.pcm:
+opus_demo -d 48000 1 switch-<a>-to-<b>.bits switch-<a>-to-<b>.expected48.pcm
+opus_demo -d 16000 1 loss-celt.bits loss-celt.expected16000.pcm
+# conformance/cvNN-*.dec:
+opus_demo -d 48000 2 cvNN-*.bit cvNN-*.dec
+# multistream-5.1.expected.wav: driver below, then pre-skip (312 x 6)
+# dropped and 48 000 x 6 samples kept.
+msdec 48000 6 4 2 0,4,1,2,3,5 multistream-5.1.bit multistream-5.1.raw
+```
+
+`msdec` is a minimal driver compiled against the build's headers and
+`libopus.a` (`cc -O2 -Iinclude msdec.c libopus.a -lm`): it opens
+`opus_multistream_decoder_create(rate, channels, streams, coupled,
+mapping)` and, per capture entry, writes the samples of
+`opus_multistream_decode(st, data, len, pcm, 5760, 0)` (a NULL
+`data` for a zero-length entry).
+
+Every regenerated file has the same length as the one it replaced, so
+the fixture set did not grow.
+
+**Why the older decodes differed.** The previous CELT-bearing
+reference decodes (and the `docs/` copies of the `.expected.wav`
+files) came from a build whose single-precision arithmetic fused
+multiply-adds: they differ from opus-8251 by ±1 LSB in a few dozen
+isolated samples per stream (105-120 dB), only where CELT synthesis
+runs, while every SILK-only decode is identical. A clang build with
+FMA enabled (`CC=clang CFLAGS=-march=haswell`, i.e. clang's default
+`-ffp-contract=on` on FMA hardware) reproduces them all but for 0-8
+samples per stream (four of the five reduced-rate CELT-bearing
+decodes exactly), at any optimisation level; gcc with FMA (`-march=haswell`,
+which contracts more aggressively) lands further away. The old
+lineage is therefore an FMA-contracting clang build, consistent with
+the `cc` of an arm64 host; the last few samples presumably come from
+that host's libm or compiler version and were not reproduced here.
+FMA contraction is a legitimate float build of the listing, but it is
+not the plain IEEE single-precision evaluation the decoder follows,
+so those decodes could only be held to an SNR floor.

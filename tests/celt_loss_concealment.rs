@@ -14,8 +14,8 @@
 //!   the §4.5 transition fill is 5 ms of that same CELT concealment
 //!   (`celt-to-silk-*.bits`, hard-CBR reference-encoder streams).
 //!
-//! The float rendering of every concealed stretch tracks the 16-bit
-//! one to the rounding.
+//! The float rendering of every concealed stretch rounds to the 16-bit
+//! one exactly.
 
 use oxideav_opus::OpusDecoder;
 
@@ -66,8 +66,8 @@ fn snr_db(want: &[i16], got: &[i16]) -> f64 {
 /// Decode `packets` (lost ones through `conceal_loss`) in both the
 /// 16-bit and the float rendering, with hard clipping as in the
 /// reference decoder. Checks the final range of every coded packet and
-/// that the float output stays within the 16-bit rounding of the
-/// 16-bit one. Returns the 16-bit output per packet.
+/// that the float output, converted to 16 bits the listing's way, is
+/// the 16-bit output. Returns the 16-bit output per packet.
 fn decode(packets: &[(Vec<u8>, u32)]) -> Vec<Vec<i16>> {
     let mut dec = OpusDecoder::new();
     let mut dec_f = OpusDecoder::new();
@@ -84,13 +84,10 @@ fn decode(packets: &[(Vec<u8>, u32)]) -> Vec<Vec<i16>> {
         };
         assert_eq!(pcm.len(), flt.len(), "packet {k}");
         for (i, (&s, &f)) in pcm.iter().zip(&flt).enumerate() {
-            let f = f64::from(f) * 32768.0;
-            if f.abs() < 32767.0 {
-                assert!(
-                    (f - f64::from(s)).abs() <= 1.0,
-                    "packet {k} sample {i}: float {f} vs {s}"
-                );
-            }
+            // The listing's float-to-16-bit conversion: scale,
+            // saturate, round half up.
+            let r = ((f * 32768.0).clamp(-32768.0, 32767.0) + 0.5).floor() as i16;
+            assert_eq!(r, s, "packet {k} sample {i}: float {f}");
         }
         out.push(pcm);
     }

@@ -55,8 +55,9 @@ fn decode(bits: &[u8], rate: u32) -> Vec<i16> {
     pcm
 }
 
-/// SNR (dB) and max |difference| of `got` against `want`.
-fn check(name: &str, want: &[u8], got: &[i16], min_snr: f64, max_diff: i32) {
+/// Require `got` to match the reference `want` bit for bit (the SNR and
+/// max |difference| are reported on a mismatch).
+fn check(name: &str, want: &[u8], got: &[i16]) {
     let want = pcm_i16(want);
     assert_eq!(want.len(), got.len(), "{name}: output length");
     let (mut sig, mut err, mut max) = (0.0f64, 0.0f64, 0i32);
@@ -71,11 +72,7 @@ fn check(name: &str, want: &[u8], got: &[i16], min_snr: f64, max_diff: i32) {
     } else {
         10.0 * (sig / err).log10()
     };
-    eprintln!("{name}: max |d| {max}, {snr:.1} dB");
-    assert!(
-        snr >= min_snr && max <= max_diff,
-        "{name}: {snr:.1} dB, max |d| {max}"
-    );
+    assert_eq!(max, 0, "{name}: not bit-exact ({snr:.1} dB)");
 }
 
 #[test]
@@ -86,8 +83,6 @@ fn lpc_fit_stops_where_the_listing_does() {
         "CELT loss, LPC order",
         include_bytes!("fixtures/celt-plc-lpc-order.expected16.pcm"),
         &got,
-        f64::INFINITY,
-        0,
     );
 }
 
@@ -101,8 +96,6 @@ fn burst_extension_in_single_precision() {
         "CELT burst loss",
         include_bytes!("fixtures/celt-plc-burst.expected8.pcm"),
         &got,
-        f64::INFINITY,
-        0,
     );
 }
 
@@ -114,7 +107,5 @@ fn hybrid_to_celt_fill_codes_the_new_bands() {
         "Hybrid SWB -> CELT fill",
         include_bytes!("fixtures/hybrid-to-celt-fill.expected48.pcm"),
         &got,
-        f64::INFINITY,
-        0,
     );
 }

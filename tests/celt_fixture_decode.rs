@@ -1,24 +1,15 @@
 //! End-to-end CELT-only decode validation against the in-project Opus
 //! fixtures (RFC 6716 §4.3): whole Ogg-Opus streams are decoded
-//! packet-by-packet and the resulting 48 kHz PCM is compared —
-//! sample-aligned, pre-skip applied — against the black-box reference
-//! decode (`expected.wav`) shipped with each fixture.
-//!
-//! Unlike the SILK fixtures (whose §4.2.9 resampler is non-normative,
-//! precluding a waveform-level comparison), CELT-only frames run
-//! entirely at the 48 kHz output rate: every decode stage is the
-//! normatively-specified one, so the decoded waveform must match the
-//! reference decode up to arithmetic-precision differences. The
-//! comparison metric is a plain signal-to-noise ratio over the
-//! overlapping samples; the thresholds assert *waveform* agreement
-//! (tens of dB), far beyond what a structurally-wrong decode could
-//! produce by accident.
+//! packet-by-packet with hard clipping and the resulting 48 kHz PCM
+//! (pre-skip applied) must match the reference decode (`expected.wav`,
+//! the RFC 6716 Appendix A listing with the RFC 8251 updates, see
+//! `tests/fixtures/README.md`) **bit for bit**: the decoder follows the
+//! listing's single-precision CELT arithmetic operation for operation.
 //!
 //! The tiny Ogg page walker below mirrors `silk_fixture_decode.rs` —
 //! test-only fixture-loading scaffolding, not crate surface. The
 //! `.opus` / `.wav` fixture pairs are committed in `tests/fixtures/`
-//! (copied from `docs/audio/opus/fixtures/`) so the suite runs in the
-//! standalone CI. No external library source is consulted.
+//! so the suite runs in the standalone CI.
 
 use oxideav_opus::{FrameDecodeStatus, OpusDecoder};
 
@@ -91,6 +82,7 @@ fn decode_fixture(stream: &'static [u8]) -> (Vec<i16>, usize, usize) {
     let pre_skip = opus_head_pre_skip(&packets[0]);
     packets.drain(..2);
     let mut dec = OpusDecoder::new();
+    dec.set_soft_clip(false);
     let mut pcm: Vec<i16> = Vec::new();
     let mut channels = 0usize;
     for (i, pk) in packets.iter().enumerate() {
@@ -132,7 +124,14 @@ fn snr_db(want: &[i16], got: &[i16]) -> f64 {
     10.0 * (sig / err).log10()
 }
 
-fn run_fixture(stream: &'static [u8], expected_wav: &'static [u8], channels_want: usize) -> f64 {
+/// Decode a fixture and require the pre-skip-trimmed output to match
+/// the reference decode bit for bit.
+fn assert_fixture_exact(
+    name: &str,
+    stream: &'static [u8],
+    expected_wav: &'static [u8],
+    channels_want: usize,
+) {
     let (pcm, channels, pre_skip) = decode_fixture(stream);
     assert_eq!(channels, channels_want);
     let expected = wav_pcm_payload(expected_wav);
@@ -144,47 +143,35 @@ fn run_fixture(stream: &'static [u8], expected_wav: &'static [u8], channels_want
         got.len(),
         expected.len()
     );
-    snr_db(&expected, got)
+    let got = &got[..expected.len()];
+    assert!(
+        got == expected.as_slice(),
+        "{name}: not bit-exact ({:.2} dB)",
+        snr_db(&expected, got)
+    );
 }
 
-/// 20 ms full-band stereo music-rate stream: 75 packets, 1.5 s. The
-/// measured SNR against the reference decode is ~100 dB (i16
-/// quantization + f32-vs-f64 arithmetic noise only); the 60 dB
-/// threshold leaves margin while still asserting waveform-level
-/// agreement.
+/// 20 ms full-band stereo music-rate stream: 75 packets, 1.5 s.
 #[test]
 fn celt_fb_stereo_128kbps_matches_reference_waveform() {
-    let snr = run_fixture(FIXTURE_FB_STEREO, EXPECTED_FB_STEREO, 2);
-    assert!(
-        snr > 90.0,
-        "CELT FB stereo waveform SNR {snr:.2} dB below threshold"
-    );
+    assert_fixture_exact("FB stereo", FIXTURE_FB_STEREO, EXPECTED_FB_STEREO, 2);
 }
 
 /// 2.5 ms low-latency stereo stream (400 packets, 1 s): the minimum
 /// CELT frame size, where the overlap spans the whole frame.
 #[test]
 fn celt_low_latency_2_5ms_matches_reference_waveform() {
-    let snr = run_fixture(FIXTURE_LOW_LATENCY, EXPECTED_LOW_LATENCY, 2);
-    assert!(
-        snr > 75.0,
-        "CELT 2.5 ms stereo waveform SNR {snr:.2} dB below threshold"
-    );
+    assert_fixture_exact("2.5 ms", FIXTURE_LOW_LATENCY, EXPECTED_LOW_LATENCY, 2);
 }
 
 /// Hybrid (SILK+CELT) fixture: the stream mode-switches between
 /// Hybrid and CELT-only packets. Every frame must decode to a
-/// real-audio status, and the whole stream must reach waveform-level
-/// agreement with the reference decode. The SILK band runs through
-/// the §4.2.9 upsampler whose group delay places it on the CELT
-/// layer's timeline (the encoder pre-delayed the MDCT layer by the
-/// same amount), so the summed §4.4 output is directly comparable:
-/// measured ~37.5 dB whole-stream (the CELT-only segment is
-/// reference-exact; the Hybrid segment carries the §4.2.7.9
-/// reconstruction-arithmetic drift of its SILK band). The 30 dB floor
-/// pins the SILK↔CELT alignment — a single-sample slip of the SILK
-/// band against the CELT band collapses the Hybrid segment to ~19 dB
-/// and the whole stream below the gate.
+/// real-audio status, and the whole stream must match the reference
+/// decode bit for bit. The SILK band runs through the §4.2.9 upsampler
+/// whose group delay places it on the CELT layer's timeline, and the
+/// two layers are summed in single precision before rounding, as in
+/// the listing; a single-sample slip of the SILK band against the
+/// CELT band collapses the Hybrid segment to ~19 dB.
 #[test]
 fn hybrid_fb_mono_28kbps_matches_reference_waveform() {
     let stream: &[u8] = include_bytes!("fixtures/hybrid-fb-mono-28kbps.opus");
@@ -223,8 +210,12 @@ fn hybrid_fb_mono_28kbps_matches_reference_waveform() {
     assert!(hybrid_frames > 0, "fixture must exercise the Hybrid path");
 
     let expected = wav_pcm_payload(expected_wav);
-    let snr = snr_db(&expected, &pcm[pre_skip..]);
-    assert!(snr > 60.0, "hybrid waveform SNR {snr:.2} dB < 60");
+    let got = &pcm[pre_skip..pre_skip + expected.len()];
+    assert!(
+        got == expected.as_slice(),
+        "hybrid: not bit-exact ({:.2} dB)",
+        snr_db(&expected, got)
+    );
 }
 
 /// The output soft clipper on a stream that really clips (the Hybrid

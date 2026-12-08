@@ -4,33 +4,17 @@
 //! Where `tests/silk_fixture_decode.rs` validates routing / structure /
 //! signal content, this suite pins the decoded **waveform**: each
 //! SILK-bearing fixture stream is decoded packet-by-packet through one
-//! stateful [`oxideav_opus::OpusDecoder`], the RFC 7845 §4.2 pre-skip
-//! is trimmed, and the 48 kHz PCM is compared sample-aligned against
-//! the shipped reference decode (`<name>.expected.wav`) as a plain SNR.
-//!
-//! What the gates pin:
-//!
-//! * The **§4.2.9 upsampler delay calibration** — the WB fixtures
-//!   measure ~69–72 dB; a single sample of misalignment collapses them
-//!   below ~45 dB, so their 55 dB floors are a sharp regression gate
-//!   on the group delay (and on the §4.2.8 mono one-sample delay,
-//!   whose omission costs one *input* sample = 3–6 output samples).
-//! * The **Hybrid SILK↔CELT alignment** — the hybrid fixture's SILK
-//!   band must land on the (bit-aligned) CELT layer's timeline; see
-//!   `tests/celt_fixture_decode.rs` for its gate.
-//! * The **reconstruction accuracy floor** for NB/MB. These ceilings
-//!   (~19 / ~28 dB measured) are NOT alignment: §4.2.7.9 explicitly
-//!   frees the reconstruction from bit-exactness ("small errors should
-//!   only introduce proportionally small distortions"), and the
-//!   fixture references come from a fixed-point reconstruction whose
-//!   rounding recirculates through the LTP feedback on strongly
-//!   periodic content. The floors assert we never regress below the
-//!   established accuracy.
+//! stateful [`oxideav_opus::OpusDecoder`] (hard clipping, as the
+//! reference program saturates), the RFC 7845 §4.2 pre-skip is trimmed,
+//! and the 48 kHz PCM must match the shipped reference decode
+//! (`<name>.expected.wav`, the RFC 6716 Appendix A listing with the
+//! RFC 8251 updates) **bit for bit**: the §4.2.7.9 fixed-point
+//! reconstruction, the integer §4.2.8 unmix (and its mono one-sample
+//! delay) and the §4.2.9 resampler with its group delay leave no
+//! arithmetic slack, so any misalignment or drift fails.
 //!
 //! The Ogg page walker mirrors `silk_fixture_decode.rs` — test-only
-//! fixture-loading scaffolding, not crate surface. No external library
-//! source is consulted; the `.wav` references are black-box decoder
-//! output shipped with the staged corpus.
+//! fixture-loading scaffolding, not crate surface.
 
 use oxideav_opus::{FrameDecodeStatus, OpusDecoder};
 
@@ -111,14 +95,15 @@ fn snr_db(want: &[i16], got: &[i16]) -> f64 {
 }
 
 /// Decode a SILK-only fixture stream end-to-end (asserting every frame
-/// takes a SILK decode path) and return the pre-skip-trimmed SNR
-/// against its reference decode.
-fn silk_fixture_snr(stream: &[u8], expected_wav: &[u8]) -> f64 {
+/// takes a SILK decode path) and require the pre-skip-trimmed decode to
+/// match its reference bit for bit.
+fn assert_silk_fixture_exact(name: &str, stream: &[u8], expected_wav: &[u8]) {
     let mut packets = ogg_packets(stream);
     assert!(packets.len() > 2);
     let pre_skip = opus_head_pre_skip(&packets[0]);
     packets.drain(..2);
     let mut dec = OpusDecoder::new();
+    dec.set_soft_clip(false);
     let mut pcm: Vec<i16> = Vec::new();
     let mut channels = 0usize;
     for (i, pk) in packets.iter().enumerate() {
@@ -141,26 +126,30 @@ fn silk_fixture_snr(stream: &[u8], expected_wav: &[u8]) -> f64 {
     let expected = wav_pcm_payload(expected_wav);
     let got = &pcm[pre_skip * channels..];
     assert!(
-        got.len() >= expected.len().saturating_sub(960 * channels),
-        "decoded stream too short: {} < {}",
+        got.len() >= expected.len(),
+        "{name}: decoded stream too short: {} < {}",
         got.len(),
         expected.len()
     );
-    snr_db(&expected, got)
+    let got = &got[..expected.len()];
+    assert!(
+        got == expected.as_slice(),
+        "{name}: not bit-exact ({:.2} dB)",
+        snr_db(&expected, got)
+    );
 }
 
 /// WB stereo (config 9, mid/side): decodes **bit-exactly** against the
 /// reference decode (the §4.2.7.9 fixed-point reconstruction, the
 /// integer §4.2.8 unmix and the reference §4.2.9 resampler leave no
-/// arithmetic slack). The 100 dB floor pins bit-exactness with a
-/// margin for any future last-LSB drift.
+/// arithmetic slack).
 #[test]
 fn silk_wb_stereo_waveform_matches_reference() {
-    let snr = silk_fixture_snr(
+    assert_silk_fixture_exact(
+        "silk-wb-stereo-20kbps",
         include_bytes!("fixtures/silk-wb-stereo-20kbps.opus"),
         include_bytes!("fixtures/silk-wb-stereo-20kbps.expected.wav"),
     );
-    assert!(snr > 100.0, "WB stereo waveform SNR {snr:.2} dB < 100");
 }
 
 /// WB mono main path of the FEC-enabled stream (the §4.2.5 LBRR bits
@@ -168,13 +157,10 @@ fn silk_wb_stereo_waveform_matches_reference() {
 /// bit-exactly against the reference decode.
 #[test]
 fn silk_wb_mono_fec_stream_waveform_matches_reference() {
-    let snr = silk_fixture_snr(
+    assert_silk_fixture_exact(
+        "fec-on",
         include_bytes!("fixtures/fec-on.opus"),
         include_bytes!("fixtures/fec-on.expected.wav"),
-    );
-    assert!(
-        snr > 100.0,
-        "WB mono (fec-on) waveform SNR {snr:.2} dB < 100"
     );
 }
 
@@ -183,12 +169,12 @@ fn silk_wb_mono_fec_stream_waveform_matches_reference() {
 /// "reconstruction drift" ceiling was the float realization of
 /// §4.2.7.9; the fixed-point core removed it.
 #[test]
-fn silk_mb_60ms_waveform_floor() {
-    let snr = silk_fixture_snr(
+fn silk_mb_60ms_waveform_matches_reference() {
+    assert_silk_fixture_exact(
+        "silk-mb-60ms-mono-20kbps",
         include_bytes!("fixtures/silk-mb-60ms-mono-20kbps.opus"),
         include_bytes!("fixtures/silk-mb-60ms-mono-20kbps.expected.wav"),
     );
-    assert!(snr > 100.0, "MB 60 ms waveform SNR {snr:.2} dB < 100");
 }
 
 /// NB mono 440 Hz sine (config 1) — the strongest LTP recirculation
@@ -196,12 +182,12 @@ fn silk_mb_60ms_waveform_floor() {
 /// against the reference decode; the LTP feedback recirculates the
 /// *same* rounding as the reference, so nothing drifts.
 #[test]
-fn silk_nb_mono_waveform_floor() {
-    let snr = silk_fixture_snr(
+fn silk_nb_mono_waveform_matches_reference() {
+    assert_silk_fixture_exact(
+        "silk-nb-mono-16kbps",
         include_bytes!("fixtures/silk-nb-mono-16kbps.opus"),
         include_bytes!("fixtures/silk-nb-mono-16kbps.expected.wav"),
     );
-    assert!(snr > 100.0, "NB mono waveform SNR {snr:.2} dB < 100");
 }
 
 /// NB voice-silence-voice at 6 kb/s: near-DTX 6-byte packets whose
@@ -209,10 +195,10 @@ fn silk_nb_mono_waveform_floor() {
 /// the reference decode (the LCG sequence and its ±few-LSB noise floor
 /// reproduce sample-for-sample).
 #[test]
-fn silk_silence_low_bitrate_waveform_floor() {
-    let snr = silk_fixture_snr(
+fn silk_silence_low_bitrate_waveform_matches_reference() {
+    assert_silk_fixture_exact(
+        "silence-low-bitrate",
         include_bytes!("fixtures/silence-low-bitrate.opus"),
         include_bytes!("fixtures/silence-low-bitrate.expected.wav"),
     );
-    assert!(snr > 100.0, "silence-low-bitrate SNR {snr:.2} dB < 100");
 }
