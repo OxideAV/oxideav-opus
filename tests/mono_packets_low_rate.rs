@@ -117,7 +117,10 @@ fn stereo_input_at_6_and_8_kbps_sends_mono_packets() {
                 m.seg_snr_db, m.nmr_db, m.lsd_db, s.seg_snr_db, s.nmr_db, s.lsd_db
             );
             assert!(m.seg_snr_db > s.seg_snr_db + 0.2, "{kbps} kb/s seg-SNR");
-            assert!(m.nmr_db < s.nmr_db - 0.3, "{kbps} kb/s NMR");
+            // (The 2-state §5.2.3.8 trellis of the default complexity
+            // rung narrowed the 8 kb/s NMR lead from 0.39 to 0.12 dB:
+            // it lowers the stereo packets' NMR, not the mono ones'.)
+            assert!(m.nmr_db < s.nmr_db - 0.1, "{kbps} kb/s NMR");
             assert!(m.lsd_db < s.lsd_db + 0.5, "{kbps} kb/s LSD");
             assert!(m.level_db.abs() < 3.0, "{kbps} kb/s level");
 

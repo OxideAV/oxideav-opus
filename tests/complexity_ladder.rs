@@ -7,8 +7,8 @@
 //! * CELT: `0..=1` skips the §5.3.1 pitch pre-filter analysis,
 //!   `2..=7` runs its full decision ladder (the untouched default),
 //!   `8..=10` arms the §5.3.1 tapset election.
-//! * SILK: `0..=4` the single-state §5.2.3.8 quantiser (the
-//!   untouched default), `5..=7` a 2-state trellis, `8..=10` the full
+//! * SILK: `0..=3` the single-state §5.2.3.8 quantiser, `4..=7` a
+//!   2-state trellis (the untouched default), `8..=10` the full
 //!   4-state trellis.
 //! * Hybrid: the SILK mapping on its SILK layer (Hybrid frames never
 //!   run the pre-filter).
@@ -174,8 +174,8 @@ fn silk_ladder_is_monotone_and_default_rung_is_bit_identical() {
             packets,
         )
     };
-    let (snr_0, rate_0, p_0) = run(Some(0));
-    let (snr_7, rate_7, _) = run(Some(7));
+    let (snr_0, rate_0, _) = run(Some(0));
+    let (snr_7, rate_7, p_7) = run(Some(7));
     let (snr_10, rate_10, _) = run(Some(10));
     let (_, _, p_default) = run(None);
     let (_, _, p_4) = run(Some(4));
@@ -199,10 +199,9 @@ fn silk_ladder_is_monotone_and_default_rung_is_bit_identical() {
         "the ladder top bought nothing: {snr_10:.2} vs {snr_0:.2} dB"
     );
 
-    // Untouched == rung 4 == rung 0 (all the single-state quantiser
-    // at default quality — the election only changes the quantiser).
+    // Untouched == rung 4 == rung 7 (all the 2-state trellis).
     assert_eq!(p_default, p_4, "untouched encoder must equal rung 4");
-    assert_eq!(p_default, p_0, "rungs 0..=4 share the single-state arm");
+    assert_eq!(p_default, p_7, "rungs 4..=7 share the 2-state trellis");
 }
 
 /// The Hybrid and VBR arms take the knob: every rung's stream

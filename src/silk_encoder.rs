@@ -120,15 +120,20 @@ pub(crate) fn lbrr_ratio_for_loss(loss_perc: u8) -> f64 {
 
 /// Complexity-ladder rung → §5.2.3.8 delayed-decision state count
 /// (RFC 6716 leaves encoder complexity free; the rungs are documented
-/// crate choices — r442 measured 2 states taking most of the trellis
-/// win and 4 the rest).
+/// crate choices). Two states take most of the trellis win (about
+/// +1 dB of balanced score on one-channel speech at 8–16 kb/s) for
+/// about a third more SILK encode time; four take the rest at about
+/// twice the single-state time. The default rung (4) runs two.
 pub(crate) fn silk_states_for_complexity(complexity: u8) -> usize {
     match complexity.min(10) {
-        0..=4 => 1,
-        5..=7 => 2,
+        0..=3 => 1,
+        4..=7 => 2,
         _ => 4,
     }
 }
+
+/// The §5.2.3.8 state count of the default complexity rung (4).
+const DEFAULT_NSQ_STATES: usize = 2;
 
 /// §2.1.7 onset test for the loss-optimised LBRR importance gate.
 pub(crate) fn lbrr_interval_is_onset(rms: f64, prev_rms: f64) -> bool {
@@ -697,10 +702,8 @@ pub struct ChannelAnalyzer {
     /// have to carry the entire un-predicted signal at enormous rate.
     force_unvoiced: bool,
     /// §5.2.3.8 delayed-decision state count (1 = the single-state
-    /// closed-loop quantiser, the default; 2–4 arm the per-frame
-    /// election between the single-state quantiser and the
-    /// multi-state trellis — see
-    /// [`ChannelAnalyzer::set_nsq_delayed_decision`]).
+    /// closed-loop quantiser; 2–4 the multi-state trellis, 2 by
+    /// default — see [`ChannelAnalyzer::set_nsq_delayed_decision`]).
     nsq_states: usize,
     /// §4.2.5 / §2.1.7 LBRR rate ratio applied by
     /// [`Self::rearm_for_lbrr`] ([`LBRR_RATE_RATIO`] by default; the
@@ -751,7 +754,7 @@ impl ChannelAnalyzer {
             floor_nlsf_lambda: 0.0,
             hard_ceiling: false,
             force_unvoiced: false,
-            nsq_states: 1,
+            nsq_states: DEFAULT_NSQ_STATES,
             lbrr_ratio: LBRR_RATE_RATIO,
             shaping_rate_bps: 0.0,
             envelope_rate_bps: 0.0,
@@ -1047,11 +1050,9 @@ impl ChannelAnalyzer {
     /// Arm the §5.2.3.8 delayed-decision noise shaping quantiser with
     /// `n_states` trellis states (clamped to `1..=4`; the §4.2.7.7
     /// seed alphabet bounds useful diversity at 4). With `n_states >
-    /// 1` every frame runs BOTH the single-state quantiser and the
-    /// multi-state trellis and adopts the measured-RD winner (the
-    /// trellis additionally elects the frame's coded seed). `1`
-    /// restores the default single-state quantiser, whose output is
-    /// bit-identical to the pre-election encoder.
+    /// 1` every frame runs the multi-state trellis, which also elects
+    /// the frame's coded seed; `1` selects the single-state
+    /// quantiser. The default is 2 (complexity rung 4).
     pub fn set_nsq_delayed_decision(&mut self, n_states: usize) {
         self.nsq_states = n_states.clamp(1, MAX_DEL_DEC_STATES);
     }
@@ -1679,29 +1680,15 @@ impl ChannelAnalyzer {
             // The fresh-decoder packet writer will reproduce these exact
             // gains; carry the last for the next packet's floor.
 
-            // §5.2.3.8 delayed decision (opt-in): run BOTH the single-state
-            // quantiser and the multi-state trellis on cloned §4.2.7.9
-            // mirrors and adopt the measured-RD winner — the election is
-            // per frame, on the same `(recon − want)² + λ·|q|` measure both
-            // quantisers minimize. The trellis elects the §4.2.7.7 seed
-            // (two uniform bits either way, so the election is rate-free).
+            // §5.2.3.8 delayed decision (complexity ladder): the
+            // multi-state trellis on cloned §4.2.7.9 mirrors, on the
+            // same `(recon − want)² + λ·|q|` measure as the single-state
+            // quantiser. Its seed-0 state follows the single-state
+            // quantiser's decisions until a better fork displaces it,
+            // so the greedy walk is not run beside it. The trellis
+            // elects the §4.2.7.7 seed (two uniform bits either way, so
+            // the election is rate-free).
             let (quantized, seed, ltp_after, lpc_after) = if self.nsq_states > 1 {
-                let mut ltp_single = self.ltp_state.clone();
-                let mut lpc_single = self.lpc_state.clone();
-                let single = quantize_excitation_frame(
-                    self.bandwidth,
-                    frame_size,
-                    frame_signal,
-                    qoff,
-                    0,
-                    &gains_q16_arr[..num_subframes],
-                    a_q12,
-                    ltp_params.as_ref(),
-                    &quant_target,
-                    &rate,
-                    &mut ltp_single,
-                    &mut lpc_single,
-                )?;
                 let mut ltp_dd = self.ltp_state.clone();
                 let mut lpc_dd = self.lpc_state.clone();
                 let dd = quantize_excitation_frame_del_dec(
@@ -1719,11 +1706,7 @@ impl ChannelAnalyzer {
                     &mut ltp_dd,
                     &mut lpc_dd,
                 )?;
-                if dd.quantized.rd_q23 < single.rd_q23 {
-                    (dd.quantized, dd.lcg_seed, ltp_dd, lpc_dd)
-                } else {
-                    (single, 0, ltp_single, lpc_single)
-                }
+                (dd.quantized, dd.lcg_seed, ltp_dd, lpc_dd)
             } else {
                 let mut ltp_single = self.ltp_state.clone();
                 let mut lpc_single = self.lpc_state.clone();
@@ -2040,10 +2023,9 @@ impl SilkEncoderMono {
     }
 
     /// Arm the §5.2.3.8 delayed-decision noise shaping quantiser (see
-    /// [`ChannelAnalyzer::set_nsq_delayed_decision`]): every frame
-    /// elects between the single-state quantiser and an `n_states`
-    /// trellis on the measured rate/distortion cost. `1` (the
-    /// default) restores the bit-identical single-state encoder.
+    /// [`ChannelAnalyzer::set_nsq_delayed_decision`]): an `n_states`
+    /// trellis (2 by default), or the single-state quantiser for
+    /// `1`.
     pub fn set_nsq_delayed_decision(&mut self, n_states: usize) {
         self.channel.set_nsq_delayed_decision(n_states);
     }
@@ -2071,9 +2053,9 @@ impl SilkEncoderMono {
     }
 
     /// Complexity ladder (0..=10): maps to the §5.2.3.8
-    /// delayed-decision state count — `0..=4` the single-state
-    /// quantiser (the untouched default, complexity 4), `5..=7` a
-    /// 2-state trellis, `8..=10` the full 4-state trellis. Overrides
+    /// delayed-decision state count — `0..=3` the single-state
+    /// quantiser, `4..=7` a 2-state trellis (the untouched default,
+    /// complexity 4), `8..=10` the full 4-state trellis. Overrides
     /// an earlier [`Self::set_nsq_delayed_decision`] call.
     pub fn set_complexity(&mut self, complexity: u8) {
         self.set_nsq_delayed_decision(silk_states_for_complexity(complexity));
