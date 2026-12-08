@@ -105,6 +105,13 @@ All notable changes to `oxideav-opus` are recorded here.
   ridge-regularised stereo side weights. Default `Voip` segmental SNR
   rises 1.8–3.9 dB at 8–24 kb/s with lower noise-to-mask. SILK and
   Hybrid encoding is about 30–40% slower (more trial encodes).
+- SILK encoder, low rates: the 48 kHz → SILK decimator passes 92% of
+  the band (it rolled off from 80%, losing 8 dB at 3.5 kHz in NB and
+  leaving a 6.4–8 kHz hole under Hybrid's CELT layer); one-channel SILK
+  goes WB from 12 kb/s; the delayed-decision quantizer runs 2 states at
+  the default complexity (1 at 0–3, 4 at 8–10). One-channel speech at
+  12 kb/s gains about 4 dB on the balanced score; SILK encoding at the
+  default complexity is about 40% slower per frame.
 - SILK input decimators are phase-equalised against the decoder's
   resampler, so SILK-only streams land within 0.5 samples of the
   declared 120-sample delay (was up to 1.5).
