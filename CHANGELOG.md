@@ -177,6 +177,11 @@ All notable changes to `oxideav-opus` are recorded here.
   single-precision arithmetic. Third-party streams went from 309 to
   1 495 of 1 495 bit-exact, loss sweeps from about a third to all of
   29 056 variants. CELT decode is about 1.4× faster.
+- Soft clipping is a final pass over each call's finished 16-bit
+  output, so output within full scale is bit-identical to hard clipping
+  (and to the reference decoder); before, the layer sums and §4.5
+  cross-fades mixed already-rounded samples when soft clip was on,
+  leaving a few in-range samples 1 LSB off.
 - `decode_packet_fec` continues the decode state instead of starting
   from a fresh SILK decoder: the recovered frame went from 1 dB to
   30 dB SNR against the loss-free decode on `fec-on.opus`.
