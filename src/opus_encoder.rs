@@ -116,22 +116,26 @@ const AUDIO_MONO_SPEECH_MDCT_FROM_BPS: u32 = 16_000;
 /// SILK-only bandwidth ladder, `(MB from, WB from)` on the effective
 /// per-stream rate of [`OpusEncoder::decide`] (two-thirds of the
 /// bitrate for stereo packets). Measured with the configuration forced
-/// on the README's Voip matrix (hard CBR, mean of four input gains),
-/// the wider SILK band buys LSD but pays more in segmental SNR and
-/// noise-to-mask than it buys:
+/// on the README's Voip matrix (hard CBR, mean of four input gains,
+/// combined score B = segmental SNR − LSD − noise-to-mask):
 ///
-/// * mono at 16 kb/s, speech: MB 12.1 dB segmental SNR / 7.4 dB LSD /
-///   8.0 dB noise-to-mask against WB's 9.8 / 6.0 / 8.6 dB (the
-///   click-train and low-level clips side with MB too); at 20 kb/s the
-///   two are within 0.5 dB on the combined score and WB stays;
-/// * stereo at 24 kb/s, speech: MB 7.1 / 7.8 / 10.0 dB against WB's
-///   5.4 / 6.6 / 10.9 dB. The old WB step there made stereo speech
-///   lose 0.9 dB of segmental SNR from 20 to 24 kb/s; with MB it gains
-///   0.8 dB. At 28–32 kb/s MB still leads on speech (segmental SNR
-///   +1.6 dB) and ties WB over the whole speech-class set, so the
-///   stereo SILK layer stays MB up to its Hybrid row; at 12–16 kb/s
-///   NB and MB are within 0.6 dB and NB stays.
-const SILK_MONO_MB_WB_FROM: (u32, u32) = (12_000, 20_000);
+/// * mono: since the 48 kHz → SILK decimator passes 92 % of the band
+///   (it used to stop at 80 %), WB leads MB from 12 kb/s. Speech at
+///   12 / 16 kb/s: B −1.4 / 1.9 dB in WB against −5.2 / −1.0 in MB,
+///   noise-to-mask 6.4 / 5.7 against 8.3 / 7.3 dB; over the five
+///   one-channel clips B is 1.4–1.9 dB higher at 12–16 kb/s with the
+///   same or lower noise-to-mask. Only the low-level clip's
+///   noise-to-mask rises (0.2 / 0.3 dB). At 8–11 kb/s NB keeps the
+///   lowest noise-to-mask (speech 8.97 dB at 8 kb/s against 10.2 in
+///   WB) and stays;
+/// * stereo at 24 kb/s, speech: MB 7.1 / 7.8 / 10.0 dB segmental SNR /
+///   LSD / noise-to-mask against WB's 5.4 / 6.6 / 10.9 dB with the old
+///   decimator. With the new one WB gains 0.8–2.6 dB of B on speech
+///   at 16–24 kb/s, but raises the low-level clip's noise-to-mask by
+///   0.2–0.6 dB there and speech's by 0.1–0.4 dB at 12 and 20–24
+///   kb/s, so the stereo SILK layer stays NB below 18 kb/s and MB up
+///   to its Hybrid row.
+const SILK_MONO_MB_WB_FROM: (u32, u32) = (12_000, 12_000);
 const SILK_STEREO_MB_WB_FROM: (u32, u32) = (12_000, 24_000);
 
 /// Smallest electable code-0 packet (TOC + 2-byte CELT minimum).

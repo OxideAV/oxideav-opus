@@ -191,7 +191,7 @@ fn long_packet_dtx_marker_is_all_zero_length_frames() {
 #[test]
 fn long_packet_transitions_place_redundancy() {
     let channels = 1;
-    let legs: &[(usize, u32)] = &[(15, 12_000), (15, 48_000), (15, 28_000), (15, 12_000)];
+    let legs: &[(usize, u32)] = &[(15, 12_000), (15, 48_000), (15, 28_000), (15, 10_000)];
     let total: usize = legs.iter().map(|(c, _)| c * 1920).sum();
     let input = multitone(total, channels, 9000.0);
     let mut enc = OpusEncoder::new(channels, Application::Audio, legs[0].1).expect("encoder");
@@ -211,7 +211,7 @@ fn long_packet_transitions_place_redundancy() {
             log.push((mode, fs, frames, dec.last_redundancy()));
         }
     }
-    // Leg 1 (12k): SILK NB 40 ms native single frames.
+    // Leg 1 (12k): SILK (WB) 40 ms native single frames.
     assert!(
         log[..15]
             .iter()

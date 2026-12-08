@@ -282,18 +282,19 @@ fn stereo_ladder_places_redundancy() {
 }
 
 /// The bitrate-only LP ladder (README "Measured"): mono SILK NB below
-/// 12 kb/s, MB to 20 kb/s, WB to the Hybrid row; stereo SILK NB below
+/// 12 kb/s, WB from there to the Hybrid row; stereo SILK NB below
 /// 18 kb/s and MB up to its Hybrid row (no WB step at 24 kb/s, where
 /// stereo speech used to lose quality); Hybrid at FB.
 #[test]
 fn lp_ladder_bandwidths() {
     let cases: &[(usize, Application, u32, Mode, Bandwidth)] = &[
         (1, Application::Voip, 8_000, Mode::SilkOnly, Bandwidth::Nb),
-        (1, Application::Voip, 12_000, Mode::SilkOnly, Bandwidth::Mb),
-        (1, Application::Voip, 16_000, Mode::SilkOnly, Bandwidth::Mb),
+        (1, Application::Voip, 10_000, Mode::SilkOnly, Bandwidth::Nb),
+        (1, Application::Voip, 12_000, Mode::SilkOnly, Bandwidth::Wb),
+        (1, Application::Voip, 16_000, Mode::SilkOnly, Bandwidth::Wb),
         (1, Application::Voip, 20_000, Mode::SilkOnly, Bandwidth::Wb),
         (1, Application::Voip, 24_000, Mode::Hybrid, Bandwidth::Fb),
-        (1, Application::Audio, 16_000, Mode::SilkOnly, Bandwidth::Mb),
+        (1, Application::Audio, 16_000, Mode::SilkOnly, Bandwidth::Wb),
         (1, Application::Audio, 20_000, Mode::Hybrid, Bandwidth::Fb),
         (2, Application::Voip, 16_000, Mode::SilkOnly, Bandwidth::Nb),
         (2, Application::Voip, 20_000, Mode::SilkOnly, Bandwidth::Mb),
