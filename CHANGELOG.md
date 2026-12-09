@@ -4,6 +4,108 @@ All notable changes to `oxideav-opus` are recorded here.
 
 ## [Unreleased]
 
+## [0.1.1](https://github.com/OxideAV/oxideav-opus/compare/v0.1.0...v0.1.1) - 2026-12-08
+
+### Other
+
+- drop homepage (same as repository)
+- soft clip as a final pass
+- no rustdoc links to private CELT items
+- soft clip as a final pass; in-range output bit-identical to hard clip
+- reference-agreement gates bit-exact against the RFC 8251 listing build
+- encoder speed recovery; CELT speed note
+- re-measure the encode and decode speed table
+- silk encode: measure the rate-level candidates with a counting range coder
+- silk encode: lane the Wana prefilter, allocation-free LPC synthesis, hoist the pitch bias
+- silk encode: elect the excitation rate level by replaying its level-free symbols
+- silk encode: rewhiten only the LTP lookback the convolution reads; slot-interleaved trellis lanes
+- decoder is bit-exact against the Appendix A reference
+- CELT decode in the listing's single precision; bit-exact against Appendix A
+- SILK decimator, WB ladder, 2-state trellis
+- re-measure the Audio and Voip encoder tables and encode speed
+- silk encode: trellis survivors extend their parent state in place
+- one-channel SILK goes WB from 12 kb/s (was MB at 12-16)
+- silk encode: widen the 48 kHz -> SILK decimator pass band to 92 %
+- silk encode: 2-state delayed-decision quantizer at the default rung
+- single-precision CELT concealment, partial LBRR
+- FEC decodes of partially redundant carriers follow Appendix A
+- CELT concealment in single precision; transition fill codes the new bands
+- SILK encoder efficiency, FEC mode changes; Voip speech stays Hybrid
+- re-measure the Audio and Voip encoder tables and encode speed
+- silk encode: election accepts from 97% of the budget, 8 trials
+- silk/hybrid stereo encode: ridge-regularized side-from-mid weights
+- silk encode: rate-weighted NLSF search for ordinary NB/WB frames
+- silk encode: rate-distortion gain symbols; election lands closer to the target
+- silk encode: coarse-to-fine pitch search with joint lag/contour scoring
+- FEC decodes across mode / channel changes follow Appendix A
+- speech/music analyser
+- Voip codes detected music in CELT at every rate
+- signal analysis: level-relative syllabic modulation decides speech vs music
+- SILK loss across bandwidth changes
+- SILK loss across bandwidth changes follows Appendix A
+- encoder mode/bandwidth decisions
+- encoder docs: point fixed-layout callers at OpusDecoder::with_channels
+- Audio codes detected mono speech in CELT from 16 kb/s; README encoder tables re-measured
+- Voip keeps music on the LP ladder below 28 kb/s, retuned SILK/Hybrid bandwidths
+- fixed decoder output layout
+- fixed output channel layout, reference-exact at mono/stereo seams
+- low-rate stereo as mono packets, Appendix A CELT concealment
+- send stereo input as mono packets below 11 kb/s
+- CELT loss concealment follows the Appendix A listing
+- CELT tonal peak boost, SILK/Hybrid->CELT transition fill
+- celt encode: boost the dominant band of a peaky low-rate frame
+- SILK/Hybrid (voip) encoder comparison against libopus
+- SILK/Hybrid->CELT transition fill uses the previous mode's concealment
+- stereo SILK/Hybrid rate split
+- silk/hybrid stereo encode: side rate follows its level; per-channel shaping rate
+- rate-dependent SILK noise shaping
+- silk/hybrid encode: rate-dependent noise-shaping chirp spread
+- re-measure the Measured section; quality test falls back to ffmpeg libopus
+- hybrid encode: refuse redundancy whose symbols overrun the shrunk main layer
+- shrink below the read-ahead like Appendix A; CHANGELOG for the encoder round
+- hybrid encode: steady SILK-band split probe; refuse redundancy without its window
+- hard-CBR concealment pin states measured before/after counts
+- silk/hybrid encode: phase-equalised decimators; SILK-band-only Hybrid split
+- silk encode: steadier fixed-quality path on periodic input
+- hybrid/unified encode: real frames at tiny hard-CBR budgets
+- silk encode: deeper floor encodings for hard-CBR budgets
+- carry the family-3 demixing matrix in OpusHead; registry applies it
+- RFC 8486 Ambisonics families 2/3; RFC 7845 §5.1.1.5 stereo downmix
+- RFC 7845 limits: seek pre-roll, comment header cap, audio packet size
+- RFC 8486 joins the clean-room sources
+- CHANGELOG for multistream float/S32; fix stale fixture note
+- fec_decode module comment describes what is actually checked
+- float path for multistream and S32 output layouts
+- assemble on equal duration, not equal TOC config
+- floating-point output (decode_packet_f32, conceal_loss_f32)
+- README, CHANGELOG and Stability list for the compliance round
+- encoder conformance sweep (R1-R7, CBR size, final range, delay)
+- every bitrate x duration, exact hard CBR, no invalid frames
+- silk/hybrid encode: DC removal, unvoiced floor coding, LBRR yields to hard CBR
+- decoder_compliance (per-rate durations, reset, mono/stereo switching)
+- RFC 8251 10 phase-inversion disable; clear mid-only flag on SILK reset
+- FEC recovery continues the decode timeline
+- conceal empty multistream packets; output gain before clipping
+- float layouts use the float decode; soft-clip decoder option
+- float output straight from the unquantised synthesis
+- waveform gate against the RFC 8251 reference decodes
+- correct stale 'not yet wired' / 'later round' module notes
+- floor division like the listing's >> 6
+- test the RFC 8251 §8 energy cap; Appendix A floor in the standalone coarse-energy recurrence
+- RFC 8251 §6 step-down saturates before the 32-bit range test
+- re-export OpusTags, OpusTagsError, OPUS_TAGS_MAGIC, SpeakerPosition
+- RFC 7845 §4.5 initial granule, OpusTags check, conceal bad packets
+- per-stream mono/stereo width, up-front §3 checks, conceal_loss
+- validating OpusTags comment-header parser/composer (RFC 7845 §5.2)
+- RFC 7845 §5.1/§5.1.1 audit fixes and tests
+- packet_framing target for the §3 parsers and composer
+- RFC 6716 §3 / Appendix B framing compliance gates
+- refuse unallocatable padding, pad TOC-only packets
+- bound §3.2.5 padding chain as it is read (RFC 8251 §4)
+- drop duplicated registry assertion block
+- soft-clip output beyond 16-bit full scale (default on)
+- reject code-3 packets over 120 ms (RFC 6716 R5)
+
 ### Added
 
 - Output soft clipping, on by default (`OpusDecoder::set_soft_clip`,
