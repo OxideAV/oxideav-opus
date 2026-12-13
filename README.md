@@ -43,6 +43,8 @@ oxideav-opus = { version = "0.1", default-features = false }
 - RFC 7845: `OpusHead` and `OpusTags` parse/compose, channel mapping
   families 0 / 1 / 255, speaker positions, stereo downmix,
   `MultistreamDecoder`, pre-skip, output gain and seek pre-roll.
+  The registry decoder uses 48 kHz packet durations to trim final
+  padding before applying pre-skip (RFC 7845 §4.4).
 - RFC 8486 Ambisonics: families 2 and 3, including the family-3
   demixing matrix.
 - Float output straight from the synthesis (`decode_packet_f32`): no

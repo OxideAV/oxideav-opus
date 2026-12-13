@@ -276,22 +276,43 @@ fn timing_counts_48k_samples_and_presents_exactly_the_source() {
                 let source48 = n as u64 * factor;
                 assert_eq!(presented as u64, pre_skip + source48, "{label}");
 
-                // The packets decode to at least that much audio.
+                // Pre-skip and final padding both disappear on decode.
                 let (pcm, shape) = decode(&packets, &out.extradata, SampleFormat::S16);
                 let decoded = pcm[0].len() as u64 / 2;
-                assert_eq!(
-                    decoded,
-                    packets.len() as u64 * frame as u64 - pre_skip,
-                    "{label}"
-                );
-                assert!(decoded >= source48, "{label}: {decoded} < {source48}");
-                assert!(decoded - source48 < frame as u64, "{label}");
+                assert_eq!(decoded, source48, "{label}");
                 assert_eq!(shape.sample_rate, Some(48_000));
                 assert_eq!(shape.channels, Some(1));
                 assert_eq!(shape.sample_format, Some(SampleFormat::S16));
             }
         }
     }
+}
+
+#[test]
+fn single_packet_end_trim_scales_to_the_output_rate() {
+    let p = params(2, 48_000, SampleFormat::S16);
+    let (packets, out) = encode(&p, &signal(48_000, 2, 31), None);
+    assert_eq!(packets.len(), 1);
+    let mut p = params(2, 16_000, SampleFormat::F32P);
+    p.extradata = out.extradata;
+    let mut dec = make_decoder(&p).unwrap();
+    dec.send_packet(&packets[0]).unwrap();
+    let Frame::Audio(f) = dec.receive_frame().unwrap() else {
+        panic!("expected audio");
+    };
+    // The 120-sample pre-skip and 31 source samples share a single
+    // decoded packet. At 16 kHz the first 40 samples drop and 11 remain.
+    assert_eq!(f.samples, 11);
+    assert_eq!(f.data.len(), 2);
+    assert!(f.data.iter().all(|plane| plane.len() == 11 * 4));
+
+    // A packet wholly past the end still decodes, but emits no frame.
+    dec.send_packet(&packets[0].clone().with_duration(0))
+        .unwrap();
+    assert!(matches!(
+        dec.receive_frame(),
+        Err(oxideav_core::Error::NeedMore)
+    ));
 }
 
 #[test]

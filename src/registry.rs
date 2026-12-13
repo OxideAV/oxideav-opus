@@ -17,7 +17,9 @@
 //!   channel [`crate::decoder::OpusDecoder`]. `sample_rate` selects
 //!   any §4.2.9 supported output rate (8 / 12 / 16 / 24 / 48 kHz —
 //!   the reduced-rate decode surface, pre-skip rescaled to the
-//!   output-rate timeline). A zero-length packet payload is treated
+//!   output-rate timeline). In the Opus 48 kHz time base, packet
+//!   duration limits decoded samples before pre-skip (RFC 7845 §4.4).
+//!   A zero-length packet payload is treated
 //!   as a lost packet and concealed per RFC 6716 §4.4
 //!   ([`crate::decoder::OpusDecoder::conceal_loss`]). The float and
 //!   32-bit output layouts take the decoder's float path (unquantised
@@ -455,10 +457,26 @@ impl OpusStreamDecoder {
         is_float_format(self.format) || is_s32_format(self.format) || self.gain_q7_8 != 0
     }
 
-    /// Post-process one decoded packet (remix onto the adapter's fixed
-    /// output channel count → §5.1 output gain → pre-skip trim) and
-    /// queue the surviving samples as one frame.
-    fn queue_decoded(&mut self, pcm: PacketPcm, coded_channels: u8, pts: Option<i64>) {
+    /// Apply both ends of the presentation interval to interleaved PCM.
+    /// The final granule counts samples *including* pre-skip, so cap the
+    /// end before dropping the start, even on a single-packet stream.
+    fn trim<T>(&mut self, pcm: &mut Vec<T>, ch: usize, packet: &Packet) {
+        // Only sample-accurate Opus durations signal end trimming. Coarser
+        // container clocks can round down even full packets.
+        if packet.time_base == TimeBase::from_rate(OUTPUT_SAMPLE_RATE_HZ)
+            && let Some(duration) = packet.duration.and_then(|d| usize::try_from(d).ok())
+        {
+            // All supported output rates divide 48 kHz. Round up as for
+            // pre-skip so the last sample starting before the end survives.
+            let end = duration.div_ceil((OUTPUT_SAMPLE_RATE_HZ / self.rate) as usize);
+            pcm.truncate(end.saturating_mul(ch));
+        }
+        let dropped = self.pre_skip.consume(pcm.len() / ch);
+        pcm.drain(..dropped * ch);
+    }
+
+    /// Remix, apply output gain and trim, then queue the surviving samples.
+    fn queue_decoded(&mut self, pcm: PacketPcm, coded_channels: u8, packet: &Packet) {
         let from = coded_channels.max(1) as usize;
         let ch = self.channels.max(1) as usize;
         let (data, kept) = match pcm {
@@ -469,10 +487,8 @@ impl OpusStreamDecoder {
                 // (An output gain routes through the float path, so the
                 // integer path only ever sees unity gain.)
                 debug_assert_eq!(self.gain_q7_8, 0);
-                let samples = pcm.len() / ch;
-                let dropped = self.pre_skip.consume(samples);
-                pcm.drain(..dropped * ch);
-                (planes_from_s16(&pcm, ch, self.format), samples - dropped)
+                self.trim(&mut pcm, ch, packet);
+                (planes_from_s16(&pcm, ch, self.format), pcm.len() / ch)
             }
             PacketPcm::Float(pcm) => {
                 let mut pcm = remix_channels(pcm, from, ch, |a, b| 0.5 * (a + b));
@@ -484,9 +500,7 @@ impl OpusStreamDecoder {
                         *v = (f64::from(*v) * scale) as f32;
                     }
                 }
-                let samples = pcm.len() / ch;
-                let dropped = self.pre_skip.consume(samples);
-                pcm.drain(..dropped * ch);
+                self.trim(&mut pcm, ch, packet);
                 let data = if is_float_format(self.format) {
                     planes_from_f32(&pcm, ch, self.format)
                 } else if is_s32_format(self.format) {
@@ -525,7 +539,7 @@ impl OpusStreamDecoder {
                     }
                     planes_from_s16(&out, ch, self.format)
                 };
-                (data, samples - dropped)
+                (data, pcm.len() / ch)
             }
         };
         if kept == 0 {
@@ -536,7 +550,7 @@ impl OpusStreamDecoder {
             // The pre-skip region is start-of-stream leading audio the
             // container timeline does not count; the surviving samples
             // keep the packet's timestamp.
-            pts,
+            pts: packet.pts,
             data,
         });
     }
@@ -577,7 +591,7 @@ impl oxideav_core::Decoder for OpusStreamDecoder {
                     (PacketPcm::Int(concealed.pcm), concealed.channels)
                 }
             };
-            self.queue_decoded(pcm, ch, packet.pts);
+            self.queue_decoded(pcm, ch, packet);
             return Ok(());
         }
         let (pcm, ch) = match &mut self.engine {
@@ -599,7 +613,7 @@ impl oxideav_core::Decoder for OpusStreamDecoder {
                 (PacketPcm::Int(audio.pcm), audio.channels)
             }
         };
-        self.queue_decoded(pcm, ch, packet.pts);
+        self.queue_decoded(pcm, ch, packet);
         Ok(())
     }
 
@@ -1513,7 +1527,7 @@ mod tests {
         // The packets present pre-skip + source samples: six 20 ms
         // packets, the last one trimmed to its first 120 samples.
         assert_eq!(presented, 4_800 + i64::from(ENCODE_PRE_SKIP));
-        assert_eq!(decoded, 6 * 960 - usize::from(ENCODE_PRE_SKIP));
+        assert_eq!(decoded, samples);
         assert!(energy > 0.0, "decoded audio must carry signal");
     }
 
@@ -1564,13 +1578,7 @@ mod tests {
             let head = OpusHead::parse(&enc.output_params().extradata).expect("OpusHead");
             assert_eq!(head.input_sample_rate, rate, "OpusHead input rate");
             assert_eq!(enc.output_params().sample_rate, Some(OUTPUT_SAMPLE_RATE_HZ));
-            // Whole duration survives (padding to the last 20 ms
-            // packet may add up to one frame).
-            assert!(
-                out.len() >= 24_000 - 960,
-                "{rate} Hz: {} samples",
-                out.len()
-            );
+            assert_eq!(out.len(), 24_000, "{rate} Hz");
         }
         let mut p = audio_params(1);
         p.sample_rate = Some(44_100);

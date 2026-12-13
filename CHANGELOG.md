@@ -4,6 +4,11 @@ All notable changes to `oxideav-opus` are recorded here.
 
 ## [Unreleased]
 
+### Fixed
+
+- The registry decoder now removes end padding signalled by a shortened
+  48 kHz packet duration, including at reduced output rates.
+
 ## [0.1.1](https://github.com/OxideAV/oxideav-opus/compare/v0.1.0...v0.1.1) - 2026-12-08
 
 ### Other
