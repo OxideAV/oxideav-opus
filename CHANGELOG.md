@@ -4,6 +4,12 @@ All notable changes to `oxideav-opus` are recorded here.
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/OxideAV/oxideav-opus/compare/v0.1.1...v0.1.2) - 2026-12-13
+
+### Other
+
+- Trim Opus PCM to 48 kHz packet durations before applying pre-skip
+
 ### Fixed
 
 - The registry decoder now removes end padding signalled by a shortened
