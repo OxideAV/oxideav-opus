@@ -1065,8 +1065,18 @@ fn multistream_float_layouts_take_the_float_decode() {
         want_f.extend(float_dec.decode_packet_f32(&p.data).unwrap().pcm);
         want_i.extend(int_dec.decode_packet(&p.data).unwrap().pcm);
     }
-    let want_f = &want_f[skip..];
-    let want_i = &want_i[skip..];
+    // The packet API keeps the coded order (FL, FC, FR, RL, RR, LFE); the
+    // adapter delivers `ChannelLayout::Surround51`.
+    fn reordered<T: Copy>(coded: &[T]) -> Vec<T> {
+        coded
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .flat_map(|&[fl, fc, fr, rl, rr, lfe]| [fl, fr, fc, lfe, rl, rr])
+            .collect()
+    }
+    let want_f = reordered(&want_f[skip..]);
+    let want_i = reordered(&want_i[skip..]);
 
     let got_f = f32s(&decode_with(
         &packets,

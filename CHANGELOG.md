@@ -4,6 +4,13 @@ All notable changes to `oxideav-opus` are recorded here.
 
 ## [Unreleased]
 
+### Fixed
+
+- Surround streams (mapping family 1) are delivered in the framework's
+  channel order, with their layout named in `output_params`: they came
+  out in Vorbis order, which players took for front left, front right,
+  centre, LFE, …
+
 ## [0.1.2](https://github.com/OxideAV/oxideav-opus/compare/v0.1.1...v0.1.2) - 2026-12-13
 
 ### Other

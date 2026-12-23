@@ -11,7 +11,10 @@
 //!   [`CodecParameters`] — when `extradata` carries an RFC 7845 §5.1
 //!   identification header (`OpusHead`) it is authoritative for the
 //!   output channel count, the §5.1.1 channel mapping (multichannel
-//!   streams decode through [`crate::multistream::MultistreamDecoder`]),
+//!   streams decode through [`crate::multistream::MultistreamDecoder`];
+//!   three channels and more of mapping family 1 come out in the order
+//!   of the [`ChannelLayout`] that `output_params` names, not in the
+//!   Vorbis order they are coded in),
 //!   the pre-skip, and the §5.1 output gain; without extradata the
 //!   parameter channel count (default: stereo) selects a plain 1-/2-
 //!   channel [`crate::decoder::OpusDecoder`]. `sample_rate` selects
@@ -53,8 +56,8 @@
 use std::collections::VecDeque;
 
 use oxideav_core::{
-    AudioFrame, CodecId, CodecParameters, Frame, OptionField, OptionKind, OptionValue, Packet,
-    Rational, SampleFormat, TimeBase,
+    AudioFrame, ChannelLayout, CodecId, CodecParameters, Frame, OptionField, OptionKind,
+    OptionValue, Packet, Rational, SampleFormat, TimeBase,
 };
 
 use crate::decoder::{DecodedAudio, OUTPUT_SAMPLE_RATE_HZ, OpusDecoder};
@@ -94,6 +97,12 @@ pub struct OpusStreamDecoder {
     /// Output channel count the adapter emits (every frame, regardless
     /// of the per-packet coded channel count).
     channels: u8,
+    /// How the coded channels are rearranged into the framework's order
+    /// ([`vorbis_places`]); `None` when they already are.
+    places: Option<&'static [usize]>,
+    /// The speakers of a mapping family 1 stream with more than two
+    /// channels.
+    layout: Option<ChannelLayout>,
     /// RFC 7845 §5.1 pre-skip accumulator (output-rate samples).
     pre_skip: PreSkip,
     /// RFC 7845 §5.1 output gain (Q7.8 dB); 0 = unity.
@@ -207,6 +216,40 @@ pub const DECODER_OUTPUT_FORMATS: &[SampleFormat] = &[
     SampleFormat::F64,
     SampleFormat::F64P,
 ];
+
+/// For each channel of `ChannelLayout::from_count(channels)`, its place
+/// in the Vorbis order RFC 7845 §5.1.1.2 codes mapping family 1 in.
+/// `None` where the two orders are the same (up to four channels,
+/// except three).
+///
+/// The framework's order is front left, front right, centre, LFE, then
+/// the rest; Vorbis puts the centre second and the LFE last. Frames
+/// handed over in the coded order would play the dialogue on the right
+/// and the right channel in the centre.
+fn vorbis_places(channels: u8) -> Option<&'static [usize]> {
+    Some(match channels {
+        3 => &[0, 2, 1],
+        5 => &[0, 2, 1, 3, 4],
+        6 => &[0, 2, 1, 5, 3, 4],
+        // Rear centre comes before the sides in `Surround61`.
+        7 => &[0, 2, 1, 6, 5, 3, 4],
+        8 => &[0, 2, 1, 7, 3, 4, 5, 6],
+        _ => return None,
+    })
+}
+
+/// Rearrange interleaved PCM so that channel `i` is what stood at
+/// `places[i]`.
+fn reorder_channels<T: Copy + Default>(pcm: &mut [T], places: &[usize]) {
+    let mut unit = [T::default(); 8];
+    for frame in pcm.chunks_exact_mut(places.len()) {
+        let unit = &mut unit[..places.len()];
+        unit.copy_from_slice(frame);
+        for (sample, &place) in frame.iter_mut().zip(places) {
+            *sample = unit[place];
+        }
+    }
+}
 
 /// Whether `format` is a floating-point layout.
 fn is_float_format(format: SampleFormat) -> bool {
@@ -356,6 +399,7 @@ impl OpusStreamDecoder {
             oxideav_core::parse_options(&decoder_own_options(&params.options))?;
 
         let (mut engine, channels, pre_skip, gain_q7_8);
+        let (mut places, mut layout) = (None, None);
         if !params.extradata.is_empty() {
             // RFC 7845 §5.1 identification header: authoritative for
             // channel geometry, pre-skip, and output gain.
@@ -379,6 +423,12 @@ impl OpusStreamDecoder {
                 )));
             }
             channels = head.channel_count;
+            // Only family 1 names the speakers of more than two channels
+            // (§5.1.1.2); the others stay in the coded order.
+            if head.mapping_family == 1 && (3..=8).contains(&channels) {
+                places = vorbis_places(channels);
+                layout = Some(ChannelLayout::from_count(u16::from(channels)));
+            }
             // RFC 7845 §5.1 pre-skip counts 48 kHz samples; at a
             // reduced output rate the discarded interval is the same
             // duration, rounded up to whole output samples.
@@ -440,6 +490,8 @@ impl OpusStreamDecoder {
             id: codec_id(),
             engine,
             channels,
+            places,
+            layout,
             pre_skip,
             gain_q7_8,
             queue: VecDeque::new(),
@@ -484,6 +536,9 @@ impl OpusStreamDecoder {
                 let mut pcm = remix_channels(pcm, from, ch, |a, b| {
                     ((i32::from(a) + i32::from(b)) / 2) as i16
                 });
+                if let Some(places) = self.places {
+                    reorder_channels(&mut pcm, places);
+                }
                 // (An output gain routes through the float path, so the
                 // integer path only ever sees unity gain.)
                 debug_assert_eq!(self.gain_q7_8, 0);
@@ -492,6 +547,9 @@ impl OpusStreamDecoder {
             }
             PacketPcm::Float(pcm) => {
                 let mut pcm = remix_channels(pcm, from, ch, |a, b| 0.5 * (a + b));
+                if let Some(places) = self.places {
+                    reorder_channels(&mut pcm, places);
+                }
                 if self.gain_q7_8 != 0 {
                     // RFC 7845 §5.1: `sample *= pow(10, gain / (20·256))`,
                     // unsaturated in float.
@@ -639,6 +697,7 @@ impl oxideav_core::Decoder for OpusStreamDecoder {
         p.sample_rate = Some(self.rate);
         p.channels = Some(u16::from(self.channels));
         p.sample_format = Some(self.format);
+        p.channel_layout = self.layout;
         Some(p)
     }
 
