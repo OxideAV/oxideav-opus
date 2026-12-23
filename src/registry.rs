@@ -56,8 +56,8 @@
 use std::collections::VecDeque;
 
 use oxideav_core::{
-    AudioFrame, ChannelLayout, CodecId, CodecParameters, Frame, OptionField, OptionKind,
-    OptionValue, Packet, Rational, SampleFormat, TimeBase,
+    AudioFrame, ChannelLayout, CodecId, CodecParameters, Frame, GaplessInfo, OptionField,
+    OptionKind, OptionValue, Packet, Rational, SampleFormat, TimeBase,
 };
 
 use crate::decoder::{DecodedAudio, OUTPUT_SAMPLE_RATE_HZ, OpusDecoder};
@@ -512,7 +512,8 @@ impl OpusStreamDecoder {
     /// Apply both ends of the presentation interval to interleaved PCM.
     /// The final granule counts samples *including* pre-skip, so cap the
     /// end before dropping the start, even on a single-packet stream.
-    fn trim<T>(&mut self, pcm: &mut Vec<T>, ch: usize, packet: &Packet) {
+    /// Returns the timestamp of the first sample left.
+    fn trim<T>(&mut self, pcm: &mut Vec<T>, ch: usize, packet: &Packet) -> Option<i64> {
         // Only sample-accurate Opus durations signal end trimming. Coarser
         // container clocks can round down even full packets.
         if packet.time_base == TimeBase::from_rate(OUTPUT_SAMPLE_RATE_HZ)
@@ -525,13 +526,16 @@ impl OpusStreamDecoder {
         }
         let dropped = self.pre_skip.consume(pcm.len() / ch);
         pcm.drain(..dropped * ch);
+        // The packet's timestamp is that of its first coded sample.
+        let skipped = TimeBase::from_rate(self.rate).rescale(dropped as i64, packet.time_base);
+        packet.pts.map(|pts| pts.saturating_add(skipped))
     }
 
     /// Remix, apply output gain and trim, then queue the surviving samples.
     fn queue_decoded(&mut self, pcm: PacketPcm, coded_channels: u8, packet: &Packet) {
         let from = coded_channels.max(1) as usize;
         let ch = self.channels.max(1) as usize;
-        let (data, kept) = match pcm {
+        let (data, kept, pts) = match pcm {
             PacketPcm::Int(pcm) => {
                 let mut pcm = remix_channels(pcm, from, ch, |a, b| {
                     ((i32::from(a) + i32::from(b)) / 2) as i16
@@ -542,8 +546,9 @@ impl OpusStreamDecoder {
                 // (An output gain routes through the float path, so the
                 // integer path only ever sees unity gain.)
                 debug_assert_eq!(self.gain_q7_8, 0);
-                self.trim(&mut pcm, ch, packet);
-                (planes_from_s16(&pcm, ch, self.format), pcm.len() / ch)
+                let pts = self.trim(&mut pcm, ch, packet);
+                let data = planes_from_s16(&pcm, ch, self.format);
+                (data, pcm.len() / ch, pts)
             }
             PacketPcm::Float(pcm) => {
                 let mut pcm = remix_channels(pcm, from, ch, |a, b| 0.5 * (a + b));
@@ -558,7 +563,7 @@ impl OpusStreamDecoder {
                         *v = (f64::from(*v) * scale) as f32;
                     }
                 }
-                self.trim(&mut pcm, ch, packet);
+                let pts = self.trim(&mut pcm, ch, packet);
                 let data = if is_float_format(self.format) {
                     planes_from_f32(&pcm, ch, self.format)
                 } else if is_s32_format(self.format) {
@@ -597,7 +602,7 @@ impl OpusStreamDecoder {
                     }
                     planes_from_s16(&out, ch, self.format)
                 };
-                (data, pcm.len() / ch)
+                (data, pcm.len() / ch, pts)
             }
         };
         if kept == 0 {
@@ -605,10 +610,7 @@ impl OpusStreamDecoder {
         }
         self.queue.push_back(AudioFrame {
             samples: kept as u32,
-            // The pre-skip region is start-of-stream leading audio the
-            // container timeline does not count; the surviving samples
-            // keep the packet's timestamp.
-            pts: packet.pts,
+            pts,
             data,
         });
     }
@@ -698,6 +700,9 @@ impl oxideav_core::Decoder for OpusStreamDecoder {
         p.channels = Some(u16::from(self.channels));
         p.sample_format = Some(self.format);
         p.channel_layout = self.layout;
+        // A container may state the same pre-skip as its own priming;
+        // trimming it a second time would take real audio.
+        p.gapless = GaplessInfo::new().with_priming(0);
         Some(p)
     }
 

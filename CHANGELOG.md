@@ -10,6 +10,9 @@ All notable changes to `oxideav-opus` are recorded here.
   channel order, with their layout named in `output_params`: they came
   out in Vorbis order, which players took for front left, front right,
   centre, LFE, …
+- The registry decoder moves the timestamp of a frame along with the
+  pre-skip removed from its start, and states in its output parameters
+  that no priming is left to trim.
 
 ## [0.1.2](https://github.com/OxideAV/oxideav-opus/compare/v0.1.1...v0.1.2) - 2026-12-13
 
