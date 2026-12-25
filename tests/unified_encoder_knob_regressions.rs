@@ -7,7 +7,7 @@
 //! leading bytes, a subset re-drawn between packets, the rest
 //! stretched into PCM).
 
-use oxideav_opus::toc::{Bandwidth, Mode};
+use oxideav_opus::toc::{Bandwidth, ChannelMapping, Mode};
 use oxideav_opus::{Application, FrameDecodeStatus, OpusDecoder, OpusEncoder};
 
 const DURATIONS: [u16; 6] = [25, 50, 100, 200, 400, 600];
@@ -55,6 +55,11 @@ fn replay(data: &[u8]) {
 
     let rest = &data[4..];
     let mut dec = OpusDecoder::new();
+    let mut fixed = OpusDecoder::with_channels(if channels == 2 {
+        ChannelMapping::Stereo
+    } else {
+        ChannelMapping::Mono
+    });
     let mut off = 0usize;
     for packet_index in 0..6 {
         if packet_index > 0 && off + 3 <= rest.len() && rest[off] & 3 == 0 {
@@ -77,6 +82,19 @@ fn replay(data: &[u8]) {
             .decode_packet(&packet)
             .unwrap_or_else(|e| panic!("packet {packet_index}: decode failed: {e:?}"));
         assert_eq!(out.samples_per_channel(), spf, "packet {packet_index}");
+        // §2.1.2: the per-packet decode has the packet's own channel
+        // count, which the encoder reports; a fixed-layout decoder
+        // returns the input layout whatever the packets carry.
+        assert_eq!(
+            usize::from(out.channels),
+            enc.coded_channels(),
+            "packet {packet_index}"
+        );
+        let fixed_out = fixed
+            .decode_packet(&packet)
+            .unwrap_or_else(|e| panic!("packet {packet_index}: fixed-layout decode failed: {e:?}"));
+        assert_eq!(usize::from(fixed_out.channels), channels);
+        assert_eq!(fixed_out.samples_per_channel(), spf);
         for o in &out.frame_outcomes {
             assert!(
                 !matches!(
@@ -105,6 +123,32 @@ fn short_celt_packet_then_long_duration_knob_change() {
         0x0d, 0x0d, 0x0d, 0x0d, 0x0d, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x23, 0x04, 0x23, 0x07,
     ]);
+}
+
+/// Stereo input below 11 kb/s travels as mono packets (RFC 6716
+/// §2.1.2): inputs on which the fuzz target once demanded two decoded
+/// channels from the per-packet decoder. The packets must decode as
+/// the mono ones the encoder reports, and as stereo through a decoder
+/// opened for the input layout.
+#[test]
+fn low_rate_stereo_input_decodes_at_the_reported_channel_count() {
+    for input in [
+        [0x83u8, 0x01, 0xfb, 0xff],
+        [0xa3, 0x04, 0xf5, 0x7a],
+        [0x23, 0x00, 0x2b, 0x33],
+        [0x23, 0x04, 0x84, 0x23],
+        [0x05, 0x01, 0x04, 0x05],
+    ] {
+        replay(&input);
+        // All five are two-channel inputs at 6–10 kb/s.
+        let mut enc = OpusEncoder::new(2, Application::Voip, 6_000 + u32::from(input[1]) * 1_000)
+            .expect("encoder");
+        assert_eq!(enc.channels(), 2);
+        assert_eq!(enc.coded_channels(), 1);
+        let pcm = vec![0i16; enc.frame_samples() * 2];
+        let packet = enc.encode_frame(&pcm).expect("encode");
+        assert_eq!(packet[0] & 0x04, 0, "§3.1 stereo flag clear");
+    }
 }
 
 /// Encode `packets` packets, re-drawing the packet duration from

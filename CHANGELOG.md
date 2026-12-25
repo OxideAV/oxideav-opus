@@ -4,6 +4,28 @@ All notable changes to `oxideav-opus` are recorded here.
 
 ## [Unreleased]
 
+### Fixed
+
+- SILK encoder: Burg's recursion now stops once the input is predicted
+  to 50 dB below its own energy. On an exactly periodic input (a tone
+  at half the internal sampling rate, a pure sinusoid) the remaining
+  stages stacked every further zero on the same spectral line; the
+  quantised filter then amplified the line, the gain cap pinned the
+  quantisation step far below the residual, and a 60 ms stereo WB
+  packet came out above the 1275-byte frame limit at every setting of
+  the rate knob, so `encode_packet_elected` returned an error.
+- SILK rate election: when no trial encode produces a packet at all,
+  the pulse-less floor encoding is adopted (it was only tried under a
+  hard ceiling), so the election no longer fails on content whose
+  ordinary encodes all overrun the frame limit.
+
+### Other
+
+- fuzz: `unified_encode_roundtrip` holds the per-packet decode to the
+  channel count the encoder reports (stereo input below 11 kb/s is sent
+  as mono packets) and a fixed-layout decoder to the input layout; the
+  scheduled run's failing inputs of both targets are regression tests.
+
 ## [0.1.2](https://github.com/OxideAV/oxideav-opus/compare/v0.1.1...v0.1.2) - 2026-12-13
 
 ### Other
