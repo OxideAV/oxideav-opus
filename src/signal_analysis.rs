@@ -546,7 +546,7 @@ impl SignalAnalyser {
         } else {
             self.prev_lag = None;
         }
-        let pitch_hz = voiced.then(|| 8000.0 / lag);
+        let pitch_hz = voiced.then_some(8000.0 / lag);
         let pitch_stability = (1.0 - self.pitch_jitter / 0.08).clamp(0.0, 1.0);
 
         // ---- Transients: 2.5 ms sub-block energy span.
