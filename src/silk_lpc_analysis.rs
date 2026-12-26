@@ -39,6 +39,17 @@ use crate::Error;
 /// SILK layer uses; the §5.2.3.2 whitening filter also uses 16).
 pub const LPC_ANALYSIS_MAX_ORDER: usize = 16;
 
+/// Burg's recursion stops once the summed forward + backward error
+/// energy has fallen to this fraction of its order-0 value (−50 dB):
+/// the signal is then predicted to within numerical noise, and the
+/// remaining lattice stages would only fit that noise. On an exactly
+/// periodic input (a tone at half the sampling rate, a pure sinusoid)
+/// every further stage re-fits the same spectral line and stacks
+/// another zero on it — sixteen coincident zeros that no §4.2.7.5
+/// codebook vector can represent, so the QUANTISED filter ends up
+/// amplifying the line instead of cancelling it.
+const BURG_ERROR_FLOOR: f64 = 1.0e-5;
+
 /// Estimate an order-`order` short-term predictor from `x` using
 /// Burg's method (RFC 6716 §5.2.3.4.2.1).
 ///
@@ -46,7 +57,9 @@ pub const LPC_ANALYSIS_MAX_ORDER: usize = 16;
 /// (`x[i] ≈ sum_k a[k] * x[i-k-1]`). The reflection coefficients are
 /// clamped to `(-0.999, 0.999)` before each update so the returned
 /// predictor is stable even for pathological inputs (pure sinusoids
-/// drive `|k|` arbitrarily close to 1).
+/// drive `|k|` arbitrarily close to 1), and the recursion ends early
+/// (remaining coefficients zero) once the error energy is 50 dB below
+/// the input's.
 ///
 /// Errors with [`Error::MalformedPacket`] when `order` is zero or
 /// above [`LPC_ANALYSIS_MAX_ORDER`], or when `x` is shorter than
@@ -62,6 +75,7 @@ pub fn burg_lpc(x: &[f64], order: usize) -> Result<Vec<f64>, Error> {
     // Error-filter coefficients c[0..=order], c[0] = 1.
     let mut c = [0.0f64; LPC_ANALYSIS_MAX_ORDER + 1];
     c[0] = 1.0;
+    let mut den0 = 0.0f64;
 
     for m in 0..order {
         let mut num = 0.0f64;
@@ -69,6 +83,13 @@ pub fn burg_lpc(x: &[f64], order: usize) -> Result<Vec<f64>, Error> {
         for i in (m + 1)..n {
             num += f[i] * b[i - 1];
             den += f[i] * f[i] + b[i - 1] * b[i - 1];
+        }
+        if m == 0 {
+            den0 = den;
+        } else if den <= den0 * BURG_ERROR_FLOOR {
+            // Predicted to the numerical floor: the remaining
+            // coefficients stay zero (see [`BURG_ERROR_FLOOR`]).
+            break;
         }
         let mut k = if den > 0.0 { -2.0 * num / den } else { 0.0 };
         // Burg guarantees |k| <= 1; clamp defensively away from the
@@ -244,6 +265,32 @@ mod tests {
         for (w, t) in whole[120..].iter().zip(tail.iter()) {
             assert!((w - t).abs() < 1e-12);
         }
+    }
+
+    /// An exactly periodic input is fully predicted after one or two
+    /// lattice stages; the recursion must stop there instead of
+    /// stacking every remaining zero on the same spectral line.
+    #[test]
+    fn burg_stops_once_the_input_is_predicted() {
+        // Half the sampling rate: one stage predicts it.
+        let x: Vec<f64> = (0..400)
+            .map(|i| if i % 2 == 0 { 0.004 } else { -0.004 })
+            .collect();
+        let a = burg_lpc(&x, 16).unwrap();
+        assert!((a[0] + 0.999).abs() < 1e-9, "a0 = {}", a[0]);
+        assert!(a[1..].iter().all(|&v| v == 0.0), "{a:?}");
+        // The analysis filter's largest gain stays small (sixteen
+        // stacked zeros would reach 2^16 at DC).
+        let dc_gain = 1.0 - a.iter().sum::<f64>();
+        assert!(dc_gain < 2.5, "DC gain {dc_gain}");
+
+        // A pure sinusoid: two stages.
+        let x: Vec<f64> = (0..400).map(|i| (i as f64 * 0.9).sin() * 0.3).collect();
+        let a = burg_lpc(&x, 16).unwrap();
+        assert!(a[2..].iter().all(|&v| v == 0.0), "{a:?}");
+        let res = lpc_residual(&x[2..], &x[..2], &a);
+        let gain = energy(&x[2..]) / energy(&res).max(1e-30);
+        assert!(gain > 1.0e4, "sine prediction gain {gain}");
     }
 
     #[test]

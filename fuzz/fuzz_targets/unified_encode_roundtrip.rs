@@ -11,14 +11,16 @@
 //! Contract under test, for arbitrary PCM and any reachable knob
 //! sequence: the encoder never panics; every packet respects the §3.2
 //! size limits and decodes through the streaming `OpusDecoder` without
-//! an error status and with the exact sample count; and the decoder
-//! ends each packet on the encoder's reported final range (RFC 6716
-//! §6).
+//! an error status, with the exact sample count and with the channel
+//! count the encoder reports for it (§2.1.2: stereo input may travel
+//! as mono packets; a decoder opened for the input layout returns that
+//! layout regardless); and the decoder ends each packet on the
+//! encoder's reported final range (RFC 6716 §6).
 
 use libfuzzer_sys::fuzz_target;
 use oxideav_opus::decoder::{FrameDecodeStatus, OpusDecoder};
 use oxideav_opus::opus_encoder::{Application, OpusEncoder};
-use oxideav_opus::toc::{Bandwidth, Mode};
+use oxideav_opus::toc::{Bandwidth, ChannelMapping, Mode};
 
 const DURATIONS: [u16; 6] = [25, 50, 100, 200, 400, 600];
 
@@ -73,6 +75,11 @@ fuzz_target!(|data: &[u8]| {
 
     let rest: Vec<u8> = it.collect();
     let mut dec = OpusDecoder::new();
+    let mut fixed = OpusDecoder::with_channels(if channels == 2 {
+        ChannelMapping::Stereo
+    } else {
+        ChannelMapping::Mono
+    });
     let mut off = 0usize;
     for packet_index in 0..6 {
         if packet_index > 0 && off + 3 <= rest.len() && rest[off] & 3 == 0 {
@@ -99,7 +106,16 @@ fuzz_target!(|data: &[u8]| {
         );
         let out = dec.decode_packet(&packet).expect("own decode");
         assert_eq!(out.samples_per_channel(), spf);
-        assert_eq!(usize::from(out.channels), channels);
+        // RFC 6716 §2.1.2: stereo input may be sent as mono packets
+        // (the encoder does so at very low rates); the per-packet
+        // decode follows each packet's own §3.1 stereo flag, which the
+        // encoder reports, and a fixed-layout decoder always returns
+        // the input layout.
+        assert_eq!(usize::from(out.channels), enc.coded_channels());
+        assert!(enc.coded_channels() <= channels);
+        let fixed_out = fixed.decode_packet(&packet).expect("fixed-layout decode");
+        assert_eq!(usize::from(fixed_out.channels), channels);
+        assert_eq!(fixed_out.samples_per_channel(), spf);
         for o in &out.frame_outcomes {
             assert!(
                 !matches!(

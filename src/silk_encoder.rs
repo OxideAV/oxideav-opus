@@ -2922,7 +2922,11 @@ where
 /// even the coarsest quantization overshoots — the header-bits floor
 /// of the coded frames exceeds the target — the smallest achieved
 /// product is adopted instead (floor-raise semantics: the caller's
-/// drift accounting repays the excess). A `knob_independent` product
+/// drift accounting repays the excess). When no attempt produces a
+/// product at all (every one overran the §3.2.1 frame limit), the
+/// floor encoding (knob `<= 0`, pulse-less frames) is adopted, so the
+/// election only fails where the floor encoding itself does. A
+/// `knob_independent` product
 /// (a DTX marker) is adopted immediately. Returns the adopted state
 /// (its analyzers carry the adopted knob as the next packet's warm
 /// start) and the product.
@@ -3034,13 +3038,15 @@ where
         }
         q = next;
     }
-    if best_under.is_none() && hard_ceiling {
-        // Every attempt overshot a hard ceiling: the floor encoding
-        // (knob 0) is the smallest packet the content allows at full
-        // envelope precision. Deeper floors (knob < 0) trade §4.2.7.5
-        // envelope precision for bits, down to the cheapest index set
-        // at `-FLOOR_DEPTH_MAX`; when that fits, the shallowest depth
-        // that still fits is bisected for.
+    if best_under.is_none() && (hard_ceiling || smallest.is_none()) {
+        // Every attempt overshot a hard ceiling — or, hard ceiling or
+        // not, no attempt produced a packet at all (each one overran
+        // the §3.2.1 frame limit, which a pulse-less frame cannot):
+        // the floor encoding (knob 0) is the smallest packet the
+        // content allows at full envelope precision. Deeper floors
+        // (knob < 0) trade §4.2.7.5 envelope precision for bits, down
+        // to the cheapest index set at `-FLOOR_DEPTH_MAX`; when that
+        // fits, the shallowest depth that still fits is bisected for.
         let try_depth = |q: f64, smallest: &mut Option<(S, T, usize)>| -> Option<bool> {
             let mut cand = state.clone();
             let (product, size_bytes, _) = encode(&mut cand, q).ok()?;
@@ -3686,6 +3692,30 @@ mod tests {
             let max = if k == 0 { 40 } else { 30 };
             assert!((6..=max).contains(&s), "floor-raised size {s}");
         }
+    }
+
+    /// An election whose every ordinary attempt fails (the packet
+    /// writer refusing a frame beyond the §3.2.1 limit) falls back to
+    /// the floor encoding instead of returning the error, with or
+    /// without a hard ceiling.
+    #[test]
+    fn election_without_any_product_adopts_the_floor() {
+        for hard in [false, true] {
+            let (state, size) = elect_by_size(&0u32, 2.0, 1277, hard, |s: &mut u32, q: f64| {
+                if q > 0.0 {
+                    return Err(Error::MalformedPacket);
+                }
+                *s = 7;
+                Ok((40usize, 40usize, false))
+            })
+            .expect("floor encoding adopted");
+            assert_eq!((state, size), (7, 40), "hard = {hard}");
+        }
+        // The floor failing too is still an error.
+        let none = elect_by_size(&0u32, 2.0, 100, false, |_: &mut u32, _: f64| {
+            Err::<(usize, usize, bool), _>(Error::MalformedPacket)
+        });
+        assert!(none.is_err());
     }
 
     /// SILK-layer rate control (stereo): elected sizes track the
