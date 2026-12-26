@@ -6,6 +6,13 @@ All notable changes to `oxideav-opus` are recorded here.
 
 ### Fixed
 
+- Surround streams (mapping family 1) are delivered in the framework's
+  channel order, with their layout named in `output_params`: they came
+  out in Vorbis order, which players took for front left, front right,
+  centre, LFE, …
+- The registry decoder moves the timestamp of a frame along with the
+  pre-skip removed from its start, and states in its output parameters
+  that no priming is left to trim.
 - SILK encoder: Burg's recursion now stops once the input is predicted
   to 50 dB below its own energy. On an exactly periodic input (a tone
   at half the internal sampling rate, a pure sinusoid) the remaining

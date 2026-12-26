@@ -242,7 +242,15 @@ fn registry_decode_fixture(stream: &[u8]) -> (Vec<i16>, usize) {
 /// bit (the adapter trims the pre-skip; the reference is trimmed to the
 /// granule length).
 fn assert_registry_exact(name: &str, stream: &[u8], expected_wav: &[u8], channels: usize) {
-    let expected = wav_pcm_payload(expected_wav);
+    let mut expected = wav_pcm_payload(expected_wav);
+    if channels == 6 {
+        // The reference is in the coded order (FL, FC, FR, RL, RR, LFE);
+        // the adapter delivers `ChannelLayout::Surround51`.
+        for frame in expected.as_chunks_mut::<6>().0 {
+            let [fl, fc, fr, rl, rr, lfe] = *frame;
+            *frame = [fl, fr, fc, lfe, rl, rr];
+        }
+    }
     let (pcm, ch) = registry_decode_fixture(stream);
     assert_eq!(ch, channels, "{name}");
     assert!(pcm.len() >= expected.len(), "{name}: decode too short");

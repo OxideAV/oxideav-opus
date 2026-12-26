@@ -18,8 +18,8 @@
 //!   and its `soft-clip` option switches the 16-bit soft clipper.
 
 use oxideav_core::{
-    AudioFrame, CodecId, CodecOptions, CodecParameters, Encoder, Frame, Packet, RuntimeContext,
-    SampleFormat, TimeBase,
+    AudioFrame, CodecId, CodecOptions, CodecParameters, Encoder, Frame, GaplessInfo, Packet,
+    RuntimeContext, SampleFormat, TimeBase,
 };
 use oxideav_opus::opus_head::OpusHead;
 use oxideav_opus::registry::{
@@ -336,6 +336,58 @@ fn decoded_stream_is_aligned_to_the_source_after_pre_skip() {
         let shifted = snr_vs_source(&x48[40..], &decoded);
         assert!(snr > shifted + 6.0, "{rate} Hz: {snr:.1} vs {shifted:.1}");
     }
+}
+
+#[test]
+fn frames_keep_their_own_time_when_the_pre_skip_is_removed() {
+    // A container puts the pre-skip before 0, so that the first sample
+    // to present is at 0. The frame it comes in must say so, not repeat
+    // the timestamp of samples it no longer has: a player that goes by
+    // timestamps would drop as much real audio again.
+    let p = params(2, 48_000, SampleFormat::S16);
+    let x = signal(48_000, 2, 9_600);
+    let (mut packets, out) = encode(&p, &x, Some(0));
+    let skip = i64::from(OpusHead::parse(&out.extradata).expect("head").pre_skip);
+    for (rate, base) in [
+        (48_000, TimeBase::from_rate(48_000)),
+        (16_000, TimeBase::from_rate(48_000)),
+        (48_000, TimeBase::MILLIS),
+    ] {
+        for (at, pk) in packets.iter_mut().enumerate() {
+            let pts = TimeBase::from_rate(48_000).rescale(at as i64 * 960 - skip, base);
+            (pk.pts, pk.time_base) = (Some(pts), base);
+        }
+        let mut dp = CodecParameters::audio(CodecId::new("opus"));
+        dp.extradata = out.extradata.clone();
+        dp.sample_rate = Some(rate);
+        let mut dec = make_decoder(&dp).expect("decoder");
+        let mut end = 0;
+        for pk in &packets {
+            dec.send_packet(pk).expect("decode");
+            while let Ok(Frame::Audio(f)) = dec.receive_frame() {
+                let start = base.rescale(f.pts.expect("pts"), TimeBase::from_rate(rate));
+                // To a tick of the container's clock.
+                let tick = base.rescale(1, TimeBase::from_rate(rate)).max(1);
+                assert!(
+                    (start - end).abs() <= tick,
+                    "{rate} Hz: {start} after {end}"
+                );
+                end += i64::from(f.samples);
+            }
+        }
+        // Nor is the pre-skip the container knows about still to do.
+        dp.gapless = GaplessInfo::new().with_priming(skip as u32);
+        dp.merge_output_params(&dec.output_params().expect("shape"));
+        assert_eq!(dp.gapless.priming, Some(0));
+    }
+    // A decoder built without an `OpusHead` trims nothing, so it leaves
+    // the count the container states in force.
+    let mut bare = CodecParameters::audio(CodecId::new("opus"));
+    bare.channels = Some(2);
+    let dec = make_decoder(&bare).expect("decoder");
+    bare.gapless = GaplessInfo::new().with_priming(skip as u32);
+    bare.merge_output_params(&dec.output_params().expect("shape"));
+    assert_eq!(bare.gapless.priming, Some(skip as u32));
 }
 
 /// The deterministic part of [`signal`] evaluated on the 48 kHz grid
@@ -1065,8 +1117,18 @@ fn multistream_float_layouts_take_the_float_decode() {
         want_f.extend(float_dec.decode_packet_f32(&p.data).unwrap().pcm);
         want_i.extend(int_dec.decode_packet(&p.data).unwrap().pcm);
     }
-    let want_f = &want_f[skip..];
-    let want_i = &want_i[skip..];
+    // The packet API keeps the coded order (FL, FC, FR, RL, RR, LFE); the
+    // adapter delivers `ChannelLayout::Surround51`.
+    fn reordered<T: Copy>(coded: &[T]) -> Vec<T> {
+        coded
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .flat_map(|&[fl, fc, fr, rl, rr, lfe]| [fl, fr, fc, lfe, rl, rr])
+            .collect()
+    }
+    let want_f = reordered(&want_f[skip..]);
+    let want_i = reordered(&want_i[skip..]);
 
     let got_f = f32s(&decode_with(
         &packets,
