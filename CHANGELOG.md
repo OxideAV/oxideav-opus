@@ -4,6 +4,22 @@ All notable changes to `oxideav-opus` are recorded here.
 
 ## [Unreleased]
 
+## [0.1.3](https://github.com/OxideAV/oxideav-opus/compare/v0.1.2...v0.1.3) - 2026-12-26
+
+### Fixed
+
+- fixup for #23: surround order test: as_chunks for the 16-bit samples (clippy)
+- fixup for #23: signal analysis: then_some for a plain value (clippy unnecessary_lazy_evaluations)
+- fixup for #23: state priming 0 only when an OpusHead made the decoder trim
+
+### Other
+
+- Merge remote-tracking branch 'origin/master' into channel-order-and-timestamps
+- silk excitation: iterate the shell block instead of indexing (clippy needless_range_loop)
+- silk encode: Burg stops at the numerical floor; election falls back to the floor encoding
+- Move the frame timestamp along with the pre-skip removed from it
+- Deliver surround streams in the framework's channel order
+
 ### Fixed
 
 - Surround streams (mapping family 1) are delivered in the framework's
