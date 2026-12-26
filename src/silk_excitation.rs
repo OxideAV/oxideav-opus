@@ -857,9 +857,10 @@ impl Excitation {
             let lsbs = symbols.lsb_counts[block] as u32;
             let base = block * SHELL_BLOCK_SAMPLES;
             let mut p: u32 = 0;
-            for i in base..base + SHELL_BLOCK_SAMPLES {
-                let t = symbols.e_raw[i].unsigned_abs() >> lsbs;
-                top[i] = t;
+            let span = base..base + SHELL_BLOCK_SAMPLES;
+            for (dst, raw) in top[span.clone()].iter_mut().zip(&symbols.e_raw[span]) {
+                let t = raw.unsigned_abs() >> lsbs;
+                *dst = t;
                 p += t;
             }
             if p > 16 {
