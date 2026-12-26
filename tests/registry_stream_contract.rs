@@ -380,6 +380,14 @@ fn frames_keep_their_own_time_when_the_pre_skip_is_removed() {
         dp.merge_output_params(&dec.output_params().expect("shape"));
         assert_eq!(dp.gapless.priming, Some(0));
     }
+    // A decoder built without an `OpusHead` trims nothing, so it leaves
+    // the count the container states in force.
+    let mut bare = CodecParameters::audio(CodecId::new("opus"));
+    bare.channels = Some(2);
+    let dec = make_decoder(&bare).expect("decoder");
+    bare.gapless = GaplessInfo::new().with_priming(skip as u32);
+    bare.merge_output_params(&dec.output_params().expect("shape"));
+    assert_eq!(bare.gapless.priming, Some(skip as u32));
 }
 
 /// The deterministic part of [`signal`] evaluated on the 48 kHz grid

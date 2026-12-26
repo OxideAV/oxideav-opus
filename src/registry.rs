@@ -105,6 +105,10 @@ pub struct OpusStreamDecoder {
     layout: Option<ChannelLayout>,
     /// RFC 7845 §5.1 pre-skip accumulator (output-rate samples).
     pre_skip: PreSkip,
+    /// Whether an `OpusHead` stated the pre-skip, so that this decoder
+    /// is the one removing it. Without one nothing is trimmed here and
+    /// a priming count the container states is still to be applied.
+    trims_pre_skip: bool,
     /// RFC 7845 §5.1 output gain (Q7.8 dB); 0 = unity.
     gain_q7_8: i16,
     /// Decoded frames not yet pulled by `receive_frame`.
@@ -493,6 +497,7 @@ impl OpusStreamDecoder {
             places,
             layout,
             pre_skip,
+            trims_pre_skip: !params.extradata.is_empty(),
             gain_q7_8,
             queue: VecDeque::new(),
             eof: false,
@@ -701,8 +706,12 @@ impl oxideav_core::Decoder for OpusStreamDecoder {
         p.sample_format = Some(self.format);
         p.channel_layout = self.layout;
         // A container may state the same pre-skip as its own priming;
-        // trimming it a second time would take real audio.
-        p.gapless = GaplessInfo::new().with_priming(0);
+        // trimming it a second time would take real audio. Without an
+        // `OpusHead` nothing was trimmed here, and the container's
+        // count stays in force.
+        if self.trims_pre_skip {
+            p.gapless = GaplessInfo::new().with_priming(0);
+        }
         Some(p)
     }
 
