@@ -59,8 +59,11 @@ fn surround_51_is_delivered_in_the_order_of_its_layout() {
             match dec.receive_frame() {
                 Ok(Frame::Audio(a)) => delivered.extend(
                     a.data[0]
-                        .chunks_exact(2)
-                        .map(|b| i16::from_le_bytes([b[0], b[1]])),
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(i16::from_le_bytes),
                 ),
                 Ok(other) => panic!("unexpected {other:?}"),
                 Err(Error::NeedMore) => break,
