@@ -20,7 +20,7 @@ exclude = ["tests/fixtures/conformance/*.dec"]
 # Codec-only users can depend on this crate with
 # `default-features = false` and get the standalone decoder / encoder
 # API without the framework dependency tree.
-oxideav-core = { version = "0.1", optional = true }
+oxideav-core = { version = "0.3", optional = true }
 
 [features]
 default = ["registry"]
