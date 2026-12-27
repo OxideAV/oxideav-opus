@@ -4,6 +4,12 @@ All notable changes to `oxideav-opus` are recorded here.
 
 ## [Unreleased]
 
+## [0.1.4](https://github.com/OxideAV/oxideav-opus/compare/v0.1.3...v0.1.4) - 2026-12-27
+
+### Other
+
+- Require oxideav-core 0.3
+
 ## [0.1.3](https://github.com/OxideAV/oxideav-opus/compare/v0.1.2...v0.1.3) - 2026-12-26
 
 ### Fixed
